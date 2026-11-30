@@ -16,7 +16,6 @@ import '../services/call_service.dart';
 import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
-import '../services/share_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
 import '../models/models.dart';
@@ -28,7 +27,6 @@ import 'calls_screen.dart';
 import 'image_viewer.dart';
 import 'photo_editor_screen.dart';
 import 'profile_screen.dart';
-import 'share_screen.dart';
 
 /// Chat screen. Messages are PERSISTED locally (ChatStore) — text,
 /// media and voice survive leaving the chat and restarting the app.
@@ -386,6 +384,33 @@ class _ChatScreenState extends State<ChatScreen> {
       // Only messages from THIS chat's user belong here (the shared
       // connection delivers everyone's messages to every listener).
       if (msg.fromUsername != widget.chat.username) return;
+      // Missed call: the server stored this when the call signal
+      // found this phone offline and delivered it on connect. A
+      // system row in the chat — NOT a friend request, and never
+      // swallowed by the request check below.
+      if (msg.kind == 'missed-call') {
+        if (_messages.any((m) => m.id == msg.id)) return;
+        final label = msg.text.isNotEmpty
+            ? msg.text
+            : 'Missed voice call';
+        setState(() {
+          _messages.add(
+            ChatMessage(
+              id: msg.id.isEmpty
+                  ? 'missed${DateTime.now().millisecondsSinceEpoch}'
+                  : msg.id,
+              chatId: widget.chat.id,
+              text: label,
+              isMine: false,
+              time: msg.time,
+              kind: MessageKind.system,
+            ),
+          );
+        });
+        _persist();
+        _scrollToBottom();
+        return;
+      }
       if (msg.kind == 'accept') {
         FriendRequestStore.instance.markAccepted(widget.chat.username);
         setState(() {
@@ -639,21 +664,14 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Screen / Camera Share with the person in this chat (no call).
-  /// Groups and notes have no share yet.
-  void _openShare(ShareKind kind) {
-    if (_isGroup || _isNote) {
-      _comingSoon('Sharing');
-      return;
-    }
+  /// Open this person's profile (same page as tapping the avatar
+  /// or the name in the title). Groups and notes have no profile.
+  void _openProfile() {
+    if (_isGroup || _isNote) return;
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) => ShareScreen(
-          chatName: _titleName,
-          kind: kind,
-          peerUsername: widget.chat.username,
-        ),
+        builder: (_) => ProfileScreen(username: widget.chat.username),
       ),
     );
   }
@@ -882,11 +900,16 @@ class _ChatScreenState extends State<ChatScreen> {
           durationSec: durationSec,
           viewOnce: viewOnce,
           waveform: waveform,
-          // Pending until the server acks the envelope. Offline
-          // media has no envelope (upload needs a connection), so it
-          // stays local-only with an honest snack — see _sendMedia.
-          isSending: liveId != null,
-          status: liveId != null ? MessageStatus.pending : MessageStatus.sent,
+          // Pending until the server acks the envelope. An offline
+          // media message NEVER shows as sent: it never left the
+          // phone (upload needs a connection), so it stays pending
+          // and the bubble tap retries the send (see
+          // _retryMediaSend). Note to self and groups are
+          // local-only by design and keep showing as sent.
+          isSending: liveId != null || (!_isNote && !_isGroup),
+          status: liveId != null || (!_isNote && !_isGroup)
+              ? MessageStatus.pending
+              : MessageStatus.sent,
           clientMsgId: liveId,
         ),
       );
@@ -900,6 +923,91 @@ class _ChatScreenState extends State<ChatScreen> {
       );
     }
     _scrollToBottom();
+  }
+
+  /// Retry sending a media message that never left the phone
+  /// (upload failed / offline when it was first sent). Re-uploads
+  /// the local file and sends a fresh envelope, then swaps the old
+  /// bubble for the new one in place. Tap the pending bubble to
+  /// retry — see _bubble.
+  Future<void> _retryMediaSend(ChatMessage m) async {
+    if (_isNote || _isGroup || m.filePath == null || !mounted) return;
+    if (!_liveConnected || _live == null) {
+      if (mounted) {
+        showInfoSnack(
+          context,
+          'Still offline — try again when you are back online.',
+        );
+      }
+      return;
+    }
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    final file = File(m.filePath!);
+    if (!await file.exists()) {
+      if (mounted) {
+        showInfoSnack(
+          context,
+          'That file is no longer on this phone.',
+        );
+      }
+      return;
+    }
+    final mediaKind =
+        m.mediaKind ??
+        (m.kind == MessageKind.drawing ? 'drawing' : m.kind.name);
+    try {
+      final bytes = await file.readAsBytes();
+      final uploaded = await ApiClient().uploadMedia(
+        token: token,
+        kind: mediaKind,
+        bytes: bytes,
+      );
+      final store = FriendRequestStore.instance;
+      final isRequest =
+          !store.isAccepted(widget.chat.username) && !_incomingRequest;
+      final liveId = _live!.send(
+        toUsername: widget.chat.username,
+        text: m.text,
+        kind: isRequest ? 'request' : 'message',
+        mediaId: uploaded.$1,
+        mediaKind: mediaKind,
+        fileName: m.fileName,
+        viewOnce: m.viewOnce,
+        waveform: m.waveform,
+      );
+      if (isRequest) await store.markOutgoing(widget.chat.username);
+      if (!mounted) return;
+      _replaceMessage(
+        m.id,
+        ChatMessage(
+          id: liveId,
+          chatId: m.chatId,
+          text: m.text,
+          isMine: true,
+          time: m.time,
+          kind: m.kind,
+          filePath: m.filePath,
+          fileName: m.fileName,
+          fileSizeBytes: m.fileSizeBytes,
+          mediaId: uploaded.$1,
+          mediaKind: mediaKind,
+          durationSec: m.durationSec,
+          viewOnce: m.viewOnce,
+          waveform: m.waveform,
+          isSending: true,
+          status: MessageStatus.pending,
+          clientMsgId: liveId,
+        ),
+      );
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(
+          context,
+          'Could not send media — tap the message to try again.',
+        );
+      }
+    }
   }
 
   Future<void> _pickPhoto(ImageSource source) async {
@@ -1701,10 +1809,11 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
           ],
         ),
-        // Tap the name to rename this chat's display name (local only).
-        // Groups have no rename — the group name lives on the server.
+        // Tap the name to visit this person's profile — the same
+        // page as tapping the avatar. Groups have no profile, and
+        // notes have no username, so the title is not tappable there.
         title: GestureDetector(
-          onTap: _isGroup ? null : _editDisplayName,
+          onTap: (_isGroup || _isNote) ? null : _openProfile,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1714,16 +1823,17 @@ class _ChatScreenState extends State<ChatScreen> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
-              Text(
-                _isNote
-                    ? 'Only on this phone'
-                    : _isGroup
-                    ? '${widget.chat.members.length} member${widget.chat.members.length == 1 ? '' : 's'}'
-                    : '@${widget.chat.username}',
-                style: const TextStyle(fontSize: 12),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
+              // 1-1 chats show ONLY the display name — the username
+              // lives on the profile page, not under the title.
+              if (_isNote || _isGroup)
+                Text(
+                  _isNote
+                      ? 'Only on this phone'
+                      : '${widget.chat.members.length} member${widget.chat.members.length == 1 ? '' : 's'}',
+                  style: const TextStyle(fontSize: 12),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
             ],
           ),
         ),
@@ -1744,8 +1854,6 @@ class _ChatScreenState extends State<ChatScreen> {
               if (v == 'rename') _editDisplayName();
               if (v == 'disappearing') _showDisappearing();
               if (v == 'theme') _pickChatAccent();
-              if (v == 'share-screen') _openShare(ShareKind.screen);
-              if (v == 'share-camera') _openShare(ShareKind.camera);
             },
             itemBuilder: (_) => [
               if (!_isNote && !_isGroup)
@@ -1761,16 +1869,6 @@ class _ChatScreenState extends State<ChatScreen> {
                 value: 'theme',
                 child: Text('Chat accent colour'),
               ),
-              if (!_isNote && !_isGroup)
-                const PopupMenuItem(
-                  value: 'share-screen',
-                  child: Text('Share screen'),
-                ),
-              if (!_isNote && !_isGroup)
-                const PopupMenuItem(
-                  value: 'share-camera',
-                  child: Text('Share camera'),
-                ),
             ],
           ),
         ],
@@ -2167,8 +2265,23 @@ class _ChatScreenState extends State<ChatScreen> {
           child: GestureDetector(
             // Tap toggles the full timestamp under the bubble
             // (hidden by default); long-press = menu, double-tap =
-            // react — those are untouched.
+            // react — those are untouched. EXCEPT: a pending media
+            // message I sent never left the phone, so tapping it
+            // retries the send instead of showing the timestamp.
             onTap: () {
+              if (m.isMine &&
+                  !_isGroup &&
+                  m.status == MessageStatus.pending &&
+                  m.mediaId == null &&
+                  m.filePath != null &&
+                  (m.kind == MessageKind.image ||
+                      m.kind == MessageKind.video ||
+                      m.kind == MessageKind.voice ||
+                      m.kind == MessageKind.document ||
+                      m.kind == MessageKind.drawing)) {
+                unawaited(_retryMediaSend(m));
+                return;
+              }
               setState(() {
                 if (showTimestamp) {
                   _expandedTimestamps.remove(m.id);

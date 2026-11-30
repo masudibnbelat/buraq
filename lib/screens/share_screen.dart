@@ -459,8 +459,12 @@ class _ShareScreenState extends State<ShareScreen> {
   }
 
   Widget _videoBox(ColorScheme scheme, bool isScreen) {
-    final showLocal = _live && !_isViewer;
-    final showRemote = _live && _isViewer;
+    // Only build a video view once its renderer is initialised —
+    // an uninitialised renderer in RTCVideoView closed the app.
+    final showLocal =
+        _live && !_isViewer && _service.renderersReady;
+    final showRemote =
+        _live && _isViewer && _service.renderersReady;
     return Container(
       height: 220,
       decoration: BoxDecoration(

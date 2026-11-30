@@ -11,28 +11,37 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// In-app update from GitHub releases — no Play Store, no manual
 /// download. The flow, exactly like Moan's updater:
-///   1. Ask the GitHub API for the latest release of [githubRepo].
-///   2. If its tag is newer than the installed version, pick the
-///      APK asset that matches this phone's ABI (arm64-v8a on the
-///      realme 7 Pro) — the 3 split APKs come from `flutterrelease`.
+///   1. Find the latest release WITHOUT the GitHub API: GET
+///      github.com/<repo>/releases/latest with redirects off — the
+///      302 `location` header contains the tag (…/tag/vX.Y.Z). The
+///      API (60 unauthenticated req/hour per IP) is unusable on
+///      shared Bangladeshi mobile/Wi-Fi CGNAT, where strangers burn
+///      the quota — the redirect endpoint has no such quota.
+///   2. Build the APK download URL by the release convention
+///      (flutterrelease names assets burak-<tag>-<abi>.apk), picking
+///      this phone's ABI — no API asset listing needed.
 ///   3. Download it with a progress bar, then open it in the
 ///      system installer. Android asks once to allow "Install
 ///      unknown apps" for burak (system rule for sideloaded apps);
 ///      after that the update installs over the current app and all
 ///      chats, login and settings stay as they are.
 ///
-/// A failed check (offline, GitHub API down, rate limit) returns
-/// null AND sets [lastCheckError] — the Update screen shows that
-/// reason instead of lying "You are up to date". The silent
-/// auto-check on launch still stays silent (it only shows a dialog
-/// when an update really exists).
+/// The GitHub API is kept ONLY as a fallback for a manual check
+/// (Update screen) when the redirect gives no tag — and a 403 there
+/// reports a friendly rate-limit line, never a raw error.
+/// Auto-checks run at most once per 24h and fail silently.
 ///
-/// The public GitHub API allows 60 unauthenticated requests per
-/// hour per IP — and on a shared mobile/Wi-Fi network that IP is
-/// shared with many people, so the limit CAN run out. To survive
-/// that, the last release JSON + ETag are cached: a repeat check
-/// sends If-None-Match, and GitHub's 304 reply does not count
-/// against the limit.
+/// A failed check (offline, GitHub down, rate limit) returns null
+/// AND sets [lastCheckError] — the Update screen shows that reason
+/// instead of lying "You are up to date". The silent auto-check on
+/// launch still stays silent (it only shows a dialog when an update
+/// really exists).
+///
+/// A check that finds NO release published at all (GitHub answers
+/// 404 — no releases exist yet) is NOT a failure: it sets
+/// [lastCheckNoRelease] and leaves [lastCheckError] null, so the
+/// Update screen can show a calm "No update published yet" state
+/// instead of a scary red error.
 class UpdateInfo {
   const UpdateInfo({
     required this.tag,
@@ -74,12 +83,21 @@ class AppUpdater {
 
   static const _apkName = 'burak-update.apk';
 
+  /// Last auto-check epoch ms — auto-checks run at most once per
+  /// 24h (manual checks ignore this key).
+  static const _lastAutoCheckKey = 'updater_last_auto_check_ms';
+
   bool _checkedThisLaunch = false;
   String? _currentVersion;
 
   /// Why the last check failed (null when it succeeded, even when
   /// there is no newer version). The Update screen shows this.
   String? lastCheckError;
+
+  /// True when the last check found that NO release is published on
+  /// GitHub yet (redirect and/or API answered 404). Not an error —
+  /// the Update screen shows "No update published yet" for this.
+  bool lastCheckNoRelease = false;
 
   /// Installed version, e.g. 1.0.4 (from pubspec.yaml, no +build).
   Future<String> currentVersion() async {
@@ -90,63 +108,26 @@ class AppUpdater {
   /// Ask GitHub for the latest release. Returns the update when a
   /// newer version exists with an APK for this phone, else null.
   /// On failure returns null and sets [lastCheckError].
+  /// Manual check (Update screen) — NOT throttled.
   Future<UpdateInfo?> checkForUpdate() async {
     lastCheckError = null;
+    lastCheckNoRelease = false;
     try {
       final current = await currentVersion();
-      final prefs = await SharedPreferences.getInstance();
-      final etag = prefs.getString('updater_etag');
-      final cachedJson = prefs.getString('updater_release_json');
-      final res = await http
-          .get(
-            Uri.parse(
-              'https://api.github.com/repos/$githubRepo/releases/latest',
-            ),
-            headers: {
-              'Accept': 'application/vnd.github+json',
-              'User-Agent': 'burak-app',
-              if (etag != null) 'If-None-Match': etag,
-            },
-          )
-          .timeout(const Duration(seconds: 15));
-      final Map<String, dynamic> data;
-      if (res.statusCode == 304 && cachedJson != null) {
-        // Nothing changed since the last check — reuse the cached
-        // release. A 304 does not count against GitHub's limit.
-        data = jsonDecode(cachedJson) as Map<String, dynamic>;
-      } else if (res.statusCode == 200) {
-        data = jsonDecode(res.body) as Map<String, dynamic>;
-        final newEtag = res.headers['etag'];
-        if (newEtag != null) {
-          await prefs.setString('updater_etag', newEtag);
-        }
-        await prefs.setString('updater_release_json', res.body);
-      } else {
-        lastCheckError = res.statusCode == 403
-            ? 'GitHub limit for this network is used up right now. Try again in a bit, or switch network (Wi-Fi / mobile data).'
-            : 'GitHub returned ${res.statusCode}. Try again.';
-        return null;
+      // Quota-free path first: the /releases/latest redirect.
+      final tag = await _latestTagViaRedirect();
+      if (tag != null && tag.isNotEmpty) {
+        final version = tag.startsWith('v') ? tag.substring(1) : tag;
+        if (!_isNewer(version, current)) return null;
+        return _updateInfoForTag(tag, version);
       }
-      final tag = (data['tag_name'] as String? ?? '').trim();
-      final version = tag.startsWith('v') ? tag.substring(1) : tag;
-      if (version.isEmpty || !_isNewer(version, current)) return null;
-      final asset = _pickApkAsset(
-        (data['assets'] as List? ?? []).cast<Map<String, dynamic>>(),
-        await _supportedAbis(),
-      );
-      if (asset == null) {
-        lastCheckError =
-            'Release ${tag.isEmpty ? 'found' : tag} has no APK for this phone.';
-        return null;
-      }
-      return UpdateInfo(
-        tag: tag,
-        version: version,
-        notes: (data['body'] as String? ?? '').trim(),
-        downloadUrl: asset['browser_download_url'] as String? ?? '',
-        fileName: asset['name'] as String? ?? 'burak-update.apk',
-        sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
-      );
+      // The redirect said 404 (no release published at all) — the
+      // API would answer the same 404, so skip it. lastCheckError
+      // stays null: this is the calm no-release state, not a failure.
+      if (lastCheckNoRelease) return null;
+      // No tag from the redirect (GitHub changed the redirect) —
+      // fall back to the API, once.
+      return await _checkForUpdateViaApi(current);
     } on TimeoutException {
       lastCheckError =
           'Timed out reaching GitHub. Check your connection and try again.';
@@ -158,12 +139,157 @@ class AppUpdater {
     }
   }
 
-  /// Auto-check, at most once per app launch. Home calls this; a
-  /// second call in the same launch returns null at once.
+  /// Latest release tag via the quota-free redirect:
+  /// GET https://github.com/<repo>/releases/latest with redirects
+  /// off returns 302 with `location: .../releases/tag/vX.Y.Z`.
+  /// Returns null when there is no redirect (no releases) or the
+  /// tag cannot be read. No api.github.com call happens here.
+  /// A 404 means no release is published at all — it sets
+  /// [lastCheckNoRelease] so the Update screen can say so plainly
+  /// instead of showing a generic failure.
+  Future<String?> _latestTagViaRedirect() async {
+    final client = http.Client();
+    try {
+      final req = http.Request(
+        'GET',
+        Uri.parse('https://github.com/$githubRepo/releases/latest'),
+      );
+      req.followRedirects = false;
+      req.headers['User-Agent'] = 'burak-app';
+      final res = await client
+          .send(req)
+          .timeout(const Duration(seconds: 15));
+      // Drain the (empty) body so the connection can be reused.
+      await res.stream.drain();
+      if (res.statusCode == 404) {
+        lastCheckNoRelease = true;
+        return null;
+      }
+      final location = res.headers['location'] ?? '';
+      if (location.isEmpty) return null;
+      final marker = '/tag/';
+      final i = location.indexOf(marker);
+      if (i < 0) return null;
+      final tag = location.substring(i + marker.length).trim();
+      return tag.isEmpty ? null : tag;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close();
+    }
+  }
+
+  /// APK download URL by the release convention: flutterrelease
+  /// publishes assets named burak-<tag>-<abi>.apk (tag keeps its
+  /// leading v, e.g. burak-v1.1.7-arm64-v8a.apk). No API needed.
+  Future<UpdateInfo> _updateInfoForTag(String tag, String version) async {
+    final abis = await _supportedAbis();
+    final abi = abis.isNotEmpty ? abis.first : 'arm64-v8a';
+    final fileName = 'burak-$tag-$abi.apk';
+    return UpdateInfo(
+      tag: tag,
+      version: version,
+      notes: '',
+      downloadUrl:
+          'https://github.com/$githubRepo/releases/download/$tag/$fileName',
+      fileName: fileName,
+      sizeBytes: 0,
+    );
+  }
+
+  /// GitHub API fallback, used ONLY by a manual check when the
+  /// redirect gave no tag. Kept because it also returns release
+  /// notes + exact asset sizes. A 403 here is the shared-network
+  /// rate limit — reported in plain words, never as a raw 403.
+  Future<UpdateInfo?> _checkForUpdateViaApi(String current) async {
+    final prefs = await SharedPreferences.getInstance();
+    final etag = prefs.getString('updater_etag');
+    final cachedJson = prefs.getString('updater_release_json');
+    final res = await http
+        .get(
+          Uri.parse(
+            'https://api.github.com/repos/$githubRepo/releases/latest',
+          ),
+          headers: {
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'burak-app',
+            if (etag != null) 'If-None-Match': etag,
+          },
+        )
+        .timeout(const Duration(seconds: 15));
+    final Map<String, dynamic> data;
+    if (res.statusCode == 304 && cachedJson != null) {
+      // Nothing changed since the last check — reuse the cached
+      // release. A 304 does not count against GitHub's limit.
+      data = jsonDecode(cachedJson) as Map<String, dynamic>;
+    } else if (res.statusCode == 200) {
+      data = jsonDecode(res.body) as Map<String, dynamic>;
+      final newEtag = res.headers['etag'];
+      if (newEtag != null) {
+        await prefs.setString('updater_etag', newEtag);
+      }
+      await prefs.setString('updater_release_json', res.body);
+    } else {
+      // 404 here too: no release exists at all — the calm
+      // no-release state, not an error.
+      if (res.statusCode == 404) {
+        lastCheckNoRelease = true;
+        return null;
+      }
+      lastCheckError = res.statusCode == 403 || res.statusCode == 429
+          ? "GitHub's update check is rate-limited on this network right now. Try again later or switch network — your chats are unaffected."
+          : 'GitHub returned ${res.statusCode}. Try again.';
+      return null;
+    }
+    final tag = (data['tag_name'] as String? ?? '').trim();
+    final version = tag.startsWith('v') ? tag.substring(1) : tag;
+    if (version.isEmpty || !_isNewer(version, current)) return null;
+    final asset = _pickApkAsset(
+      (data['assets'] as List? ?? []).cast<Map<String, dynamic>>(),
+      await _supportedAbis(),
+    );
+    if (asset == null) {
+      // API listed no usable asset — fall back to the conventional
+      // download URL for this phone's ABI.
+      return _updateInfoForTag(tag, version);
+    }
+    return UpdateInfo(
+      tag: tag,
+      version: version,
+      notes: (data['body'] as String? ?? '').trim(),
+      downloadUrl: asset['browser_download_url'] as String? ?? '',
+      fileName: asset['name'] as String? ?? 'burak-update.apk',
+      sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  /// Auto-check, at most once per app launch AND at most once per
+  /// 24h. Home calls this; a second call in the same launch returns
+  /// null at once. Failures are SILENT here — lastCheckError is
+  /// cleared so a rate-limited network never shows a scary error
+  /// on launch. Use [checkForUpdate] for a manual check.
   Future<UpdateInfo?> checkOncePerLaunch() async {
     if (_checkedThisLaunch) return null;
     _checkedThisLaunch = true;
-    return checkForUpdate();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final last = prefs.getInt(_lastAutoCheckKey) ?? 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (now - last < const Duration(hours: 24).inMilliseconds) {
+        return null;
+      }
+      await prefs.setInt(_lastAutoCheckKey, now);
+    } catch (_) {
+      // Prefs unavailable — still try once rather than blocking.
+    }
+    try {
+      return await checkForUpdate();
+    } catch (_) {
+      return null;
+    } finally {
+      // Auto path never surfaces an error.
+      lastCheckError = null;
+    }
   }
 
   /// Downloads the APK to the app cache, calling [onProgress] with

@@ -3,6 +3,7 @@ package com.example.signalclone
 
 import android.content.Intent
 import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -46,6 +47,42 @@ class MainActivity : FlutterActivity() {
                     }
                 } else {
                     result.notImplemented()
+                }
+            }
+        // Screen Share foreground service (channel "burak/share").
+        // MediaProjection on Android 14+ must run from a foreground
+        // service of type mediaProjection, and on Android 12/13 the
+        // capture dies without one. Dart calls startProjectionService
+        // BEFORE getDisplayMedia and stopProjectionService when the
+        // share ends. Both calls always answer true/false and never
+        // throw to Dart — a missing/failed service must never block
+        // the capture itself, which reports its own error.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/share")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startProjectionService" -> {
+                        try {
+                            val intent = Intent(
+                                this,
+                                MediaProjectionService::class.java,
+                            )
+                            ContextCompat.startForegroundService(this, intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "stopProjectionService" -> {
+                        try {
+                            stopService(
+                                Intent(this, MediaProjectionService::class.java),
+                            )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
                 }
             }
     }

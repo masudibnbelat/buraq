@@ -8,6 +8,15 @@ import '../widgets/responsive.dart';
 /// release notes, Download with a progress bar, then Install.
 /// Reached from Settings → "Check for updates", and from the
 /// "Update available" dialog Home shows once per launch.
+///
+/// States (kept honest, never a lie):
+/// * an update exists → version rows + Download / Install.
+/// * up to date → calm "You are up to date."
+/// * NO release published on GitHub yet (404) → "No update
+///   published yet" in a neutral tone — NOT a red error. Until a
+///   release (tag + APK) is published in the public repo, there is
+///   simply nothing to download, and no code can invent one.
+/// * rate-limited / offline → the plain reason, in the error colour.
 class UpdateScreen extends StatefulWidget {
   const UpdateScreen({super.key, this.knownUpdate});
   final UpdateInfo? knownUpdate;
@@ -24,6 +33,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
   double _progress = 0;
   String? _downloadedPath;
   String? _error;
+  bool _noRelease = false;
 
   @override
   void initState() {
@@ -43,15 +53,18 @@ class _UpdateScreenState extends State<UpdateScreen> {
     setState(() {
       _checking = true;
       _error = null;
+      _noRelease = false;
     });
     final latest = await AppUpdater.instance.checkForUpdate();
     if (!mounted) return;
     setState(() {
       _checking = false;
       _latest = latest;
+      _noRelease = AppUpdater.instance.lastCheckNoRelease;
       // A failed check must say so — showing "You are up to date"
-      // when GitHub was never reached hid real updates.
-      _error = latest == null
+      // when GitHub was never reached hid real updates. The
+      // no-release state has no error at all (see _noRelease).
+      _error = latest == null && !_noRelease
           ? AppUpdater.instance.lastCheckError
           : null;
     });
@@ -95,6 +108,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final latest = _latest;
+    final muted = TextStyle(color: scheme.onSurfaceVariant, fontSize: 14);
     return Scaffold(
       appBar: AppBar(title: const Text('App update')),
       body: ResponsiveCenter(
@@ -104,57 +118,116 @@ class _UpdateScreenState extends State<UpdateScreen> {
           children: [
             Card(
               child: Padding(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 24,
+                  horizontal: 20,
+                ),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    // Big update icon in a soft primary-tinted circle.
+                    Container(
+                      width: 72,
+                      height: 72,
+                      decoration: BoxDecoration(
+                        color: scheme.primaryContainer,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.system_update_rounded,
+                        size: 36,
+                        color: scheme.primary,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'burak',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 20),
                     Row(
                       children: [
-                        const Icon(Icons.system_update_rounded, size: 28),
-                        const SizedBox(width: 12),
-                        const Text(
-                          'burak',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
+                        Text('Installed', style: muted),
+                        const Spacer(),
+                        Text(
+                          _current ?? '…',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                    Text('Installed: ${_current ?? '…'}'),
-                    const SizedBox(height: 4),
-                    Text(
-                      latest == null
-                          ? 'Latest: ${_checking ? 'checking…' : '—'}'
-                          : 'Latest: ${latest.version}${_sizeLabel(latest.sizeBytes)}',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: latest == null ? null : scheme.primary,
-                      ),
+                    const Divider(height: 24),
+                    Row(
+                      children: [
+                        Text('Latest', style: muted),
+                        const Spacer(),
+                        Text(
+                          latest == null
+                              ? (_checking ? 'checking…' : '—')
+                              : '${latest.version}${_sizeLabel(latest.sizeBytes)}',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: latest == null ? null : scheme.primary,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
             ),
             if (_checking) ...[
-              const SizedBox(height: 16),
+              const SizedBox(height: 24),
               const Center(child: CircularProgressIndicator()),
+              const SizedBox(height: 12),
+              Center(
+                child: Text('Checking for updates…', style: muted),
+              ),
             ],
-            if (!_checking && latest == null && _error == null) ...[
-              const SizedBox(height: 16),
-              const Text(
-                'You are up to date.',
-                style: TextStyle(fontSize: 16),
+            if (!_checking && latest == null && _error == null && !_noRelease) ...[
+              const SizedBox(height: 24),
+              Row(
+                children: [
+                  Icon(
+                    Icons.check_circle_rounded,
+                    color: scheme.primary,
+                    size: 24,
+                  ),
+                  const SizedBox(width: 10),
+                  const Text(
+                    'You are up to date.',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                ],
               ),
               const SizedBox(height: 4),
+              Padding(
+                padding: const EdgeInsets.only(left: 34),
+                child: Text(
+                  'New releases from GitHub appear here automatically.',
+                  style: muted,
+                ),
+              ),
+            ],
+            if (!_checking && latest == null && _noRelease) ...[
+              const SizedBox(height: 24),
               const Text(
-                'New releases from GitHub appear here automatically.',
-                style: TextStyle(fontSize: 13),
+                'No update published yet',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'No release is published on GitHub yet, so there is nothing to download. Publish a release (tag + APK) and check again.',
+                style: muted,
               ),
             ],
             if (!_checking && latest == null && _error != null) ...[
-              const SizedBox(height: 16),
+              const SizedBox(height: 24),
               Text(
                 "Couldn't check for updates.",
                 style: TextStyle(
@@ -168,7 +241,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
             ],
             if (latest != null) ...[
               if (latest.notes.isNotEmpty) ...[
-                const SizedBox(height: 16),
+                const SizedBox(height: 24),
                 const Text(
                   "What's new",
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
@@ -176,28 +249,43 @@ class _UpdateScreenState extends State<UpdateScreen> {
                 const SizedBox(height: 8),
                 Text(latest.notes),
               ],
-              const SizedBox(height: 20),
+              const SizedBox(height: 24),
               if (_downloadedPath == null) ...[
                 if (_downloading) ...[
-                  LinearProgressIndicator(value: _progress),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: _progress,
+                      minHeight: 6,
+                    ),
+                  ),
                   const SizedBox(height: 8),
-                  Text('Downloading… ${(_progress * 100).toStringAsFixed(0)}%'),
+                  Text(
+                    'Downloading… ${(_progress * 100).toStringAsFixed(0)}%',
+                    style: muted,
+                  ),
                 ] else
-                  FilledButton.icon(
-                    onPressed: _download,
-                    icon: const Icon(Icons.download_rounded),
-                    label: Text('Download ${latest.version}'),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _download,
+                      icon: const Icon(Icons.download_rounded),
+                      label: Text('Download ${latest.version}'),
+                    ),
                   ),
               ] else ...[
-                FilledButton.icon(
-                  onPressed: _install,
-                  icon: const Icon(Icons.install_mobile_rounded),
-                  label: const Text('Install update'),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _install,
+                    icon: const Icon(Icons.install_mobile_rounded),
+                    label: const Text('Install update'),
+                  ),
                 ),
                 const SizedBox(height: 8),
-                const Text(
+                Text(
                   'Android will ask once to allow installing from burak, then the update installs over the current app — chats and login stay as they are.',
-                  style: TextStyle(fontSize: 13),
+                  style: muted,
                 ),
               ],
             ],
@@ -207,11 +295,13 @@ class _UpdateScreenState extends State<UpdateScreen> {
               const SizedBox(height: 12),
               Text(_error!, style: TextStyle(color: scheme.error)),
             ],
-            const SizedBox(height: 20),
-            OutlinedButton.icon(
-              onPressed: _checking ? null : _check,
-              icon: const Icon(Icons.refresh_rounded),
-              label: const Text('Check again'),
+            const SizedBox(height: 16),
+            Center(
+              child: TextButton.icon(
+                onPressed: _checking ? null : _check,
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Check again'),
+              ),
             ),
           ],
         ),

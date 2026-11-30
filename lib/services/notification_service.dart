@@ -68,6 +68,10 @@ class NotificationService {
   /// Null = no handler wired yet (tap just opens the app).
   void Function(String payload)? onNotificationTap;
 
+  /// init() only initialises the plugin — it never asks for
+  /// permissions. The permission dialogs live in [requestPermissions],
+  /// called once after the first frame (fire-and-forget from main),
+  /// so app startup never waits on a dialog.
   Future<void> init() async {
     if (_ready || kIsWeb) return;
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
@@ -85,30 +89,44 @@ class NotificationService {
           }
         },
       );
-      // Android 13+: ask once. If the user says no, notifications
-      // simply never appear — messaging still works in-app.
-      try {
-        await _plugin
-            .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin
-            >()
-            ?.requestNotificationsPermission();
-      } catch (_) {}
-      // Android 14+: full-screen intent needs its own permission.
-      // If denied, the call still shows as a high-priority heads-up
-      // notification instead of full-screen.
-      try {
-        await _plugin
-            .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin
-            >()
-            ?.requestFullScreenIntentPermission();
-      } catch (_) {}
       _ready = true;
     } catch (_) {
       _ready = false;
     }
   }
+
+  /// Ask for notification + full-screen-intent permission once.
+  /// Fire-and-forget: never awaited before the first frame. If the
+  /// user says no, notifications simply never appear — messaging
+  /// still works in-app.
+  Future<void> requestPermissions() async {
+    if (!_ready || kIsWeb) return;
+    // Android 13+: ask once.
+    try {
+      await _plugin
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >()
+          ?.requestNotificationsPermission();
+    } catch (_) {}
+    // Android 14+: full-screen intent needs its own permission.
+    // If denied, the call still shows as a high-priority heads-up
+    // notification instead of full-screen.
+    try {
+      await _plugin
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >()
+          ?.requestFullScreenIntentPermission();
+    } catch (_) {}
+  }
+
+  /// Stable id per chat, so a message in one chat never overwrites
+  /// another chat's notification (the old single id 1001 did).
+  /// Within one app run the same chat reuses its id, so a new
+  /// message from the same person updates that notification.
+  static int messageIdForChat(String chatId) =>
+      2000 + (chatId.hashCode % 10000).abs();
 
   AndroidNotificationDetails get _messageDetails =>
       const AndroidNotificationDetails(
@@ -141,7 +159,8 @@ class NotificationService {
 
   /// Fast background message notification. Shows the sender + a
   /// short preview (never the full E2EE payload — the preview is
-  /// what the app already displays in the chat list).
+  /// what the app already displays in the chat list). Each chat
+  /// gets its own notification id (see [messageIdForChat]).
   Future<void> showMessage({
     required String senderName,
     required String preview,
@@ -150,7 +169,7 @@ class NotificationService {
     if (!_ready) return;
     try {
       await _plugin.show(
-        id: _messageNotificationId,
+        id: messageIdForChat(chatId),
         title: senderName,
         body: preview,
         notificationDetails: NotificationDetails(android: _messageDetails),
@@ -186,10 +205,17 @@ class NotificationService {
     } catch (_) {}
   }
 
-  Future<void> cancelMessage() async {
+  /// Cancel one chat's message notification (or, with no chat id,
+  /// the legacy single id — kept for callers that predate per-chat
+  /// ids).
+  Future<void> cancelMessage([String? chatId]) async {
     if (!_ready) return;
     try {
-      await _plugin.cancel(id: _messageNotificationId);
+      await _plugin.cancel(
+        id: chatId == null
+            ? _messageNotificationId
+            : messageIdForChat(chatId),
+      );
     } catch (_) {}
   }
 

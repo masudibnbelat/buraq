@@ -78,6 +78,17 @@ class DeliveryReceipt {
 /// first. Never call dispose() from a screen — only cancel your own
 /// subscriptions.
 ///
+/// RECONNECT (v1.1.7): the socket is NOT assumed alive. `connected`
+/// turns true only after the WebSocket handshake succeeds
+/// ([WebSocketChannel.ready]). Any drop — Render free tier sleeping
+/// after ~15 min idle, Wi-Fi/mobile switch, phone sleep, app
+/// backgrounded — schedules a reconnect with exponential backoff
+/// (1s, 2s, 5s, 10s, 30s max) until it succeeds, and the offline
+/// outbox is flushed on every reconnect. A 25s ping watches for a
+/// half-open (silent-dead) socket: no frame for 60s forces a
+/// reconnect. Screens never have to re-call [connect]; [reconnectIfNeeded]
+/// (called on app resume) is enough.
+///
 /// ENVELOPE FORMAT (client-side, server is an opaque relay):
 /// base64(json {"from": "<my username>", "kind": "message"|"request"|"accept",
 /// "text": "..."}). The server sends `from` as a user id, so the
@@ -115,6 +126,20 @@ class ChatService {
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   String? _token;
   String _myUsername = '';
+
+  /// Reconnect state (v1.1.7): backoff timer, attempt count, ping
+  /// timer, last-frame timestamp, and a generation counter so a
+  /// late callback from a dead socket can never kill its replacement.
+  Timer? _reconnectTimer;
+  Timer? _pingTimer;
+  int _reconnectAttempt = 0;
+  int _socketGeneration = 0;
+  DateTime? _lastFrameAt;
+  bool _connecting = false;
+  bool _manualDisconnect = false;
+
+  /// Backoff steps in seconds (1s, 2s, 5s, 10s, then 30s forever).
+  static const _backoffSecs = <int>[1, 2, 5, 10, 30];
 
   /// True while the socket is open.
   final ValueNotifier<bool> connected = ValueNotifier<bool>(false);
@@ -178,39 +203,161 @@ class ChatService {
         '${hex.substring(20)}';
   }
 
-  /// Idempotent: reconnecting with the same token does nothing.
+  /// Idempotent: reconnecting with the same token while live does
+  /// nothing. A fresh [connect] always (re)starts the socket with a
+  /// reset backoff — it is safe to call from Home/ChatScreen init.
   void connect(String token, {String username = ''}) {
     if (_channel != null && connected.value && _token == token) return;
     _token = token;
     _myUsername = username;
-    disconnectSocketOnly();
-    try {
-      _channel = WebSocketChannel.connect(Uri.parse(ApiConfig.wsUrl(token)));
-    } catch (_) {
-      connected.value = false;
-      return;
-    }
-    connected.value = true;
-    _subscription = _channel!.stream.listen(
-      (event) => _onFrame(event),
-      onError: (_) => connected.value = false,
-      onDone: () => connected.value = false,
-      cancelOnError: false,
-    );
-    // Flush anything queued while offline, in order.
-    unawaited(flushOutbox());
+    _manualDisconnect = false;
+    _reconnectAttempt = 0;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _openSocket();
     _listenConnectivity();
   }
 
+  /// Reconnect right now if the socket is down (app resume, user
+  /// action). No-op when already connected, already connecting, or
+  /// when no token was ever given / the socket was closed on purpose
+  /// (logout). Backoff resets so the next failure starts at 1s.
+  void reconnectIfNeeded() {
+    if (_token == null || _manualDisconnect) return;
+    if (connected.value || _connecting) return;
+    _reconnectAttempt = 0;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _openSocket();
+  }
+
+  /// Same as [reconnectIfNeeded] but also (re)stores the credentials
+  /// first — for callers that have a fresh token/username.
+  void ensureConnected(String token, {String username = ''}) {
+    _token = token;
+    if (username.isNotEmpty) _myUsername = username;
+    _manualDisconnect = false;
+    reconnectIfNeeded();
+  }
+
+  /// Open (or re-open) the socket. `connected` stays FALSE until the
+  /// handshake actually succeeds ([WebSocketChannel.ready]) — a
+  /// message sent before that is queued in the outbox, never dropped
+  /// into a dead socket.
+  void _openSocket() {
+    final token = _token;
+    if (token == null || token.isEmpty || _manualDisconnect) return;
+    if (_connecting) return;
+    _tearDownSocket();
+    _connecting = true;
+    _socketGeneration++;
+    final gen = _socketGeneration;
+    late final WebSocketChannel channel;
+    try {
+      channel = WebSocketChannel.connect(Uri.parse(ApiConfig.wsUrl(token)));
+    } catch (_) {
+      _connecting = false;
+      _onSocketLost(gen);
+      return;
+    }
+    _channel = channel;
+    _subscription = channel.stream.listen(
+      (event) => _onFrame(event),
+      onError: (_) => _onSocketLost(gen),
+      onDone: () => _onSocketLost(gen),
+      cancelOnError: false,
+    );
+    // Handshake watchdog: if `ready` never settles (network
+    // black-hole, sleeping server), don't wait forever — treat it
+    // as a lost socket so the backoff can try again.
+    Timer(const Duration(seconds: 15), () {
+      if (gen == _socketGeneration && _connecting && _channel == channel) {
+        _onSocketLost(gen);
+      }
+    });
+    channel.ready.then((_) {
+      // A newer socket may already have replaced this one.
+      if (gen != _socketGeneration || _channel != channel) return;
+      _connecting = false;
+      connected.value = true;
+      _reconnectAttempt = 0;
+      _lastFrameAt = DateTime.now();
+      _startPing();
+      // Flush anything queued while offline, in order.
+      unawaited(flushOutbox());
+    }).catchError((_) {
+      if (gen != _socketGeneration) return;
+      _connecting = false;
+      _onSocketLost(gen);
+    });
+  }
+
+  /// The socket died (error, close, or failed handshake). Tear it
+  /// down and schedule a reconnect — unless this was a deliberate
+  /// close or a stale callback from an already-replaced socket.
+  void _onSocketLost(int gen) {
+    if (gen != _socketGeneration) return;
+    if (_manualDisconnect) return;
+    _connecting = false;
+    _tearDownSocket();
+    _scheduleReconnect();
+  }
+
+  void _scheduleReconnect() {
+    if (_manualDisconnect || _token == null) return;
+    if (_reconnectTimer != null) return;
+    final step = _reconnectAttempt < _backoffSecs.length
+        ? _backoffSecs[_reconnectAttempt]
+        : _backoffSecs.last;
+    // Small jitter so two phones never retry in lock-step.
+    final jitterMs = Random().nextInt(1000);
+    _reconnectTimer = Timer(
+      Duration(milliseconds: step * 1000 + jitterMs),
+      () {
+        _reconnectTimer = null;
+        if (_manualDisconnect || _token == null) return;
+        _reconnectAttempt++;
+        _openSocket();
+      },
+    );
+  }
+
+  /// 25s heartbeat: a ping keeps idle sockets (and Render's proxy)
+  /// from silently dying, and a socket that answers nothing for 60s
+  /// — half-open, dead without a close frame — is force-reconnected.
+  void _startPing() {
+    _pingTimer?.cancel();
+    _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+      if (!connected.value || _channel == null) {
+        _pingTimer?.cancel();
+        _pingTimer = null;
+        return;
+      }
+      final last = _lastFrameAt;
+      if (last != null &&
+          DateTime.now().difference(last).inSeconds >= 60) {
+        // Silent for 60s: force a reconnect.
+        _tearDownSocket();
+        _scheduleReconnect();
+        return;
+      }
+      try {
+        _channel!.sink.add(jsonEncode({'type': 'ping'}));
+      } catch (_) {
+        _tearDownSocket();
+        _scheduleReconnect();
+      }
+    });
+  }
+
   /// Watch for the network coming back (Wi-Fi / mobile on, airplane
-  /// mode off). The socket itself is re-opened by Home/ChatScreen
-  /// calling [connect] on resume; this listener only flushes the
-  /// outbox once a socket is live again, so a reconnect never
-  /// leaves queued messages sitting unsent.
+  /// mode off). The socket is re-opened here now — previously this
+  /// only flushed the outbox, so a dead socket stayed dead even
+  /// after the network returned.
   void _listenConnectivity() {
     _connectivitySub ??= Connectivity().onConnectivityChanged.listen((results) {
       final online = results.any((r) => r != ConnectivityResult.none);
-      if (online && isConnected) unawaited(flushOutbox());
+      if (online) reconnectIfNeeded();
     });
   }
 
@@ -237,36 +384,57 @@ class ChatService {
   }) {
     final id = clientMsgId ?? newClientMsgId();
     if (_channel == null || !connected.value) {
-      unawaited(
-        LocalDb.instance.enqueue(
-          OutboxMessage(
-            clientMsgId: id,
-            chatId: chatId ?? toUsername,
-            toUsername: toUsername,
-            kind: kind,
-            text: text,
-            mediaId: mediaId,
-            mediaKind: mediaKind,
-            fileName: fileName,
-            viewOnce: viewOnce,
-            waveform: waveform,
-          ),
-        ),
-      );
+      unawaited(_enqueue(id, toUsername, text, kind, mediaId, mediaKind,
+          fileName, viewOnce, waveform, chatId));
       return id;
     }
-    _sendFrame(
-      id: id,
-      toUsername: toUsername,
-      text: text,
-      kind: kind,
-      mediaId: mediaId,
-      mediaKind: mediaKind,
-      fileName: fileName,
-      viewOnce: viewOnce,
-      waveform: waveform,
-    );
+    try {
+      _sendFrame(
+        id: id,
+        toUsername: toUsername,
+        text: text,
+        kind: kind,
+        mediaId: mediaId,
+        mediaKind: mediaKind,
+        fileName: fileName,
+        viewOnce: viewOnce,
+        waveform: waveform,
+      );
+    } catch (_) {
+      // The socket died between the check and the write — queue it
+      // instead of losing it. The reconnect flush sends it.
+      unawaited(_enqueue(id, toUsername, text, kind, mediaId, mediaKind,
+          fileName, viewOnce, waveform, chatId));
+    }
     return id;
+  }
+
+  Future<void> _enqueue(
+    String id,
+    String toUsername,
+    String text,
+    String kind,
+    String? mediaId,
+    String? mediaKind,
+    String? fileName,
+    bool viewOnce,
+    List<double> waveform,
+    String? chatId,
+  ) {
+    return LocalDb.instance.enqueue(
+      OutboxMessage(
+        clientMsgId: id,
+        chatId: chatId ?? toUsername,
+        toUsername: toUsername,
+        kind: kind,
+        text: text,
+        mediaId: mediaId,
+        mediaKind: mediaKind,
+        fileName: fileName,
+        viewOnce: viewOnce,
+        waveform: waveform,
+      ),
+    );
   }
 
   void _sendFrame({
@@ -349,7 +517,11 @@ class ChatService {
 
   void sendTyping(String toUsername) {
     if (_channel == null || !connected.value) return;
-    _channel!.sink.add(jsonEncode({'type': 'typing', 'to': toUsername}));
+    try {
+      _channel!.sink.add(jsonEncode({'type': 'typing', 'to': toUsername}));
+    } catch (_) {
+      // Socket died mid-write — typing is best-effort, drop it.
+    }
   }
 
   /// Tell the sender this message reached my device. Sent for every
@@ -418,9 +590,14 @@ class ChatService {
     required Map<String, dynamic> payload,
   }) {
     if (_channel == null || !connected.value) return;
-    _channel!.sink.add(
-      jsonEncode({'type': 'signal', 'to': toUsername, 'payload': payload}),
-    );
+    try {
+      _channel!.sink.add(
+        jsonEncode({'type': 'signal', 'to': toUsername, 'payload': payload}),
+      );
+    } catch (_) {
+      // Socket died mid-write — the call/share signal is lost, but
+      // the reconnect (not a crash) is what matters here.
+    }
   }
 
   void _onFrame(dynamic event) {
@@ -430,8 +607,16 @@ class ChatService {
     } catch (_) {
       return;
     }
+    // Any frame proves the socket is alive (heartbeat watchdog).
+    _lastFrameAt = DateTime.now();
     final type = data['type'] as String? ?? '';
     switch (type) {
+      case 'pong':
+        // Heartbeat reply — nothing to do.
+        return;
+      case 'error':
+        // Server-side frame error (e.g. unknown type) — ignore.
+        return;
       case 'message':
         final id = data['id'] as String? ?? '';
         // Dedup: a reconnect can re-deliver a stored envelope.
@@ -461,7 +646,9 @@ class ChatService {
         // Confirm receipt so the server deletes its stored copy,
         // and tell the sender it reached this device (double tick).
         if (id.isNotEmpty) {
-          _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
+          try {
+            _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
+          } catch (_) {}
           if (decoded.$1.isNotEmpty) sendDelivered(id, decoded.$1);
         }
       case 'sent':
@@ -552,14 +739,29 @@ class ChatService {
     }
   }
 
-  void disconnectSocketOnly() {
+  /// Tear the current socket down without touching the reconnect
+  /// schedule (used when opening a replacement socket, and by the
+  /// ping watchdog when the socket is silent-dead).
+  void _tearDownSocket() {
     _subscription?.cancel();
     _subscription = null;
+    _pingTimer?.cancel();
+    _pingTimer = null;
     try {
       _channel?.sink.close();
     } catch (_) {}
     _channel = null;
     connected.value = false;
+  }
+
+  /// Deliberate close (logout). Cancels any pending reconnect — the
+  /// socket must NOT come back on its own after logout.
+  void disconnectSocketOnly() {
+    _manualDisconnect = true;
+    _connecting = false;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _tearDownSocket();
   }
 
   /// Only call at app shutdown. Screens must NOT call this — the

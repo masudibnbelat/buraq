@@ -13,11 +13,10 @@ enum CallStatus { idle, calling, incoming, connected, ended }
 ///
 /// Signaling rides the existing WebSocket: the server relays `signal`
 /// frames live (SDP/ICE are opaque to it, never stored) — see ws.rs.
-/// Media is peer-to-peer. Google's free STUN is used for NAT
-/// traversal, so calls work on the same network and most home Wi-Fi.
-/// Symmetric NATs and some mobile networks need a TURN server — not
-/// wired yet, so a call that never connects across mobile data is a
-/// TURN problem, not a bug in this file.
+/// Media is peer-to-peer. Google's free STUN is tried first; the
+/// free OpenRelay TURN (openrelayproject) is the fallback for
+/// symmetric NATs and mobile data, where STUN-only calls never
+/// connect. No paid TURN anywhere.
 ///
 /// One call at a time. The service is a singleton; CallScreen reads
 /// everything from here, and Home listens to `incoming` so an incoming
@@ -26,11 +25,39 @@ enum CallStatus { idle, calling, incoming, connected, ended }
 /// Backgrounded incoming calls also raise a persistent full-screen
 /// notification (NotificationService) — it stays until the call is
 /// answered, declined, or the 30 s no-answer timer fires.
+///
+/// ENDED AUTO-RESET (v1.1.7): any transition to `ended` schedules a
+/// return to `idle` after ~1.5s. Before this, a call that ended while
+/// no CallScreen was open (e.g. no-answer on a backgrounded call)
+/// left the status stuck at `ended` forever, so the next incoming
+/// offer was auto-declined and startCall returned false.
 class CallService {
   CallService._();
   static final CallService instance = CallService._();
 
   static const _stun = 'stun:stun.l.google.com:19302';
+
+  /// ICE servers: Google STUN first, then the free OpenRelay TURN
+  /// (public demo credentials) for symmetric NAT / mobile data.
+  static const _iceServers = <Map<String, dynamic>>[
+    {'urls': _stun},
+    {
+      'urls': 'turn:openrelay.metered.ca:80',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turn:openrelay.metered.ca:443',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turns:openrelay.metered.ca:443',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+  ];
+
   static const _noAnswerTimeout = Duration(seconds: 30);
 
   final ValueNotifier<CallStatus> status = ValueNotifier(CallStatus.idle);
@@ -54,12 +81,17 @@ class CallService {
   /// Why the last call ended ('Call ended', 'No answer', ...).
   String endReason = '';
 
+  /// Why the last call failed to start / be answered ('' = no error).
+  /// Screens can show this instead of failing silently.
+  String lastError = '';
+
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
   Map<String, dynamic>? _pendingOffer;
   StreamSubscription<Map<String, dynamic>>? _signalSub;
   Timer? _noAnswerTimer;
   Timer? _elapsedTimer;
+  Timer? _autoResetTimer;
   bool _renderersReady = false;
 
   String get _myUsername => AuthService.instance.username ?? '';
@@ -78,12 +110,16 @@ class CallService {
     required String peerDisplayName,
     required bool isVideo,
   }) async {
-    if (status.value != CallStatus.idle) return false;
+    if (status.value != CallStatus.idle) {
+      lastError = 'Already in a call.';
+      return false;
+    }
     ensureListening();
     this.peerUsername = peerUsername;
     this.peerDisplayName = peerDisplayName;
     this.isVideo = isVideo;
     endReason = '';
+    lastError = '';
     status.value = CallStatus.calling;
     try {
       await _setupPeerConnection();
@@ -101,6 +137,7 @@ class CallService {
       });
       return true;
     } catch (_) {
+      lastError = 'Could not start the call. Check mic/camera permission.';
       await _cleanup();
       status.value = CallStatus.idle;
       return false;
@@ -110,9 +147,11 @@ class CallService {
   /// Accept the pending incoming offer. Returns false on failure.
   Future<bool> acceptIncoming() async {
     if (status.value != CallStatus.incoming || _pendingOffer == null) {
+      lastError = 'No incoming call to answer.';
       return false;
     }
     incoming.value = false;
+    lastError = '';
     // Answered — the persistent incoming-call notification goes away.
     unawaited(NotificationService.instance.cancelCall());
     try {
@@ -130,6 +169,7 @@ class CallService {
       });
       return true;
     } catch (_) {
+      lastError = 'Could not answer the call. Check mic/camera permission.';
       await _cleanup();
       status.value = CallStatus.idle;
       return false;
@@ -162,8 +202,7 @@ class CallService {
       );
     }
     await _cleanup();
-    status.value = CallStatus.ended;
-    endReason = 'Call ended';
+    _finishEnded('Call ended');
   }
 
   /// Back to idle after the ended screen has been shown.
@@ -173,7 +212,26 @@ class CallService {
     }
   }
 
+  /// Every path that lands on `ended` goes through here so the
+  /// auto-reset (back to idle) is never forgotten. CallScreen pops
+  /// at ~900ms and calls reset() itself; this 1.5s timer is the
+  /// safety net for calls that end with no screen open.
+  void _finishEnded(String reason) {
+    status.value = CallStatus.ended;
+    endReason = reason;
+    _scheduleAutoReset();
+  }
+
+  void _scheduleAutoReset() {
+    _autoResetTimer?.cancel();
+    _autoResetTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (status.value == CallStatus.ended) _resetState();
+    });
+  }
+
   void _resetState() {
+    _autoResetTimer?.cancel();
+    _autoResetTimer = null;
     status.value = CallStatus.idle;
     peerUsername = '';
     peerDisplayName = '';
@@ -214,11 +272,7 @@ class CallService {
       await remoteRenderer.initialize();
       _renderersReady = true;
     }
-    _pc = await createPeerConnection({
-      'iceServers': [
-        {'urls': _stun},
-      ],
-    });
+    _pc = await createPeerConnection({'iceServers': _iceServers});
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null) return;
       _sendSignal({
@@ -333,8 +387,7 @@ class CallService {
           return;
         }
         await _cleanup();
-        status.value = CallStatus.ended;
-        endReason = kind == 'decline' ? 'Declined' : 'Call ended';
+        _finishEnded(kind == 'decline' ? 'Declined' : 'Call ended');
     }
   }
 
@@ -345,8 +398,7 @@ class CallService {
 
   Future<void> _endLocally(String reason) async {
     await _cleanup();
-    status.value = CallStatus.ended;
-    endReason = reason;
+    _finishEnded(reason);
   }
 
   void _startElapsedTimer() {
@@ -360,6 +412,8 @@ class CallService {
   Future<void> _cleanup() async {
     _noAnswerTimer?.cancel();
     _elapsedTimer?.cancel();
+    _autoResetTimer?.cancel();
+    _autoResetTimer = null;
     _pendingOffer = null;
     incoming.value = false;
     unawaited(NotificationService.instance.cancelCall());

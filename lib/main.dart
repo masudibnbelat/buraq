@@ -1,11 +1,24 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'models/models.dart';
 import 'screens/app_lock_screen.dart';
+import 'screens/calls_screen.dart';
+import 'screens/chat_screen.dart';
 import 'screens/welcome_screen.dart';
 import 'screens/home_screen.dart';
 import 'services/app_lock_service.dart';
 import 'services/auth_service.dart';
+import 'services/call_service.dart';
+import 'services/chat_service.dart';
+import 'services/friend_requests.dart';
 import 'services/notification_service.dart';
 import 'theme/app_theme.dart';
+
+/// Navigator key for the whole app — notification taps are handled
+/// here (main.dart), not in a screen, so a tap can open a chat or
+/// the call screen even from a cold start.
+final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 // Placeholder app identity — finalise in Phase 0 before release:
 // display name "burak", package com.example.signalclone.
@@ -22,14 +35,123 @@ import 'theme/app_theme.dart';
 // until a real person registers or logs in. A saved login is kept
 // (token in shared_preferences) so reopening the app opens the same
 // account — that is a saved login, NOT an automatic account.
+//
+// STARTUP (v1.1.7): the first frame must never wait on disk, network
+// or a permission dialog. runApp shows a loading screen immediately;
+// Auth / Notification / AppLock init + theme load run concurrently
+// afterwards and only then swap in the real app.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await AuthService.instance.init();
+  runApp(const _LoadingApp());
+  // Notifications first, and the tap handler right after — a tap
+  // that launches the app cold must not be dropped while the rest
+  // of init is still running (see the pending queue below).
   await NotificationService.instance.init();
-  await AppLockService.instance.init();
+  NotificationService.instance.onNotificationTap = handleNotificationTap;
   final themeController = ThemeController();
-  await themeController.load();
+  await Future.wait([
+    AuthService.instance.init(),
+    AppLockService.instance.init(),
+    themeController.load(),
+  ]);
   runApp(SignalCloneApp(themeController: themeController));
+}
+
+/// A notification tap that arrived before the real app's Navigator
+/// existed (cold start during the loading screen). Drained once the
+/// real app mounts — a tap is never silently dropped.
+String? _pendingNotificationPayload;
+
+/// A notification tap, routed by payload. Top-level (not a State
+/// method) so main() can install it before the real app exists.
+/// Uses the navigator key so it works from a cold start too. Never
+/// crashes: when the thing tapped no longer exists (call already
+/// ended, chat unknown) it just leaves the user on Home.
+Future<void> handleNotificationTap(String payload) async {
+  final nav = navigatorKey.currentState;
+  if (nav == null) {
+    // Real app not mounted yet — queue it for the first frame.
+    _pendingNotificationPayload = payload;
+    return;
+  }
+  if (payload.startsWith('incoming_call:')) {
+    final username = payload.substring('incoming_call:'.length);
+    final call = CallService.instance;
+    // Only open the call screen if the call is still ringing and
+    // this tap is the first one to claim it (incoming.value is the
+    // claim flag — the resume handler and Home use it too, so a
+    // double push is impossible).
+    if (call.status.value == CallStatus.incoming &&
+        call.incoming.value &&
+        call.peerUsername == username) {
+      call.incoming.value = false;
+      nav.push(MaterialPageRoute(builder: (_) => const CallScreen()));
+    }
+    // Otherwise the call already ended / was answered elsewhere —
+    // just open Home.
+    return;
+  }
+  if (payload.startsWith('message:')) {
+    final chatId = payload.substring('message:'.length);
+    final chat = await _chatForNotification(chatId);
+    if (chat != null) {
+      nav.push(MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)));
+    }
+    // Unknown chat: stay on Home.
+    return;
+  }
+}
+
+/// Resolve a notification chat id to a ChatItem, or null when it
+/// cannot be resolved (then the tap just opens Home). `chatId` is
+/// a username, or 'group-<id>' for groups.
+Future<ChatItem?> _chatForNotification(String chatId) async {
+  if (chatId.isEmpty) return null;
+  if (chatId.startsWith('group-')) {
+    final groupId = chatId.substring('group-'.length);
+    if (groupId.isEmpty) return null;
+    return ChatItem(
+      id: chatId,
+      name: 'Group',
+      username: '',
+      lastMessage: '',
+      time: DateTime.now(),
+      avatarColor: Colors.teal,
+      isGroup: true,
+      groupId: groupId,
+    );
+  }
+  final username = chatId;
+  final store = FriendRequestStore.instance;
+  await store.load();
+  if (!store.isAccepted(username) &&
+      !store.isOutgoingPending(username) &&
+      !store.hasIncoming(username)) {
+    return null;
+  }
+  return ChatItem(
+    id: 'live-$username',
+    name: username,
+    username: username,
+    lastMessage: '',
+    time: DateTime.now(),
+    avatarColor: Colors.teal,
+  );
+}
+
+/// The very first frame: a plain spinner. No init has run yet, so
+/// this must not read AuthService, the theme controller, or prefs.
+class _LoadingApp extends StatelessWidget {
+  const _LoadingApp();
+
+  @override
+  Widget build(BuildContext context) {
+    return const MaterialApp(
+      title: 'burak',
+      debugShowCheckedModeBanner: false,
+      home: Scaffold(body: Center(child: CircularProgressIndicator())),
+    );
+  }
 }
 
 class SignalCloneApp extends StatefulWidget {
@@ -61,6 +183,16 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     super.initState();
     themeController = widget.themeController;
     WidgetsBinding.instance.addObserver(this);
+    // Permissions are asked once, after the first frame, and never
+    // awaited — startup never blocks on a dialog.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(NotificationService.instance.requestPermissions());
+      // A notification tap that launched the app cold was queued
+      // while the loading screen was up — handle it now.
+      final pending = _pendingNotificationPayload;
+      _pendingNotificationPayload = null;
+      if (pending != null) unawaited(handleNotificationTap(pending));
+    });
   }
 
   @override
@@ -73,6 +205,27 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     NotificationService.isAppInForeground =
         state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.resumed) {
+      // The socket may have died while backgrounded (Render sleep,
+      // network switch, Doze) — reconnect at once instead of
+      // leaving messages queued until the app is killed.
+      if (_loggedIn) ChatService.instance.reconnectIfNeeded();
+      // A call that arrived while backgrounded is still ringing:
+      // show its screen now (the notification tap is the other way
+      // in — incoming.value is the claim flag, so only one of the
+      // two paths ever pushes).
+      final call = CallService.instance;
+      if (_loggedIn &&
+          call.status.value == CallStatus.incoming &&
+          call.incoming.value) {
+        call.incoming.value = false;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          navigatorKey.currentState?.push(
+            MaterialPageRoute(builder: (_) => const CallScreen()),
+          );
+        });
+      }
+    }
     if (!_loggedIn || !AppLockService.instance.enabled) return;
     final delay = AppLockService.instance.lockDelaySeconds;
     if (state == AppLifecycleState.paused ||
@@ -112,6 +265,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
         return MaterialApp(
           title: 'burak',
           debugShowCheckedModeBanner: false,
+          navigatorKey: navigatorKey,
           theme: themeController.lightTheme(),
           darkTheme: themeController.darkTheme(),
           themeMode: themeController.themeMode,

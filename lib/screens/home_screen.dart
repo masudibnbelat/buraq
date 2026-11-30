@@ -289,6 +289,11 @@ class _ChatListPageState extends State<ChatListPage> {
 
   void _onIncomingCall() {
     if (!CallService.instance.incoming.value) return;
+    // Backgrounded? Do NOT push — there is no foreground Navigator
+    // to push on, and clearing the flag here would leave the
+    // notification tap with nothing to open. The notification
+    // (main.dart tap handler / resume handler) owns it instead.
+    if (!NotificationService.isAppInForeground) return;
     CallService.instance.incoming.value = false;
     if (!mounted) return;
     Navigator.push(
@@ -321,56 +326,19 @@ class _ChatListPageState extends State<ChatListPage> {
     final pinned = (prefs.getStringList('pinned_chats_v1') ?? []).toSet();
     final archived = (prefs.getStringList('archived_chats_v1') ?? []).toSet();
     final hidden = (prefs.getStringList('hidden_chats_v1') ?? []).toSet();
+    // _chatFor reads _displayNames — point it at the fresh map
+    // before building the list (first launch used to show raw
+    // usernames until the second reload).
+    _displayNames = names;
     final chats = <ChatItem>[
       for (final u in store.accepted) _chatFor(u, 'Tap to open chat'),
       for (final u in store.outgoingPending)
         if (!store.accepted.contains(u))
           _chatFor(u, 'Request sent — waiting for a reply'),
     ];
-    // Groups from the server (skipped offline — local chats still show).
-    final token = AuthService.instance.token;
-    if (token != null) {
-      try {
-        final data = await ApiClient().myGroups(token);
-        final groups = data['groups'] as List? ?? [];
-        for (final g in groups) {
-          final map = g as Map<String, dynamic>;
-          final id = map['group_id'] as String? ?? '';
-          if (id.isEmpty) continue;
-          final members = (map['members'] as List? ?? [])
-              .map((e) => e.toString())
-              .toList();
-          final createdAt = DateTime.fromMillisecondsSinceEpoch(
-            ((map['created_at'] as num?)?.toInt() ?? 0) * 1000,
-          );
-          // Last message from local history, else the member count.
-          var last =
-              '${members.length} member${members.length == 1 ? '' : 's'}';
-          DateTime when = createdAt;
-          try {
-            final msgs = await ChatStore.instance.load('group-$id');
-            if (msgs.isNotEmpty) {
-              final m = msgs.last;
-              last = m.text.isNotEmpty ? m.text : m.kind.name;
-              when = m.time;
-            }
-          } catch (_) {}
-          chats.add(
-            ChatItem(
-              id: 'group-$id',
-              name: map['name'] as String? ?? 'Group',
-              username: '',
-              lastMessage: last,
-              time: when,
-              avatarColor: Colors.teal,
-              isGroup: true,
-              groupId: id,
-              members: members,
-            ),
-          );
-        }
-      } catch (_) {}
-    }
+    // Local chats on screen FIRST (v1.1.7) — the list must not wait
+    // on the network. Groups load in the background below and are
+    // merged in when they arrive.
     if (!mounted) return;
     setState(() {
       _displayNames = names;
@@ -378,6 +346,65 @@ class _ChatListPageState extends State<ChatListPage> {
       _archivedIds = archived;
       _hiddenIds = hidden;
       _chats = chats;
+    });
+    await _loadGroupsInBackground();
+  }
+
+  /// Groups from the server (skipped offline — local chats still
+  /// show). Runs after the local list is already on screen, and
+  /// merges the fresh groups in, replacing any stale group rows.
+  Future<void> _loadGroupsInBackground() async {
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    final groupChats = <ChatItem>[];
+    try {
+      final data = await ApiClient().myGroups(token);
+      final groups = data['groups'] as List? ?? [];
+      for (final g in groups) {
+        final map = g as Map<String, dynamic>;
+        final id = map['group_id'] as String? ?? '';
+        if (id.isEmpty) continue;
+        final members = (map['members'] as List? ?? [])
+            .map((e) => e.toString())
+            .toList();
+        final createdAt = DateTime.fromMillisecondsSinceEpoch(
+          ((map['created_at'] as num?)?.toInt() ?? 0) * 1000,
+        );
+        // Last message from local history, else the member count.
+        var last =
+            '${members.length} member${members.length == 1 ? '' : 's'}';
+        DateTime when = createdAt;
+        try {
+          final msgs = await ChatStore.instance.load('group-$id');
+          if (msgs.isNotEmpty) {
+            final m = msgs.last;
+            last = m.text.isNotEmpty ? m.text : m.kind.name;
+            when = m.time;
+          }
+        } catch (_) {}
+        groupChats.add(
+          ChatItem(
+            id: 'group-$id',
+            name: map['name'] as String? ?? 'Group',
+            username: '',
+            lastMessage: last,
+            time: when,
+            avatarColor: Colors.teal,
+            isGroup: true,
+            groupId: id,
+            members: members,
+          ),
+        );
+      }
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _chats = [
+        ..._chats.where((c) => !c.isGroup),
+        ...groupChats,
+      ];
     });
   }
 
@@ -413,6 +440,17 @@ class _ChatListPageState extends State<ChatListPage> {
     }
     final from = msg.fromUsername;
     final store = FriendRequestStore.instance;
+    // Missed call (stored by the server when the call signal found
+    // this phone offline, delivered on the next connect): a system
+    // row in the chat list, NOT a friend request — the caller may
+    // not be an accepted contact yet.
+    if (msg.kind == 'missed-call') {
+      final label = msg.text.isNotEmpty
+          ? msg.text
+          : 'Missed voice call';
+      _upsertChat(from, label, unread: 1);
+      return;
+    }
     if (msg.kind == 'accept') {
       store.markAccepted(from);
       _upsertChat(from, 'Request accepted — say hi');

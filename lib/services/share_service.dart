@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:http/http.dart' as http;
 
@@ -55,7 +56,8 @@ class ShareException implements Exception {
 /// Real WebRTC, video-only — NO audio track, NO mic permission, ever.
 /// Signaling rides the existing WebSocket exactly like CallService:
 /// the server relays `signal` frames live (SDP/ICE are opaque to it,
-/// never stored). Media is peer-to-peer over Google's free STUN.
+/// never stored). Media is peer-to-peer over Google's free STUN with
+/// the free OpenRelay TURN as fallback (same as CallService).
 ///
 /// Flow (viewer-initiated, so the host never offers into the void):
 ///  1. Host creates a server session (POST /share/create) — the
@@ -79,6 +81,27 @@ class ShareService {
   static final ShareService instance = ShareService._();
 
   static const _stun = 'stun:stun.l.google.com:19302';
+
+  /// ICE servers: Google STUN first, then the free OpenRelay TURN
+  /// (public demo credentials) for symmetric NAT / mobile data.
+  static const _iceServers = <Map<String, dynamic>>[
+    {'urls': _stun},
+    {
+      'urls': 'turn:openrelay.metered.ca:80',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turn:openrelay.metered.ca:443',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turns:openrelay.metered.ca:443',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+  ];
 
   /// Link format the viewer pastes back into the app. `buraq://`
   /// is our own scheme (no web page exists for it); the app parses
@@ -121,8 +144,35 @@ class ShareService {
   Timer? _elapsedTimer;
   bool _renderersReady = false;
 
+  /// True once both video renderers are initialised. ShareScreen
+  /// only builds an RTCVideoView when this is true — showing one
+  /// earlier (uninitialised renderer) crashed/closed the app.
+  bool get renderersReady => _renderersReady;
+
   String get _myUsername => AuthService.instance.username ?? '';
   String? get _token => AuthService.instance.token;
+
+  /// Native MediaProjection foreground service (MainActivity,
+  /// channel "burak/share"). Started BEFORE getDisplayMedia for
+  /// screen share only — Android 14+ refuses the capture without a
+  /// mediaProjection foreground service, and on Android 12/13 the
+  /// capture dies when the app leaves the foreground. Both calls
+  /// are best-effort and never throw: an old build without the
+  /// channel must not block the capture, which reports its own
+  /// error. Camera share never starts the service.
+  static const _shareChannel = MethodChannel('burak/share');
+
+  Future<void> _startProjectionService() async {
+    try {
+      await _shareChannel.invokeMethod<bool>('startProjectionService');
+    } catch (_) {}
+  }
+
+  Future<void> _stopProjectionService() async {
+    try {
+      await _shareChannel.invokeMethod<bool>('stopProjectionService');
+    } catch (_) {}
+  }
 
   void ensureListening() {
     _signalSub ??= ChatService.instance.signals.listen(_onSignal);
@@ -139,6 +189,12 @@ class ShareService {
   /// chat needed. The link still dies on stop / after 1 hour.
   /// Returns the session (room + password + link) on success, null
   /// when the server session or the media capture failed.
+  ///
+  /// Capture happens BEFORE going live (v1.1.7): the renderers are
+  /// initialised and the screen/camera is captured first, and only
+  /// then is state set to live. Previously state went live with no
+  /// capture at all, and the screen showed an uninitialised
+  /// renderer — which closed the app.
   Future<ShareSession?> startShare({
     String? peerUsername,
     required String peerDisplayName,
@@ -158,6 +214,11 @@ class ShareService {
     try {
       final created = await _createSession(peerUsername ?? '', kind);
       session = created;
+      // Capture now — throws ShareException on denial, before any
+      // video view is shown. The PeerConnection itself is still
+      // only built when a viewer joins (see _offerToViewer), so no
+      // ICE candidate is ever sent into the void.
+      await _captureLocal();
       if (peerUsername != null && peerUsername.isNotEmpty) {
         // Tell the peer a share is waiting (no password in the signal).
         ChatService.instance.sendSignal(
@@ -175,13 +236,20 @@ class ShareService {
       return created;
     } catch (e) {
       lastError = e is ShareException ? e.message : e.toString();
+      // The server session was already created — revoke it so the
+      // link never goes live without a capture behind it.
+      if (session != null) {
+        await _revokeSession();
+        session = null;
+      }
       state.value = ShareState.error;
       await _cleanup();
       return null;
     }
   }
 
-  /// The viewer said `share-join`: capture + offer now.
+  /// The viewer said `share-join`: build the PeerConnection (the
+  /// capture already exists from [startShare]) and offer now.
   Future<void> _offerToViewer() async {
     if (session == null || kind == null || state.value != ShareState.live) {
       return;
@@ -284,6 +352,10 @@ class ShareService {
       }
     }
     await _cleanup();
+    // The foreground service (screen share only) goes away with
+    // the share — _cleanup already stops it; this is the same call
+    // again for the stop path, and it is idempotent.
+    await _stopProjectionService();
     state.value = ShareState.ended;
     session = null;
     peerUsername = '';
@@ -311,17 +383,62 @@ class ShareService {
 
   // -- WebRTC plumbing (same patterns as CallService) -------------------
 
-  Future<void> _setupPeerConnection({required bool host}) async {
+  Future<void> _ensureRenderers() async {
     if (!_renderersReady) {
       await localRenderer.initialize();
       await remoteRenderer.initialize();
       _renderersReady = true;
     }
-    _pc = await createPeerConnection({
-      'iceServers': [
-        {'urls': _stun},
-      ],
-    });
+  }
+
+  /// Capture the local screen/camera (host only) and show it in the
+  /// local preview. Called by [startShare] BEFORE going live, so
+  /// the preview renderer is never shown uninitialised. Safe to
+  /// call twice — the second call reuses the captured stream.
+  Future<void> _captureLocal() async {
+    await _ensureRenderers();
+    if (_localStream != null) return;
+    // VIDEO ONLY — no audio track, no mic permission, ever.
+    // Screen: Android shows the system MediaProjection prompt every
+    // time (system rule, cannot be bypassed). Camera: camera
+    // permission only.
+    if (kind == ShareKind.screen) {
+      // Start the native foreground service FIRST — the capture
+      // needs a mediaProjection service to live in (see the channel
+      // helpers above). Never blocks on it: a missing channel just
+      // proceeds to the system prompt.
+      await _startProjectionService();
+      try {
+        _localStream = await navigator.mediaDevices.getDisplayMedia({
+          'video': true,
+          'audio': false,
+        });
+      } catch (e) {
+        throw ShareException(
+          'Screen capture was not allowed ($e). Try Camera Share instead.',
+        );
+      }
+    } else {
+      try {
+        _localStream = await navigator.mediaDevices.getUserMedia({
+          'audio': false,
+          'video': {'facingMode': 'user'},
+        });
+      } catch (e) {
+        throw ShareException(
+          'Could not open the camera ($e). Check the camera permission.',
+        );
+      }
+    }
+    localRenderer.srcObject = _localStream;
+  }
+
+  Future<void> _setupPeerConnection({required bool host}) async {
+    // One connection per share — a second viewer re-offers on the
+    // same connection instead of capturing a second stream.
+    if (_pc != null) return;
+    await _ensureRenderers();
+    _pc = await createPeerConnection({'iceServers': _iceServers});
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null) return;
       _sendSignal({
@@ -338,41 +455,14 @@ class ShareService {
     };
     _pc!.onConnectionState = (state) {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        lastError = 'Connection failed. The other side may be on a '
-            'network that needs a TURN server (not set up yet).';
+        lastError = 'Connection failed. Check your connection and '
+            'try again.';
         this.state.value = ShareState.error;
         unawaited(stopShare());
       }
     };
     if (host) {
-      // VIDEO ONLY — no audio track, no mic permission, ever.
-      // Screen: Android shows the system MediaProjection prompt every
-      // time (system rule, cannot be bypassed). Camera: camera
-      // permission only.
-      if (kind == ShareKind.screen) {
-        try {
-          _localStream = await navigator.mediaDevices.getDisplayMedia({
-            'video': true,
-            'audio': false,
-          });
-        } catch (_) {
-          throw ShareException(
-            'Screen capture was not allowed. Try Camera Share instead.',
-          );
-        }
-      } else {
-        try {
-          _localStream = await navigator.mediaDevices.getUserMedia({
-            'audio': false,
-            'video': {'facingMode': 'user'},
-          });
-        } catch (_) {
-          throw ShareException(
-            'Could not open the camera. Check the camera permission.',
-          );
-        }
-      }
-      localRenderer.srcObject = _localStream;
+      await _captureLocal();
       for (final track in _localStream!.getTracks()) {
         await _pc!.addTrack(track, _localStream!);
       }
@@ -491,6 +581,10 @@ class ShareService {
     localRenderer.srcObject = null;
     remoteRenderer.srcObject = null;
     elapsed.value = Duration.zero;
+    // Screen share's foreground service ends with the share (also
+    // on capture failure — the service was started before the
+    // capture attempt). Best-effort; a viewer never started it.
+    await _stopProjectionService();
   }
 
   // -- server session ---------------------------------------------------
