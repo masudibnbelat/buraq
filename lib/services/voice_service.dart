@@ -8,14 +8,15 @@ import 'package:record/record.dart';
 /// Voice recording logic, kept out of the widget so the composer can
 /// own it without duplicating recorder code.
 ///
-/// Tap-to-record (NOT hold-to-record): one tap starts, a second tap
-/// (or the send button) stops and sends, the trash button discards.
-/// The live level comes from the REAL microphone amplitude
-/// (`AudioRecorder.onAmplitudeChanged`, `record` ^7.2.0 — already in
-/// pubspec.yaml, no new dependency): `Amplitude.current` is dBFS
-/// (about -160 silent … 0 loud), normalised to 0.0 … 1.0. Quiet
-/// speech hovers low, loud speech pushes the bars up; silence lets
-/// them fall. Nothing here is random.
+/// WhatsApp-style: one tap on the mic starts, the green send button
+/// stops and sends, the red trash discards, and pause / resume
+/// freezes and continues the same take. The live level comes from
+/// the REAL microphone amplitude (`AudioRecorder.onAmplitudeChanged`,
+/// `record` ^7.2.0 — already in pubspec.yaml, no new dependency):
+/// `Amplitude.current` is dBFS (about -160 silent … 0 loud),
+/// normalised to 0.0 … 1.0. Quiet speech hovers low, loud speech
+/// pushes the bars up; silence lets them fall. Nothing here is
+/// random.
 class VoiceService {
   VoiceService() : _recorder = AudioRecorder();
 
@@ -29,6 +30,10 @@ class VoiceService {
 
   /// True from [start] until [stop]/[cancel] finishes.
   final ValueNotifier<bool> recording = ValueNotifier<bool>(false);
+
+  /// True while the recording is paused (WhatsApp-style pause /
+  /// resume). The timer and the live level both freeze while paused.
+  final ValueNotifier<bool> paused = ValueNotifier<bool>(false);
 
   StreamSubscription<Amplitude>? _ampSub;
   Timer? _timer;
@@ -75,23 +80,11 @@ class VoiceService {
       );
       if (_disposed) return false;
       recording.value = true;
+      paused.value = false;
       seconds.value = 0;
       level.value = 0;
-      _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!_disposed) seconds.value++;
-      });
-      // Real mic amplitude, 100 ms cadence. The stream only emits
-      // while recording; it is cancelled in [stop]/[cancel].
-      _ampSub = _recorder
-          .onAmplitudeChanged(const Duration(milliseconds: 100))
-          .listen(
-            (a) {
-              if (!_disposed) level.value = normaliseLevel(a.current);
-            },
-            onError: (_) {
-              if (!_disposed) level.value = 0;
-            },
-          );
+      _startTimer();
+      _startAmplitude();
       return true;
     } catch (e) {
       error = 'Could not start recording: $e';
@@ -100,15 +93,70 @@ class VoiceService {
     }
   }
 
+  void _startTimer() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!_disposed) seconds.value++;
+    });
+  }
+
+  void _startAmplitude() {
+    // Real mic amplitude, 100 ms cadence. The stream only emits
+    // while recording; it is cancelled in pause / stop / cancel.
+    _ampSub = _recorder
+        .onAmplitudeChanged(const Duration(milliseconds: 100))
+        .listen(
+          (a) {
+            if (!_disposed) level.value = normaliseLevel(a.current);
+          },
+          onError: (_) {
+            if (!_disposed) level.value = 0;
+          },
+        );
+  }
+
+  /// Pause the recording (timer + waveform freeze). Resume with
+  /// [resume]; the file keeps growing in one take.
+  Future<void> pause() async {
+    if (!recording.value || paused.value) return;
+    try {
+      await _recorder.pause();
+    } catch (_) {}
+    _timer?.cancel();
+    _timer = null;
+    await _ampSub?.cancel();
+    _ampSub = null;
+    level.value = 0;
+    paused.value = true;
+  }
+
+  Future<void> resume() async {
+    if (!recording.value || !paused.value) return;
+    try {
+      await _recorder.resume();
+    } catch (_) {}
+    paused.value = false;
+    _startTimer();
+    _startAmplitude();
+  }
+
   /// Stop and return the recorded file + seconds, or null when
   /// nothing usable was recorded (under 1 second). Callers send
   /// only when the result is non-null.
   Future<({String path, int seconds})?> stop() async {
     final path = _path;
     final secs = seconds.value;
+    // The recorder stops cleanly from a paused state too, but
+    // resume first so the file is finalised from a live state.
+    if (paused.value) {
+      try {
+        await _recorder.resume();
+      } catch (_) {}
+    }
     await _cleanupRecorder();
     if (_disposed) return null;
     recording.value = false;
+    paused.value = false;
     level.value = 0;
     seconds.value = 0;
     if (path == null || secs <= 0) return null;
@@ -123,6 +171,7 @@ class VoiceService {
     await _cleanupRecorder();
     if (!_disposed) {
       recording.value = false;
+      paused.value = false;
       level.value = 0;
       seconds.value = 0;
     }
@@ -151,6 +200,7 @@ class VoiceService {
     level.dispose();
     seconds.dispose();
     recording.dispose();
+    paused.dispose();
     _recorder.dispose();
   }
 }

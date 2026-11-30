@@ -1,34 +1,283 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:gal/gal.dart';
+import 'package:video_player/video_player.dart';
 
-/// Full-screen image viewer (tap an image bubble to open it).
-/// Pinch to zoom, drag to pan.
-class ImageViewerScreen extends StatelessWidget {
-  const ImageViewerScreen({super.key, required this.filePath, this.title});
-  final String filePath;
-  final String? title;
+import '../models/models.dart';
+
+/// Full-screen media viewer: tap an image or video bubble to open
+/// it full screen.
+/// Image: pinch to zoom, drag to pan.
+/// Video: plays full screen — tap the video or the bottom button to
+/// pause / resume, with a progress bar and time.
+/// Top-right 3-dot menu on both: Save (copies the file into the
+/// phone gallery) and Forward (sends this message to another chat).
+class MediaViewerScreen extends StatefulWidget {
+  const MediaViewerScreen({
+    super.key,
+    required this.message,
+    required this.onForward,
+  });
+  final ChatMessage message;
+
+  /// Forward this message — the chat screen owns the picker + send.
+  final VoidCallback onForward;
+
+  @override
+  State<MediaViewerScreen> createState() => _MediaViewerScreenState();
+}
+
+class _MediaViewerScreenState extends State<MediaViewerScreen> {
+  VideoPlayerController? _controller;
+  bool _showPauseIcon = false;
+  int _lastSecond = -1;
+  bool _lastPlaying = false;
+
+  bool get _isVideo => widget.message.kind == MessageKind.video;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_isVideo) {
+      final path = widget.message.filePath;
+      if (path != null) {
+        final c = VideoPlayerController.file(File(path));
+        _controller = c;
+        // Rebuild only when the second or the playing state changes,
+        // so the progress bar + pause button stay live without a
+        // rebuild on every frame.
+        c.addListener(() {
+          if (!mounted) return;
+          final sec = c.value.position.inSeconds;
+          final playing = c.value.isPlaying;
+          if (sec != _lastSecond || playing != _lastPlaying) {
+            _lastSecond = sec;
+            _lastPlaying = playing;
+            setState(() {});
+          }
+        });
+        c.initialize().then((_) {
+          if (!mounted) return;
+          setState(() {});
+          c.play();
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  void _togglePlayPause() {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    setState(() {
+      if (c.value.isPlaying) {
+        c.pause();
+      } else {
+        c.play();
+      }
+      _showPauseIcon = true;
+    });
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (mounted) setState(() => _showPauseIcon = false);
+    });
+  }
+
+  Future<void> _save() async {
+    final path = widget.message.filePath;
+    if (path == null) return;
+    try {
+      if (_isVideo) {
+        await Gal.putVideo(path);
+      } else {
+        await Gal.putImage(path);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Saved to gallery.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save: $e')),
+        );
+      }
+    }
+  }
+
+  void _forward() {
+    Navigator.pop(context);
+    widget.onForward();
+  }
+
+  String _fmt(Duration d) =>
+      '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
 
   @override
   Widget build(BuildContext context) {
+    final m = widget.message;
+    final title = m.kind == MessageKind.drawing
+        ? 'Drawing'
+        : m.fileName ?? '';
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
-        title: title == null ? null : Text(title!),
+        title: title.isEmpty ? null : Text(title),
+        actions: [
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert_rounded),
+            tooltip: 'More',
+            onSelected: (v) {
+              if (v == 'save') _save();
+              if (v == 'forward') _forward();
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'save',
+                child: Row(
+                  children: [
+                    Icon(Icons.download_rounded, size: 20),
+                    SizedBox(width: 12),
+                    Text('Save'),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: 'forward',
+                child: Row(
+                  children: [
+                    Icon(Icons.forward_rounded, size: 20),
+                    SizedBox(width: 12),
+                    Text('Forward'),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
-      body: Center(
-        child: InteractiveViewer(
-          child: Image.file(
-            File(filePath),
-            fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => const Text(
-                'Image file is gone.',
-                style: TextStyle(color: Colors.white)),
+      body: _isVideo ? _videoBody(m) : _imageBody(m),
+    );
+  }
+
+  Widget _imageBody(ChatMessage m) {
+    final path = m.filePath;
+    if (path == null) {
+      return const Center(
+        child: Text(
+          'Image file is gone.',
+          style: TextStyle(color: Colors.white),
+        ),
+      );
+    }
+    return Center(
+      child: InteractiveViewer(
+        child: Image.file(
+          File(path),
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => const Text(
+            'Image file is gone.',
+            style: TextStyle(color: Colors.white),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _videoBody(ChatMessage m) {
+    final c = _controller;
+    if (c == null) {
+      return const Center(
+        child: Text(
+          'Video file is gone.',
+          style: TextStyle(color: Colors.white),
+        ),
+      );
+    }
+    if (!c.value.isInitialized) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final duration = c.value.duration;
+    final position = c.value.position;
+    return Column(
+      children: [
+        Expanded(
+          child: GestureDetector(
+            onTap: _togglePlayPause,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Center(
+                  child: AspectRatio(
+                    aspectRatio: c.value.aspectRatio,
+                    child: VideoPlayer(c),
+                  ),
+                ),
+                if (_showPauseIcon)
+                  Icon(
+                    c.value.isPlaying
+                        ? Icons.play_arrow_rounded
+                        : Icons.pause_rounded,
+                    color: Colors.white70,
+                    size: 72,
+                  ),
+              ],
+            ),
+          ),
+        ),
+        // Playback controls: pause/resume button + progress bar.
+        Container(
+          padding: const EdgeInsets.fromLTRB(8, 0, 16, 20),
+          child: Row(
+            children: [
+              IconButton(
+                icon: Icon(
+                  c.value.isPlaying
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded,
+                  color: Colors.white,
+                  size: 32,
+                ),
+                tooltip: c.value.isPlaying ? 'Pause' : 'Play',
+                onPressed: _togglePlayPause,
+              ),
+              Text(
+                _fmt(position),
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+              Expanded(
+                child: Slider(
+                  value: position.inMilliseconds.toDouble().clamp(
+                    0,
+                    duration.inMilliseconds.toDouble(),
+                  ),
+                  max: duration.inMilliseconds.toDouble() > 0
+                      ? duration.inMilliseconds.toDouble()
+                      : 1,
+                  activeColor: Colors.white,
+                  inactiveColor: Colors.white38,
+                  onChanged: (v) {
+                    c.seekTo(Duration(milliseconds: v.toInt()));
+                    setState(() {});
+                  },
+                ),
+              ),
+              Text(
+                _fmt(duration),
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

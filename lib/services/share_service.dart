@@ -130,11 +130,17 @@ class ShareService {
 
   // -- host -----------------------------------------------------------
 
-  /// Start sharing my screen / camera with [peerUsername].
+  /// Start sharing my screen / camera.
+  ///
+  /// With [peerUsername] given (1-1 chat menu): the peer gets a
+  /// share-invite signal and only they can join. With it null
+  /// (inbox 3-dot menu): LINK MODE — the server creates an open
+  /// session (viewer "*") and ANYONE with the link can join, no
+  /// chat needed. The link still dies on stop / after 1 hour.
   /// Returns the session (room + password + link) on success, null
   /// when the server session or the media capture failed.
   Future<ShareSession?> startShare({
-    required String peerUsername,
+    String? peerUsername,
     required String peerDisplayName,
     required ShareKind kind,
   }) async {
@@ -143,25 +149,27 @@ class ShareService {
       return null;
     }
     ensureListening();
-    this.peerUsername = peerUsername;
+    this.peerUsername = peerUsername ?? '';
     this.peerDisplayName = peerDisplayName;
     this.kind = kind;
     _roleIsHost = true;
     lastError = '';
     state.value = ShareState.starting;
     try {
-      final created = await _createSession(peerUsername, kind);
+      final created = await _createSession(peerUsername ?? '', kind);
       session = created;
-      // Tell the peer a share is waiting (no password in the signal).
-      ChatService.instance.sendSignal(
-        toUsername: peerUsername,
-        payload: {
-          'kind': 'share-invite',
-          'room_id': created.roomId,
-          'share_kind': kind.name,
-          'from': _myUsername,
-        },
-      );
+      if (peerUsername != null && peerUsername.isNotEmpty) {
+        // Tell the peer a share is waiting (no password in the signal).
+        ChatService.instance.sendSignal(
+          toUsername: peerUsername,
+          payload: {
+            'kind': 'share-invite',
+            'room_id': created.roomId,
+            'share_kind': kind.name,
+            'from': _myUsername,
+          },
+        );
+      }
       state.value = ShareState.live;
       _startElapsedTimer();
       return created;
@@ -200,18 +208,21 @@ class ShareService {
   /// Join a share from a pasted link (or a room id + password).
   /// Returns true once the remote video is expected — the answer is
   /// sent as soon as the host's offer arrives.
+  ///
+  /// [hostUsername] may be empty: the server answers /share/join
+  /// with `host_username`, and that is who the WebRTC signals are
+  /// addressed to — so a link works for ANYONE who has it, even a
+  /// stranger with no chat to the host.
   Future<bool> joinShare({
     required String roomId,
     required String password,
-    required String hostUsername,
+    String hostUsername = '',
   }) async {
     if (state.value == ShareState.live ||
         state.value == ShareState.starting) {
       return false;
     }
     ensureListening();
-    peerUsername = hostUsername;
-    peerDisplayName = hostUsername;
     _roleIsHost = false;
     lastError = '';
     state.value = ShareState.starting;
@@ -220,6 +231,14 @@ class ShareService {
         'room_id': roomId,
         'password': password,
       });
+      final host = hostUsername.isNotEmpty
+          ? hostUsername
+          : (data['host_username'] as String? ?? '');
+      if (host.isEmpty) {
+        throw ShareException('Could not tell who is sharing. Try again.');
+      }
+      peerUsername = host;
+      peerDisplayName = host;
       kind = data['kind'] == 'camera' ? ShareKind.camera : ShareKind.screen;
       session = ShareSession(
         roomId: roomId,

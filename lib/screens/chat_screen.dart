@@ -1169,13 +1169,29 @@ class _ChatScreenState extends State<ChatScreen> {
     );
     if (picked == null || !mounted) return;
     final isSticker = m.kind == MessageKind.sticker;
+    final isMedia = m.kind == MessageKind.image ||
+        m.kind == MessageKind.video ||
+        m.kind == MessageKind.document ||
+        m.kind == MessageKind.drawing ||
+        m.kind == MessageKind.voice;
+    final mediaKind = m.kind == MessageKind.drawing
+        ? 'drawing'
+        : (isMedia ? m.kind.name : null);
     final fwd = ChatMessage(
       id: 'm${DateTime.now().millisecondsSinceEpoch}',
       chatId: picked,
       text: m.text,
       isMine: true,
       time: DateTime.now(),
-      kind: isSticker ? MessageKind.sticker : MessageKind.text,
+      kind: isSticker
+          ? MessageKind.sticker
+          : (isMedia ? m.kind : MessageKind.text),
+      filePath: isMedia ? m.filePath : null,
+      fileName: isMedia ? m.fileName : null,
+      fileSizeBytes: isMedia ? m.fileSizeBytes : 0,
+      mediaId: isMedia ? m.mediaId : null,
+      mediaKind: mediaKind,
+      durationSec: isMedia ? m.durationSec : 0,
       status: MessageStatus.pending,
       isSending: true,
     );
@@ -1183,11 +1199,35 @@ class _ChatScreenState extends State<ChatScreen> {
       await ChatStore.instance.upsert(picked, fwd);
     } else {
       final toUsername = picked.replaceFirst('live-', '');
+      // Media forwards REALLY send the file: reuse the server
+      // media id when there is one, else upload the local file
+      // once and send the new id. No id and no file = text only.
+      String? mediaId = isMedia ? m.mediaId : null;
+      if (isMedia &&
+          mediaId == null &&
+          m.filePath != null &&
+          await File(m.filePath!).exists()) {
+        final token = AuthService.instance.token;
+        if (token != null) {
+          try {
+            final bytes = await File(m.filePath!).readAsBytes();
+            mediaId = (await ApiClient().uploadMedia(
+              token: token,
+              kind: mediaKind!,
+              bytes: bytes,
+            )).$1;
+          } catch (_) {
+            mediaId = null;
+          }
+        }
+      }
       final liveId = _live?.send(
         toUsername: toUsername,
         text: m.text,
         kind: 'message',
-        mediaKind: isSticker ? 'sticker' : null,
+        mediaId: mediaId,
+        mediaKind: isSticker ? 'sticker' : mediaKind,
+        fileName: isMedia ? m.fileName : null,
         chatId: picked,
       );
       await ChatStore.instance.upsert(
@@ -1199,6 +1239,12 @@ class _ChatScreenState extends State<ChatScreen> {
           isMine: true,
           time: DateTime.now(),
           kind: fwd.kind,
+          filePath: fwd.filePath,
+          fileName: fwd.fileName,
+          fileSizeBytes: fwd.fileSizeBytes,
+          mediaId: mediaId,
+          mediaKind: fwd.mediaKind,
+          durationSec: fwd.durationSec,
           status: MessageStatus.pending,
           isSending: liveId != null,
           clientMsgId: liveId,
@@ -2074,11 +2120,9 @@ class _ChatScreenState extends State<ChatScreen> {
                             onTap: () => Navigator.push(
                               context,
                               MaterialPageRoute(
-                                builder: (_) => ImageViewerScreen(
-                                  filePath: m.filePath!,
-                                  title: m.kind == MessageKind.drawing
-                                      ? 'Drawing'
-                                      : null,
+                                builder: (_) => MediaViewerScreen(
+                                  message: m,
+                                  onForward: () => _forwardMessage(m),
                                 ),
                               ),
                             ),
@@ -2097,7 +2141,21 @@ class _ChatScreenState extends State<ChatScreen> {
                         : const Icon(Icons.broken_image_rounded),
                   if (m.kind == MessageKind.video)
                     hasLocalFile
-                        ? _VideoBubble(path: m.filePath!)
+                        ? GestureDetector(
+                            // Tap the video bubble to open it full
+                            // screen (pause button + Save / Forward
+                            // in the 3-dot menu there).
+                            onTap: () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => MediaViewerScreen(
+                                  message: m,
+                                  onForward: () => _forwardMessage(m),
+                                ),
+                              ),
+                            ),
+                            child: _VideoBubble(path: m.filePath!),
+                          )
                         : m.mediaId != null
                         ? _downloadButton(m)
                         : const Icon(Icons.broken_image_rounded),

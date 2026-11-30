@@ -32,6 +32,7 @@ class ShareScreen extends StatefulWidget {
     this.roomId,
     this.password,
     this.hostUsername,
+    this.initialJoin = false,
   });
   final String chatName;
 
@@ -40,8 +41,9 @@ class ShareScreen extends StatefulWidget {
   /// MediaProjection every time (system rule).
   final ShareKind kind;
 
-  /// The 1-1 chat peer (host tab). Null for notes/groups — sharing
-  /// needs one real peer to signal to.
+  /// The 1-1 chat peer (host tab). Null for LINK MODE (inbox menu):
+  /// no peer, anyone with the link can watch. Null for notes/groups
+  /// too — sharing needs one real peer to signal to, or link mode.
   final String? peerUsername;
 
   /// Viewer entry: when both are given, the screen opens in Join
@@ -49,6 +51,9 @@ class ShareScreen extends StatefulWidget {
   final String? roomId;
   final String? password;
   final String? hostUsername;
+
+  /// Open straight on the Join tab (inbox menu → "Join a share").
+  final bool initialJoin;
 
   @override
   State<ShareScreen> createState() => _ShareScreenState();
@@ -70,6 +75,7 @@ class _ShareScreenState extends State<ShareScreen> {
   void initState() {
     super.initState();
     _service.ensureListening();
+    _joinMode = widget.initialJoin;
     if (widget.roomId != null && widget.password != null) {
       _joinMode = true;
       _linkCtrl.text = ShareService.shareLink(widget.roomId!, widget.password!);
@@ -108,12 +114,9 @@ class _ShareScreenState extends State<ShareScreen> {
   }
 
   Future<void> _startSharing() async {
+    // peer == null is LINK MODE (inbox menu): no peer, anyone with
+    // the link can watch. The service skips the invite signal.
     final peer = widget.peerUsername;
-    if (peer == null || peer.isEmpty) {
-      setState(() => _error =
-          'Sharing needs a 1-1 chat — pick the person to share with first.');
-      return;
-    }
     setState(() {
       _busy = true;
       _error = null;
@@ -145,12 +148,9 @@ class _ShareScreenState extends State<ShareScreen> {
           'That is not a share link. Paste the full link, starting with buraq://share/.');
       return;
     }
-    final host = widget.hostUsername ?? widget.peerUsername;
-    if (host == null || host.isEmpty) {
-      setState(() => _error =
-          'Cannot tell who is sharing. Open the link from the chat with that person.');
-      return;
-    }
+    // host may be unknown (link from a stranger): the server
+    // answers /share/join with host_username, so join works anyway.
+    final host = widget.hostUsername ?? widget.peerUsername ?? '';
     setState(() {
       _busy = true;
       _error = null;
@@ -258,7 +258,9 @@ class _ShareScreenState extends State<ShareScreen> {
                     Text(
                       _isViewer
                           ? 'Watching ${widget.chatName} · $_elapsedLabel'
-                          : 'Sharing to ${widget.chatName} · $_elapsedLabel',
+                          : widget.peerUsername == null
+                              ? 'Sharing to anyone with the link · $_elapsedLabel'
+                              : 'Sharing to ${widget.chatName} · $_elapsedLabel',
                       style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                   ],
@@ -273,9 +275,13 @@ class _ShareScreenState extends State<ShareScreen> {
               if (!_isViewer) ...[
                 const SizedBox(height: 12),
                 Text(
-                  isScreen
-                      ? 'Sharing your screen with ${widget.chatName} — no call, no mic, no camera. Only your screen.'
-                      : 'Sharing your camera with ${widget.chatName} — video only. No microphone: no audio is sent at all.',
+                  widget.peerUsername == null
+                      ? (isScreen
+                          ? 'Sharing your screen — anyone with the link can watch. No call, no mic, no camera. Only your screen.'
+                          : 'Sharing your camera — anyone with the link can watch. Video only. No microphone: no audio is sent at all.')
+                      : (isScreen
+                          ? 'Sharing your screen with ${widget.chatName} — no call, no mic, no camera. Only your screen.'
+                          : 'Sharing your camera with ${widget.chatName} — video only. No microphone: no audio is sent at all.'),
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const SizedBox(height: 12),
@@ -400,14 +406,16 @@ class _ShareScreenState extends State<ShareScreen> {
                               ),
                             ],
                           ),
-                          const SizedBox(height: 8),
-                          OutlinedButton.icon(
-                            onPressed: _sendInviteInChat,
-                            icon: const Icon(Icons.send, size: 18),
-                            label: Text(
-                              'Send invite to ${widget.chatName} in chat',
+                          if (widget.peerUsername != null) ...[
+                            const SizedBox(height: 8),
+                            OutlinedButton.icon(
+                              onPressed: _sendInviteInChat,
+                              icon: const Icon(Icons.send, size: 18),
+                              label: Text(
+                                'Send invite to ${widget.chatName} in chat',
+                              ),
                             ),
-                          ),
+                          ],
                         ],
                       ),
                     ),

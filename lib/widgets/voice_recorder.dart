@@ -7,15 +7,15 @@ import 'package:flutter/material.dart';
 
 import '../services/voice_service.dart';
 
-/// Real voice recording in the composer — tap-to-record, NOT
-/// hold-to-record: one tap on the mic starts, a second tap (or the
-/// send button) stops smoothly and sends, the red trash discards.
-/// While recording the composer shows a live status ("Recording
-/// 00:07 — tap mic to stop") and a REAL-TIME WAVEFORM driven by the
-/// microphone amplitude from [VoiceService] (record package,
-/// `onAmplitudeChanged`): bars grow with loudness and shrink when
-/// quiet. No random bars anywhere — the old `_LiveWaveform` (random
-/// heights from a timer seed) is deleted.
+/// Real voice recording in the composer, WhatsApp-style (the layout
+/// from the user's video): one tap on the mic starts. While
+/// recording the composer shows a red trash (discard) on the left,
+/// a red dot + timer + REAL-TIME WAVEFORM in the middle (bars driven
+/// by the microphone amplitude from [VoiceService], `record`
+/// package `onAmplitudeChanged` — bars grow with loudness, shrink
+/// when quiet, nothing random), a pause / resume button, and a
+/// green send circle on the right. Pause freezes the timer and the
+/// waveform; resume continues the same take.
 ///
 /// The in-inbox voice option (the "Voice message" row in the
 /// attachments sheet in chat_screen.dart) is REMOVED — this composer
@@ -76,6 +76,15 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _togglePause() async {
+    if (_voice.paused.value) {
+      await _voice.resume();
+    } else {
+      await _voice.pause();
+    }
+    if (mounted) setState(() {});
+  }
+
   Future<void> _stop({required bool send}) async {
     if (send) {
       final result = await _voice.stop();
@@ -107,7 +116,8 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
             onPressed: _toggle,
           );
         }
-        // Recording: trash (discard) · live waveform + timer · send.
+        // Recording, WhatsApp-style: red trash (discard) · red dot
+        // + timer + live waveform · pause / resume · green send.
         // The whole row replaces the mic inside the composer pill.
         return Expanded(
           child: Row(
@@ -124,38 +134,84 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    RealWaveform(levels: List.of(_levels)),
                     ValueListenableBuilder<int>(
                       valueListenable: _voice.seconds,
-                      builder: (context, secs, _) => Text(
-                        'Recording ${_label(secs)} — tap mic to stop',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: scheme.onSurfaceVariant,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                      builder: (context, secs, _) =>
+                          ValueListenableBuilder<bool>(
+                            valueListenable: _voice.paused,
+                            builder: (context, paused, _) => Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: const BoxDecoration(
+                                    color: Colors.red,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  paused
+                                      ? 'Paused · ${_label(secs)}'
+                                      : _label(secs),
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: paused
+                                        ? scheme.onSurfaceVariant
+                                        : Colors.red,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                     ),
+                    const SizedBox(height: 2),
+                    RealWaveform(levels: List.of(_levels)),
                   ],
                 ),
               ),
               const SizedBox(width: 4),
-              // Tap the mic again to stop (same as Send when there
-              // is audio); the send button is the explicit finish.
-              IconButton(
-                icon: Icon(Icons.mic_rounded, color: scheme.primary),
-                tooltip: 'Stop recording',
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-                onPressed: _toggle,
+              ValueListenableBuilder<bool>(
+                valueListenable: _voice.paused,
+                builder: (context, paused, _) => IconButton(
+                  icon: Icon(
+                    paused
+                        ? Icons.play_arrow_rounded
+                        : Icons.pause_rounded,
+                  ),
+                  tooltip: paused ? 'Resume recording' : 'Pause recording',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 40,
+                    minHeight: 40,
+                  ),
+                  onPressed: _togglePause,
+                ),
               ),
-              IconButton(
-                icon: Icon(Icons.send_rounded, color: scheme.primary),
-                tooltip: 'Send voice message',
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-                onPressed: () => _stop(send: true),
+              // Green send circle, like WhatsApp's.
+              Container(
+                width: 40,
+                height: 40,
+                decoration: const BoxDecoration(
+                  color: Color(0xFF25D366),
+                  shape: BoxShape.circle,
+                ),
+                child: IconButton(
+                  icon: const Icon(
+                    Icons.send_rounded,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                  tooltip: 'Send voice message',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 40,
+                    minHeight: 40,
+                  ),
+                  onPressed: () => _stop(send: true),
+                ),
               ),
             ],
           ),

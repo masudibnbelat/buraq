@@ -11,6 +11,7 @@ import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/notification_service.dart';
+import '../services/share_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
 import '../widgets/common.dart';
@@ -18,6 +19,7 @@ import '../widgets/responsive.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
 import 'group_create_screen.dart';
+import 'share_screen.dart';
 import 'invite_sheet.dart';
 import 'settings_screen.dart';
 import 'stories_screen.dart';
@@ -57,8 +59,9 @@ class _HomeScreenState extends State<HomeScreen> {
   late final List<Widget> _pages;
 
   static const _tabs = [
-    // Modern message icon (was the old chat-bubble icon).
-    (Icons.message_outlined, Icons.message_rounded, 'Chats'),
+    // Messenger-style bubble (blue + white bolt when selected —
+    // custom _MessengerIcon below, not the plain bubble).
+    (Icons.chat_bubble_outline_rounded, Icons.chat_bubble_rounded, 'Chats'),
     (Icons.call_outlined, Icons.call_rounded, 'Calls'),
     (Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
   ];
@@ -133,17 +136,18 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 250),
-              child: Icon(
-                selected ? selectedIcon : icon,
-                key: ValueKey(selected),
-                size: 24,
-                // Chats tab, when selected, is Messenger-blue like the
-                // Messenger bubble icon (user order) instead of the
-                // plain pill colour the other tabs use.
-                color: selected
-                    ? (index == 0 ? scheme.primary : scheme.onPrimaryContainer)
-                    : scheme.onSurfaceVariant,
-              ),
+              child: index == 0 && selected
+                  // Messenger logo, drawn from icons: solid blue
+                  // bubble with a white bolt on top.
+                  ? _MessengerIcon(key: const ValueKey('msg-selected'), color: scheme.primary)
+                  : Icon(
+                      selected ? selectedIcon : icon,
+                      key: ValueKey(selected),
+                      size: 24,
+                      color: selected
+                          ? scheme.onPrimaryContainer
+                          : scheme.onSurfaceVariant,
+                    ),
             ),
             AnimatedSize(
               duration: const Duration(milliseconds: 250),
@@ -635,6 +639,89 @@ class _ChatListPageState extends State<ChatListPage> {
   }
 
   /// Pen FAB: new chat or new group.
+  /// Inbox 3-dot menu: link share needs NO chat — the link works
+  /// for anyone who has it (CalNyx-style). Tapping opens a modal;
+  /// Start in the modal opens the share screen, which shows the
+  /// link to copy or send anywhere.
+  void _onInboxMenu(String value) {
+    switch (value) {
+      case 'share-screen':
+        _showShareModal(ShareKind.screen);
+      case 'share-camera':
+        _showShareModal(ShareKind.camera);
+      case 'join-share':
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => const ShareScreen(
+              chatName: 'Share',
+              kind: ShareKind.screen,
+              initialJoin: true,
+            ),
+          ),
+        );
+    }
+  }
+
+  void _showShareModal(ShareKind kind) {
+    final isScreen = kind == ShareKind.screen;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    isScreen
+                        ? Icons.desktop_windows_rounded
+                        : Icons.videocam_rounded,
+                    size: 28,
+                  ),
+                  const SizedBox(width: 12),
+                  Text(
+                    isScreen ? 'Share your screen' : 'Share your camera',
+                    style: Theme.of(ctx).textTheme.titleLarge,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                isScreen
+                    ? 'Anyone with the link can watch your screen live — no chat needed. Video only, no audio. The link works for 1 hour and dies the moment you stop sharing.'
+                    : 'Anyone with the link can watch your camera live — no chat needed. Video only, no audio. The link works for 1 hour and dies the moment you stop sharing.',
+                style: Theme.of(ctx).textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => ShareScreen(
+                        chatName: 'Anyone with the link',
+                        kind: kind,
+                      ),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: Text(
+                  isScreen ? 'Start screen sharing' : 'Start camera sharing',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _showNewSheet() {
     showModalBottomSheet<void>(
       context: context,
@@ -708,12 +795,61 @@ class _ChatListPageState extends State<ChatListPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'burak',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 22,
-                      ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'burak',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleLarge
+                                ?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 22,
+                                ),
+                          ),
+                        ),
+                        // Inbox 3-dot menu — Screen Share lives here
+                        // (CalNyx-style link share): anyone with the
+                        // link can watch, no chat needed.
+                        PopupMenuButton<String>(
+                          icon: const Icon(Icons.more_vert_rounded),
+                          tooltip: 'More',
+                          onSelected: _onInboxMenu,
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(
+                              value: 'share-screen',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.desktop_windows_rounded, size: 20),
+                                  SizedBox(width: 12),
+                                  Text('Share screen'),
+                                ],
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'share-camera',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.videocam_rounded, size: 20),
+                                  SizedBox(width: 12),
+                                  Text('Share camera'),
+                                ],
+                              ),
+                            ),
+                            PopupMenuItem(
+                              value: 'join-share',
+                              child: Row(
+                                children: [
+                                  Icon(Icons.visibility_outlined, size: 20),
+                                  SizedBox(width: 12),
+                                  Text('Join a share'),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                     SizedBox(height: Responsive.hPct(context, 0.01)),
                     _signalSearchBar(scheme),
@@ -1002,6 +1138,30 @@ class _ChatListPageState extends State<ChatListPage> {
       onTap: () => _openChat(chat),
       // Long-press: pin / unpin.
       onLongPress: chat.id == 'note-to-self' ? null : () => _showChatMenu(chat),
+    );
+  }
+}
+
+/// Messenger-style bubble icon: a solid blue speech bubble with a
+/// white lightning bolt on top — the icon from the user's Messenger
+/// screenshot. Flutter has no Messenger logo icon, so it is drawn
+/// from two stock icons.
+class _MessengerIcon extends StatelessWidget {
+  const _MessengerIcon({super.key, required this.color});
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 26,
+      height: 26,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Icon(Icons.chat_bubble_rounded, color: color, size: 26),
+          const Icon(Icons.bolt_rounded, color: Colors.white, size: 14),
+        ],
+      ),
     );
   }
 }
