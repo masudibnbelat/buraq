@@ -3,12 +3,14 @@ import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
 import '../services/app_lock_service.dart';
+import '../services/app_updater.dart';
 import '../services/auth_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
 import 'profile_screen.dart';
+import 'update_screen.dart';
 
 /// Settings, redesigned: big profile header on top (photo, name,
 /// username), then the necessary settings only, each in a card.
@@ -41,11 +43,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   String get _me => AuthService.instance.username ?? '';
 
+  // Installed version, loaded live (was a stale hardcoded '1.0.2').
+  String _appVersion = '…';
+
   @override
   void initState() {
     super.initState();
     _displayName = _me;
     _loadProfile();
+    AppUpdater.instance.currentVersion().then((v) {
+      if (mounted) setState(() => _appVersion = v);
+    });
   }
 
   Future<void> _loadProfile() async {
@@ -526,7 +534,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
               index: 6,
               icon: Icons.info_rounded,
               title: 'burak',
-              trailing: const Text('1.0.2'),
+              trailing: Text(_appVersion),
+            ),
+            _row(
+              index: 7,
+              icon: Icons.system_update_rounded,
+              title: 'Check for updates',
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const UpdateScreen()),
+              ),
             ),
             SizedBox(height: Responsive.hPct(context, 0.03)),
           ],

@@ -23,7 +23,9 @@ class LocalDb {
   static final LocalDb instance = LocalDb._();
 
   static const _dbName = 'buraq.db';
-  static const _dbVersion = 1;
+  // v2 adds outbox.view_once (view-once voice). onUpgrade below
+  // migrates phones that already have the v1 database.
+  static const _dbVersion = 2;
 
   /// Max messages loaded for one chat in a single call. ChatScreen
   /// pages older messages in on demand — this cap is the RAM guard.
@@ -60,11 +62,19 @@ class LocalDb {
           'media_id TEXT, '
           'media_kind TEXT, '
           'file_name TEXT, '
+          'view_once INTEGER NOT NULL DEFAULT 0, '
           'created_at INTEGER NOT NULL)',
         );
         await db.execute(
           'CREATE INDEX idx_outbox_created ON outbox(created_at)',
         );
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await db.execute(
+            'ALTER TABLE outbox ADD COLUMN view_once INTEGER NOT NULL DEFAULT 0',
+          );
+        }
       },
     );
     _db = opened;
@@ -200,6 +210,7 @@ class LocalDb {
       'media_id': message.mediaId,
       'media_kind': message.mediaKind,
       'file_name': message.fileName,
+      'view_once': message.viewOnce ? 1 : 0,
       'created_at': message.createdAt.millisecondsSinceEpoch,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
@@ -220,6 +231,7 @@ class LocalDb {
             mediaId: r['media_id'] as String?,
             mediaKind: r['media_kind'] as String?,
             fileName: r['file_name'] as String?,
+            viewOnce: (r['view_once'] as num?)?.toInt() == 1,
             createdAt: DateTime.fromMillisecondsSinceEpoch(
               (r['created_at'] as num).toInt(),
             ),
@@ -257,6 +269,7 @@ class OutboxMessage {
     this.mediaId,
     this.mediaKind,
     this.fileName,
+    this.viewOnce = false,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -268,5 +281,6 @@ class OutboxMessage {
   final String? mediaId;
   final String? mediaKind;
   final String? fileName;
+  final bool viewOnce;
   final DateTime createdAt;
 }

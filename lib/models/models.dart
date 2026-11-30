@@ -36,6 +36,8 @@ class ChatMessage {
     this.status = MessageStatus.sent,
     this.clientMsgId,
     List<String>? readBy,
+    this.viewOnce = false,
+    this.viewOnceOpened = false,
   }) : reactions = reactions ?? [],
        readBy = readBy ?? [];
 
@@ -84,6 +86,13 @@ class ChatMessage {
   final String? mediaId;
   final String? mediaKind;
 
+  /// View-once voice (the "1" circle in the recorder, WhatsApp
+  /// style): the receiver can play it exactly once. [viewOnceOpened]
+  /// is true after that one play — the file is deleted and the
+  /// bubble shows "Opened" instead of a player.
+  final bool viewOnce;
+  bool viewOnceOpened;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'chatId': chatId,
@@ -106,6 +115,8 @@ class ChatMessage {
     'fileSizeBytes': fileSizeBytes,
     'mediaId': mediaId,
     'mediaKind': mediaKind,
+    'viewOnce': viewOnce,
+    'viewOnceOpened': viewOnceOpened,
   };
 
   factory ChatMessage.fromJson(Map<String, dynamic> j) {
@@ -145,6 +156,8 @@ class ChatMessage {
       fileSizeBytes: (j['fileSizeBytes'] as num?)?.toInt() ?? 0,
       mediaId: j['mediaId'] as String?,
       mediaKind: j['mediaKind'] as String?,
+      viewOnce: j['viewOnce'] as bool? ?? false,
+      viewOnceOpened: j['viewOnceOpened'] as bool? ?? false,
     );
   }
 }

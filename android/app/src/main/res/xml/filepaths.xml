@@ -1,0 +1,8 @@
+<!-- Location: android/app/src/main/res/xml/filepaths.xml -->
+<!-- FileProvider paths for the in-app updater: the APK is downloaded
+     to the app cache dir (getTemporaryDirectory), so cache-path is
+     what the installer needs. files-path is included as a fallback. -->
+<paths>
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+</paths>

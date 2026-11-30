@@ -57,6 +57,10 @@ class _ChatScreenState extends State<ChatScreen> {
   final _scroll = ScrollController();
   // True while the composer has text — drives the + / send button.
   bool _hasText = false;
+  // True while a voice recording is running — the composer hides
+  // the Message field, the camera button and the + button, and the
+  // recording panel takes the full width (WhatsApp-style).
+  bool _voiceRecording = false;
   // Local display-name override for this chat (null = username).
   String? _displayName;
   ChatMessage? _replying;
@@ -507,6 +511,7 @@ class _ChatScreenState extends State<ChatScreen> {
       fileName: msg.fileName,
       mediaId: msg.mediaId,
       mediaKind: msg.mediaKind,
+      viewOnce: msg.viewOnce,
     );
   }
 
@@ -799,6 +804,7 @@ class _ChatScreenState extends State<ChatScreen> {
     String? fileName,
     String caption = '',
     int durationSec = 0,
+    bool viewOnce = false,
   }) async {
     final bytes = await File(filePath).readAsBytes();
     final store = FriendRequestStore.instance;
@@ -829,6 +835,7 @@ class _ChatScreenState extends State<ChatScreen> {
             mediaId: mediaId,
             mediaKind: mediaKind,
             fileName: fileName,
+            viewOnce: viewOnce,
           );
           if (isRequest && liveId != null) {
             await store.markOutgoing(widget.chat.username);
@@ -862,6 +869,7 @@ class _ChatScreenState extends State<ChatScreen> {
           mediaId: mediaId,
           mediaKind: mediaKind,
           durationSec: durationSec,
+          viewOnce: viewOnce,
           // Pending until the server acks the envelope. Offline
           // media has no envelope (upload needs a connection), so it
           // stays local-only with an honest snack — see _sendMedia.
@@ -940,12 +948,53 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Future<void> _sendVoice(String filePath, int seconds) async {
+  Future<void> _sendVoice(
+    String filePath,
+    int seconds, {
+    bool viewOnce = false,
+  }) async {
     await _sendMedia(
       kind: MessageKind.voice,
       filePath: filePath,
       fileName: filePath.split('/').last,
       durationSec: seconds,
+      viewOnce: viewOnce,
+    );
+  }
+
+  /// A view-once voice that was played fully once: delete the file
+  /// and replace the bubble with "Opened". The opened state is
+  /// persisted, so leaving the chat and coming back does not revive
+  /// it. (My own sent view-once voices stay playable — only the
+  /// receiver's copy is one-play.)
+  Future<void> _markViewOnceOpened(ChatMessage m) async {
+    final path = m.filePath;
+    if (path != null) {
+      try {
+        await File(path).delete();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    _replaceMessage(
+      m.id,
+      ChatMessage(
+        id: m.id,
+        chatId: m.chatId,
+        text: m.text,
+        isMine: m.isMine,
+        time: m.time,
+        kind: m.kind,
+        edited: m.edited,
+        isRead: m.isRead,
+        status: m.status,
+        clientMsgId: m.clientMsgId,
+        fileName: m.fileName,
+        mediaId: m.mediaId,
+        mediaKind: m.mediaKind,
+        durationSec: m.durationSec,
+        viewOnce: true,
+        viewOnceOpened: true,
+      ),
     );
   }
 
@@ -1192,6 +1241,7 @@ class _ChatScreenState extends State<ChatScreen> {
       mediaId: isMedia ? m.mediaId : null,
       mediaKind: mediaKind,
       durationSec: isMedia ? m.durationSec : 0,
+      viewOnce: m.viewOnce,
       status: MessageStatus.pending,
       isSending: true,
     );
@@ -1229,6 +1279,7 @@ class _ChatScreenState extends State<ChatScreen> {
         mediaKind: isSticker ? 'sticker' : mediaKind,
         fileName: isMedia ? m.fileName : null,
         chatId: picked,
+        viewOnce: m.viewOnce,
       );
       await ChatStore.instance.upsert(
         picked,
@@ -1245,6 +1296,7 @@ class _ChatScreenState extends State<ChatScreen> {
           mediaId: mediaId,
           mediaKind: fwd.mediaKind,
           durationSec: fwd.durationSec,
+          viewOnce: fwd.viewOnce,
           status: MessageStatus.pending,
           isSending: liveId != null,
           clientMsgId: liveId,
@@ -1886,76 +1938,105 @@ class _ChatScreenState extends State<ChatScreen> {
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: _input,
-                                  minLines: 1,
-                                  maxLines: 4,
-                                  textCapitalization:
-                                      TextCapitalization.sentences,
-                                  decoration: const InputDecoration(
-                                    hintText: 'Message',
-                                    border: InputBorder.none,
-                                    isDense: true,
-                                    contentPadding: EdgeInsets.symmetric(
-                                      horizontal: 16,
-                                      vertical: 10,
+                              // While a voice recording runs, the
+                              // Message field and the camera hide and
+                              // the recording panel takes the FULL
+                              // width (WhatsApp-style) — that is what
+                              // fixes the old 14 px overflow, where
+                              // the field + camera + panel + green
+                              // send + blue + button all fought for
+                              // the same row.
+                              if (!_voiceRecording)
+                                Expanded(
+                                  child: TextField(
+                                    controller: _input,
+                                    minLines: 1,
+                                    maxLines: 4,
+                                    textCapitalization:
+                                        TextCapitalization.sentences,
+                                    decoration: const InputDecoration(
+                                      hintText: 'Message',
+                                      border: InputBorder.none,
+                                      isDense: true,
+                                      contentPadding: EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                        vertical: 10,
+                                      ),
                                     ),
+                                    onChanged: (_) => _onTyping(),
+                                    onSubmitted: (_) => _send(),
                                   ),
-                                  onChanged: (_) => _onTyping(),
-                                  onSubmitted: (_) => _send(),
                                 ),
-                              ),
-                              IconButton(
-                                icon: const Icon(
-                                  Icons.camera_alt_outlined,
-                                  size: 22,
+                              if (!_voiceRecording)
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.camera_alt_outlined,
+                                    size: 22,
+                                  ),
+                                  tooltip: 'Take a photo',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 40,
+                                    minHeight: 40,
+                                  ),
+                                  onPressed: () =>
+                                      _pickPhoto(ImageSource.camera),
                                 ),
-                                tooltip: 'Take a photo',
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(
-                                  minWidth: 40,
-                                  minHeight: 40,
-                                ),
-                                onPressed: () => _pickPhoto(ImageSource.camera),
-                              ),
                               VoiceRecorderBar(
-                                onSendVoice: (path, secs) =>
-                                    _sendVoice(path, secs),
+                                onSendVoice: (path, secs, viewOnce) =>
+                                    _sendVoice(
+                                      path,
+                                      secs,
+                                      viewOnce: viewOnce,
+                                    ),
+                                onRecordingChanged: (recording) {
+                                  if (_voiceRecording != recording) {
+                                    setState(
+                                      () => _voiceRecording = recording,
+                                    );
+                                  }
+                                },
                               ),
                             ],
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      GestureDetector(
-                        onLongPress: _hasText ? _pickSchedule : null,
-                        child: Material(
-                          color: Theme.of(context).colorScheme.primary,
-                          shape: const CircleBorder(),
-                          clipBehavior: Clip.antiAlias,
-                          child: InkWell(
-                            onTap: _hasText ? () => _send() : _showAttachments,
-                            child: SizedBox(
-                              width: 44,
-                              height: 44,
-                              child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 200),
-                                child: Icon(
-                                  _hasText
-                                      ? Icons.send_rounded
-                                      : Icons.add_rounded,
-                                  key: ValueKey(_hasText),
-                                  color: Theme.of(
-                                    context,
-                                  ).colorScheme.onPrimary,
-                                  size: 24,
+                      // The + / send button hides while recording —
+                      // the green send circle inside the panel is the
+                      // only send button then.
+                      if (!_voiceRecording) ...[
+                        const SizedBox(width: 8),
+                        GestureDetector(
+                          onLongPress: _hasText ? _pickSchedule : null,
+                          child: Material(
+                            color: Theme.of(context).colorScheme.primary,
+                            shape: const CircleBorder(),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: _hasText
+                                  ? () => _send()
+                                  : _showAttachments,
+                              child: SizedBox(
+                                width: 44,
+                                height: 44,
+                                child: AnimatedSwitcher(
+                                  duration: const Duration(milliseconds: 200),
+                                  child: Icon(
+                                    _hasText
+                                        ? Icons.send_rounded
+                                        : Icons.add_rounded,
+                                    key: ValueKey(_hasText),
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onPrimary,
+                                    size: 24,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
@@ -2165,6 +2246,13 @@ class _ChatScreenState extends State<ChatScreen> {
                             durationSec: m.durationSec,
                             isMine: m.isMine,
                             filePath: m.filePath,
+                            viewOnce: m.viewOnce,
+                            viewOnceOpened: m.viewOnceOpened,
+                            // Received view-once voices: one full
+                            // play uses them up (file deleted).
+                            onViewOnceOpened: !m.isMine && m.viewOnce
+                                ? () => _markViewOnceOpened(m)
+                                : null,
                           )
                         : _downloadButton(m),
                   if (m.kind == MessageKind.document)

@@ -10,6 +10,7 @@ import '../services/call_service.dart';
 import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
+import '../services/app_updater.dart';
 import '../services/notification_service.dart';
 import '../services/share_service.dart';
 import '../theme/app_theme.dart';
@@ -20,6 +21,7 @@ import 'calls_screen.dart';
 import 'chat_screen.dart';
 import 'group_create_screen.dart';
 import 'share_screen.dart';
+import 'update_screen.dart';
 import 'invite_sheet.dart';
 import 'settings_screen.dart';
 import 'stories_screen.dart';
@@ -136,10 +138,16 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 250),
-              child: index == 0 && selected
-                  // Messenger logo, drawn from icons: solid blue
-                  // bubble with a white bolt on top.
-                  ? _MessengerIcon(key: const ValueKey('msg-selected'), color: scheme.primary)
+              child: index == 0
+                  // Messenger bubble, custom-drawn (see below):
+                  // solid bubble with a tail, no bolt. Blue when
+                  // selected, grey when not — same shape both ways.
+                  ? _MessengerIcon(
+                      key: ValueKey(selected),
+                      color: selected
+                          ? scheme.primary
+                          : scheme.onSurfaceVariant,
+                    )
                   : Icon(
                       selected ? selectedIcon : icon,
                       key: ValueKey(selected),
@@ -235,6 +243,47 @@ class _ChatListPageState extends State<ChatListPage> {
     // Incoming calls: show the call screen even from inside a chat.
     CallService.instance.ensureListening();
     CallService.instance.incoming.addListener(_onIncomingCall);
+    // In-app update: check GitHub once per launch; when a newer
+    // release is out, offer it here. A failed check stays silent.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _checkForAppUpdate(),
+    );
+  }
+
+  Future<void> _checkForAppUpdate() async {
+    final info = await AppUpdater.instance.checkOncePerLaunch();
+    if (info == null || !mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Update available · ${info.version}'),
+        content: Text(
+          info.notes.isEmpty
+              ? 'A new version of burak is out. Download and install it from inside the app — no manual download needed.'
+              : info.notes,
+          maxLines: 6,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Later'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => UpdateScreen(knownUpdate: info),
+                ),
+              );
+            },
+            child: const Text('Update'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _onIncomingCall() {
@@ -1142,10 +1191,11 @@ class _ChatListPageState extends State<ChatListPage> {
   }
 }
 
-/// Messenger-style bubble icon: a solid blue speech bubble with a
-/// white lightning bolt on top — the icon from the user's Messenger
-/// screenshot. Flutter has no Messenger logo icon, so it is drawn
-/// from two stock icons.
+/// Messenger bubble icon, exactly like the user's screenshot: a
+/// solid bubble with a small tail at the bottom-left — and NO bolt
+/// (the bolt was wrong). Flutter has no Messenger logo icon and no
+/// stock bubble has this tail, so it is drawn with CustomPaint: a
+/// rounded body plus a curved tail.
 class _MessengerIcon extends StatelessWidget {
   const _MessengerIcon({super.key, required this.color});
   final Color color;
@@ -1155,13 +1205,41 @@ class _MessengerIcon extends StatelessWidget {
     return SizedBox(
       width: 26,
       height: 26,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Icon(Icons.chat_bubble_rounded, color: color, size: 26),
-          const Icon(Icons.bolt_rounded, color: Colors.white, size: 14),
-        ],
-      ),
+      child: CustomPaint(painter: _MessengerBubblePainter(color)),
     );
   }
+}
+
+class _MessengerBubblePainter extends CustomPainter {
+  _MessengerBubblePainter(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+    final w = size.width;
+    final h = size.height;
+    // Bubble body: wide rounded rect (top ~3/4 of the box).
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.04, h * 0.04, w * 0.92, h * 0.70),
+        Radius.circular(w * 0.30),
+      ),
+      paint,
+    );
+    // Tail: curved, from the bottom-left of the body, pointing
+    // down-left. It overlaps the body so there is no gap.
+    final tail = Path()
+      ..moveTo(w * 0.20, h * 0.68)
+      ..quadraticBezierTo(w * 0.08, h * 0.84, w * 0.12, h * 0.96)
+      ..quadraticBezierTo(w * 0.24, h * 0.82, w * 0.40, h * 0.68)
+      ..close();
+    canvas.drawPath(tail, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _MessengerBubblePainter old) =>
+      old.color != color;
 }

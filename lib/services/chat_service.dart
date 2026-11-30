@@ -23,6 +23,7 @@ class LiveMessage {
     this.mediaKind,
     this.fileName,
     this.groupId,
+    this.viewOnce = false,
   });
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
@@ -40,6 +41,9 @@ class LiveMessage {
   final String?
   mediaKind; // 'image' | 'video' | 'voice' | 'document' | 'drawing'
   final String? fileName; // original file name (documents / voice)
+
+  /// View-once voice: the receiver may play it exactly once.
+  final bool viewOnce;
 }
 
 /// A real delivery receipt from the server / recipient — never
@@ -224,6 +228,7 @@ class ChatService {
     String? fileName,
     String? clientMsgId,
     String? chatId,
+    bool viewOnce = false,
   }) {
     final id = clientMsgId ?? newClientMsgId();
     if (_channel == null || !connected.value) {
@@ -238,6 +243,7 @@ class ChatService {
             mediaId: mediaId,
             mediaKind: mediaKind,
             fileName: fileName,
+            viewOnce: viewOnce,
           ),
         ),
       );
@@ -251,6 +257,7 @@ class ChatService {
       mediaId: mediaId,
       mediaKind: mediaKind,
       fileName: fileName,
+      viewOnce: viewOnce,
     );
     return id;
   }
@@ -263,6 +270,7 @@ class ChatService {
     String? mediaId,
     String? mediaKind,
     String? fileName,
+    bool viewOnce = false,
   }) {
     final envelope = base64Encode(
       utf8.encode(
@@ -273,6 +281,9 @@ class ChatService {
           if (mediaId != null) 'media_id': mediaId,
           if (mediaKind != null) 'media_kind': mediaKind,
           if (fileName != null) 'file_name': fileName,
+          // The server forwards the envelope opaque (base64) — it
+          // never reads this, so no server change is needed.
+          if (viewOnce) 'view_once': true,
         }),
       ),
     );
@@ -304,6 +315,7 @@ class ChatService {
           mediaId: row.mediaId,
           mediaKind: row.mediaKind,
           fileName: row.fileName,
+          viewOnce: row.viewOnce,
         );
       } catch (_) {
         return; // stop here — retry the rest on the next reconnect.
@@ -432,6 +444,7 @@ class ChatService {
             mediaKind: decoded.$5,
             fileName: decoded.$6,
             groupId: decoded.$7,
+            viewOnce: decoded.$8,
           ),
         );
         // Confirm receipt so the server deletes its stored copy,
@@ -478,11 +491,10 @@ class ChatService {
   }
 
   /// Returns (fromUsername, kind, text, mediaId, mediaKind, fileName,
-  /// groupId). Old plain envelopes fall back to ('', 'message',
-  /// plaintext, null, null, null, null).
-  (String, String, String, String?, String?, String?, String?) _decodeEnvelope(
-    String envelope,
-  ) {
+  /// groupId, viewOnce). Old plain envelopes fall back to ('',
+  /// 'message', plaintext, null, null, null, null, false).
+  (String, String, String, String?, String?, String?, String?, bool)
+  _decodeEnvelope(String envelope) {
     try {
       final raw = utf8.decode(base64Decode(envelope));
       final j = jsonDecode(raw) as Map<String, dynamic>;
@@ -495,9 +507,10 @@ class ChatService {
           j['media_kind'] as String?,
           j['file_name'] as String?,
           j['group_id'] as String?,
+          j['view_once'] as bool? ?? false,
         );
       }
-      return ('', 'message', raw, null, null, null, null);
+      return ('', 'message', raw, null, null, null, null, false);
     } catch (_) {
       try {
         return (
@@ -508,9 +521,10 @@ class ChatService {
           null,
           null,
           null,
+          false,
         );
       } catch (_) {
-        return ('', 'message', envelope, null, null, null, null);
+        return ('', 'message', envelope, null, null, null, null, false);
       }
     }
   }
