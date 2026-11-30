@@ -541,10 +541,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               icon: Icons.system_update_rounded,
               title: 'Check for updates',
               trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const UpdateScreen()),
-              ),
+              onTap: () => showUpdateSheet(context),
             ),
             SizedBox(height: Responsive.hPct(context, 0.03)),
           ],

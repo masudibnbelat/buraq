@@ -17,18 +17,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///      API (60 unauthenticated req/hour per IP) is unusable on
 ///      shared Bangladeshi mobile/Wi-Fi CGNAT, where strangers burn
 ///      the quota — the redirect endpoint has no such quota.
-///   2. Build the APK download URL by the release convention
-///      (flutterrelease names assets burak-<tag>-<abi>.apk), picking
-///      this phone's ABI — no API asset listing needed.
+///   2. The APK download URL comes from the release itself: the
+///      tag endpoint is asked ONCE (only when the redirect found a
+///      newer tag) for the real asset list, and this phone's ABI
+///      asset is picked from it. If that one API call fails
+///      (rate limit), the URL is built by the release convention
+///      instead (flutterrelease names assets
+///      signal-flutter-frontend-<tag>-<abi>.apk), so the download
+///      still works with no API at all.
 ///   3. Download it with a progress bar, then open it in the
 ///      system installer. Android asks once to allow "Install
 ///      unknown apps" for burak (system rule for sideloaded apps);
 ///      after that the update installs over the current app and all
 ///      chats, login and settings stay as they are.
 ///
-/// The GitHub API is kept ONLY as a fallback for a manual check
-/// (Update screen) when the redirect gives no tag — and a 403 there
-/// reports a friendly rate-limit line, never a raw error.
+/// The GitHub API is used twice, sparingly: once to resolve the real
+/// asset for a tag the redirect already proved is newer, and as a
+/// fallback for a manual check (Update screen) when the redirect
+/// gives no tag — and a 403 there reports a friendly rate-limit
+/// line, never a raw error.
 /// Auto-checks run at most once per 24h and fail silently.
 ///
 /// A failed check (offline, GitHub down, rate limit) returns null
@@ -64,7 +71,7 @@ class UpdateInfo {
   /// Direct download link of the APK asset for this phone.
   final String downloadUrl;
 
-  /// Asset file name, e.g. burak-v1.0.5-arm64-v8a.apk.
+  /// Asset file name, e.g. signal-flutter-frontend-v1.1.5-arm64-v8a.apk.
   final String fileName;
 
   /// Asset size in bytes (0 when GitHub does not report it).
@@ -75,11 +82,12 @@ class AppUpdater {
   AppUpdater._();
   static final AppUpdater instance = AppUpdater._();
 
-  /// *** CHANGE THIS to the repo the releases are published to ***
-  /// (owner/repo). It must be the same repo `flutterrelease`
-  /// pushes the tags + APKs to, or the app will never find an
-  /// update. Public repo: no token needed.
-  static const githubRepo = 'masudibnbelat/burak';
+  /// The releases repo. NOTE (v1.1.9): this was 'masudibnbelat/burak'
+  /// (with a K) — that repo does not exist, GitHub answers 404 for
+  /// it, so the updater could never find anything. The real repo is
+  /// 'masudibnbelat/buraq' (with a Q): public, latest release
+  /// v1.1.5, assets named signal-flutter-frontend-<tag>-<abi>.apk.
+  static const githubRepo = 'masudibnbelat/buraq';
 
   static const _apkName = 'burak-update.apk';
 
@@ -119,7 +127,11 @@ class AppUpdater {
       if (tag != null && tag.isNotEmpty) {
         final version = tag.startsWith('v') ? tag.substring(1) : tag;
         if (!_isNewer(version, current)) return null;
-        return _updateInfoForTag(tag, version);
+        // A newer tag exists — resolve the real asset for this
+        // phone from the tag endpoint (one API call, only now that
+        // an update is known to exist). If that call fails, the
+        // conventional URL is used instead — the update still works.
+        return await _updateInfoForNewTag(tag, version);
       }
       // The redirect said 404 (no release published at all) — the
       // API would answer the same 404, so skip it. lastCheckError
@@ -179,13 +191,60 @@ class AppUpdater {
     }
   }
 
+  /// Update info for a newer tag: first ask the tag endpoint for
+  /// the real asset list (one API call — only now that an update is
+  /// known to exist, so the quota is never burned on a launch with
+  /// no update). The asset's own browser_download_url is exact even
+  /// if the naming convention ever changes. ANY failure here falls
+  /// back to the conventional URL — never an error, never a 403
+  /// shown to the user, because the constructed URL still works.
+  Future<UpdateInfo> _updateInfoForNewTag(String tag, String version) async {
+    try {
+      final res = await http
+          .get(
+            Uri.parse(
+              'https://api.github.com/repos/$githubRepo/releases/tags/$tag',
+            ),
+            headers: {
+              'Accept': 'application/vnd.github+json',
+              'User-Agent': 'burak-app',
+            },
+          )
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final asset = _pickApkAsset(
+          (data['assets'] as List? ?? []).cast<Map<String, dynamic>>(),
+          await _supportedAbis(),
+        );
+        if (asset != null) {
+          final url = asset['browser_download_url'] as String? ?? '';
+          if (url.isNotEmpty) {
+            return UpdateInfo(
+              tag: tag,
+              version: version,
+              notes: (data['body'] as String? ?? '').trim(),
+              downloadUrl: url,
+              fileName: asset['name'] as String? ?? 'burak-update.apk',
+              sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
+            );
+          }
+        }
+      }
+    } catch (_) {
+      // Fall through to the conventional URL below.
+    }
+    return _updateInfoForTag(tag, version);
+  }
+
   /// APK download URL by the release convention: flutterrelease
-  /// publishes assets named burak-<tag>-<abi>.apk (tag keeps its
-  /// leading v, e.g. burak-v1.1.7-arm64-v8a.apk). No API needed.
+  /// publishes assets named signal-flutter-frontend-<tag>-<abi>.apk
+  /// (tag keeps its leading v, e.g.
+  /// signal-flutter-frontend-v1.1.5-arm64-v8a.apk). No API needed.
   Future<UpdateInfo> _updateInfoForTag(String tag, String version) async {
     final abis = await _supportedAbis();
     final abi = abis.isNotEmpty ? abis.first : 'arm64-v8a';
-    final fileName = 'burak-$tag-$abi.apk';
+    final fileName = 'signal-flutter-frontend-$tag-$abi.apk';
     return UpdateInfo(
       tag: tag,
       version: version,

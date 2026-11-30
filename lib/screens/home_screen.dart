@@ -273,12 +273,7 @@ class _ChatListPageState extends State<ChatListPage> {
           FilledButton(
             onPressed: () {
               Navigator.pop(ctx);
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => UpdateScreen(knownUpdate: info),
-                ),
-              );
+              showUpdateSheet(context, knownUpdate: info);
             },
             child: const Text('Update'),
           ),

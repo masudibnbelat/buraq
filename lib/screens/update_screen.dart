@@ -4,10 +4,16 @@ import '../services/app_updater.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 
-/// In-app update page: current version vs the latest GitHub release,
-/// release notes, Download with a progress bar, then Install.
-/// Reached from Settings → "Check for updates", and from the
-/// "Update available" dialog Home shows once per launch.
+/// In-app update as a SMALL MODAL, not a full page: the "Check for
+/// updates" card in Settings and the "Update available" dialog on
+/// Home both open this sheet, and the check + download happen
+/// right inside it.
+///
+/// The sheet is compact (sizes to its content, rounded top corners,
+/// drag handle) and shows the installed version, then runs
+/// checkForUpdate() on open — unless a [knownUpdate] was already
+/// found by Home's once-per-launch check, in which case that is
+/// used directly and no second check runs.
 ///
 /// States (kept honest, never a lie):
 /// * an update exists → version rows + Download / Install.
@@ -17,15 +23,33 @@ import '../widgets/responsive.dart';
 ///   release (tag + APK) is published in the public repo, there is
 ///   simply nothing to download, and no code can invent one.
 /// * rate-limited / offline → the plain reason, in the error colour.
-class UpdateScreen extends StatefulWidget {
-  const UpdateScreen({super.key, this.knownUpdate});
+///
+/// Dismissing the sheet mid-download is safe: every setState is
+/// guarded by [mounted], and the download future simply finishes
+/// unseen.
+Future<void> showUpdateSheet(
+  BuildContext context, {
+  UpdateInfo? knownUpdate,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    useSafeArea: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    builder: (_) => _UpdateSheet(knownUpdate: knownUpdate),
+  );
+}
+
+class _UpdateSheet extends StatefulWidget {
+  const _UpdateSheet({this.knownUpdate});
   final UpdateInfo? knownUpdate;
 
   @override
-  State<UpdateScreen> createState() => _UpdateScreenState();
+  State<_UpdateSheet> createState() => _UpdateSheetState();
 }
 
-class _UpdateScreenState extends State<UpdateScreen> {
+class _UpdateSheetState extends State<_UpdateSheet> {
   String? _current;
   UpdateInfo? _latest;
   bool _checking = false;
@@ -109,88 +133,103 @@ class _UpdateScreenState extends State<UpdateScreen> {
     final scheme = Theme.of(context).colorScheme;
     final latest = _latest;
     final muted = TextStyle(color: scheme.onSurfaceVariant, fontSize: 14);
-    return Scaffold(
-      appBar: AppBar(title: const Text('App update')),
-      body: ResponsiveCenter(
-        maxWidth: 600,
-        child: ListView(
-          padding: const EdgeInsets.all(16),
+    return ResponsiveCenter(
+      maxWidth: 600,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: 24,
-                  horizontal: 20,
-                ),
-                child: Column(
-                  children: [
-                    // Big update icon in a soft primary-tinted circle.
-                    Container(
-                      width: 72,
-                      height: 72,
-                      decoration: BoxDecoration(
-                        color: scheme.primaryContainer,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.system_update_rounded,
-                        size: 36,
-                        color: scheme.primary,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'burak',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    Row(
-                      children: [
-                        Text('Installed', style: muted),
-                        const Spacer(),
-                        Text(
-                          _current ?? '…',
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const Divider(height: 24),
-                    Row(
-                      children: [
-                        Text('Latest', style: muted),
-                        const Spacer(),
-                        Text(
-                          latest == null
-                              ? (_checking ? 'checking…' : '—')
-                              : '${latest.version}${_sizeLabel(latest.sizeBytes)}',
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                            color: latest == null ? null : scheme.primary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
+            // Drag handle.
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: scheme.outlineVariant,
+                  borderRadius: BorderRadius.circular(2),
                 ),
               ),
             ),
+            const SizedBox(height: 16),
+            // Header: update icon in a soft primary-tinted circle
+            // + title + close button.
+            Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.system_update_rounded,
+                    size: 20,
+                    color: scheme.primary,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                const Text(
+                  'App update',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                ),
+                const Spacer(),
+                IconButton(
+                  onPressed: () => Navigator.pop(context),
+                  icon: const Icon(Icons.close_rounded),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Text('Installed', style: muted),
+                const Spacer(),
+                Text(
+                  _current ?? '…',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            const Divider(height: 24),
+            Row(
+              children: [
+                Text('Latest', style: muted),
+                const Spacer(),
+                Text(
+                  latest == null
+                      ? (_checking ? 'checking…' : '—')
+                      : '${latest.version}${_sizeLabel(latest.sizeBytes)}',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: latest == null ? null : scheme.primary,
+                  ),
+                ),
+              ],
+            ),
             if (_checking) ...[
-              const SizedBox(height: 24),
-              const Center(child: CircularProgressIndicator()),
-              const SizedBox(height: 12),
-              Center(
-                child: Text('Checking for updates…', style: muted),
+              const SizedBox(height: 20),
+              Row(
+                children: [
+                  const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2.5),
+                  ),
+                  const SizedBox(width: 12),
+                  Text('Checking for updates…', style: muted),
+                ],
               ),
             ],
             if (!_checking && latest == null && _error == null && !_noRelease) ...[
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
               Row(
                 children: [
                   Icon(
@@ -215,7 +254,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
               ),
             ],
             if (!_checking && latest == null && _noRelease) ...[
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
               const Text(
                 'No update published yet',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
@@ -227,7 +266,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
               ),
             ],
             if (!_checking && latest == null && _error != null) ...[
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
               Text(
                 "Couldn't check for updates.",
                 style: TextStyle(
@@ -241,7 +280,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
             ],
             if (latest != null) ...[
               if (latest.notes.isNotEmpty) ...[
-                const SizedBox(height: 24),
+                const SizedBox(height: 20),
                 const Text(
                   "What's new",
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
@@ -249,7 +288,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
                 const SizedBox(height: 8),
                 Text(latest.notes),
               ],
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
               if (_downloadedPath == null) ...[
                 if (_downloading) ...[
                   ClipRRect(
@@ -295,7 +334,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
               const SizedBox(height: 12),
               Text(_error!, style: TextStyle(color: scheme.error)),
             ],
-            const SizedBox(height: 16),
+            const SizedBox(height: 8),
             Center(
               child: TextButton.icon(
                 onPressed: _checking ? null : _check,
