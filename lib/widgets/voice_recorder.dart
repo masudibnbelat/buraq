@@ -6,6 +6,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 
 import '../services/voice_service.dart';
+import 'common.dart';
 
 /// Real voice recording in the composer, WhatsApp-style (the layout
 /// from the user's screenshots): one tap on the mic starts, and
@@ -34,7 +35,10 @@ class VoiceRecorderBar extends StatefulWidget {
     required this.onSendVoice,
     this.onRecordingChanged,
   });
-  final void Function(String filePath, int seconds, bool viewOnce) onSendVoice;
+  /// path, seconds, viewOnce, waveform levels (0..1, sampled while
+  /// recording — the bubble draws these as the WhatsApp waveform).
+  final void Function(String filePath, int seconds, bool viewOnce, List<double> waveform)
+  onSendVoice;
 
   /// Fires when recording starts / stops, so the chat screen can
   /// hide the Message field, camera and + button while recording.
@@ -106,6 +110,8 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
 
   Future<void> _stop({required bool send}) async {
     final viewOnce = _viewOnce;
+    // Capture the waveform BEFORE the setState below clears it.
+    final levels = List<double>.of(_levels);
     if (send) {
       final result = await _voice.stop();
       if (!mounted) return;
@@ -115,7 +121,7 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
       });
       widget.onRecordingChanged?.call(false);
       if (result != null) {
-        widget.onSendVoice(result.path, result.seconds, viewOnce);
+        widget.onSendVoice(result.path, result.seconds, viewOnce, levels);
       }
     } else {
       await _voice.cancel();
@@ -360,9 +366,14 @@ class RealWaveform extends StatelessWidget {
   }
 }
 
-/// Voice bubble: plays the REAL recorded file back, with play/pause
-/// and a progress bar. Falls back to a plain label when the file is
-/// gone (e.g. deleted from storage).
+/// Voice bubble, WhatsApp-style (the user's screenshot): sender
+/// avatar with a mic badge on the left, play / pause, the REAL
+/// waveform from [waveform] (mic levels sampled while recording —
+/// played bars in full colour, the rest faded, a dot at the
+/// playhead), and the duration under the waveform. Falls back to a
+/// plain progress line when there is no waveform (voices recorded
+/// before waveforms existed). Falls back to a plain label when the
+/// file is gone (e.g. deleted from storage).
 ///
 /// View-once: when [viewOnce] is true the bubble plays exactly
 /// once — when playback finishes, [onViewOnceOpened] fires and the
@@ -378,6 +389,10 @@ class VoiceBubble extends StatefulWidget {
     this.viewOnce = false,
     this.viewOnceOpened = false,
     this.onViewOnceOpened,
+    this.waveform = const [],
+    required this.avatarName,
+    required this.avatarColor,
+    this.avatarUrl,
   });
   final int durationSec;
   final bool isMine;
@@ -385,6 +400,14 @@ class VoiceBubble extends StatefulWidget {
   final bool viewOnce;
   final bool viewOnceOpened;
   final VoidCallback? onViewOnceOpened;
+  final List<double> waveform;
+
+  /// Sender avatar shown on the left (mine = me, otherwise the
+  /// other person). Falls back to the initial letter when there is
+  /// no photo — same as the chat list.
+  final String avatarName;
+  final Color avatarColor;
+  final String? avatarUrl;
 
   @override
   State<VoiceBubble> createState() => _VoiceBubbleState();
@@ -479,27 +502,160 @@ class _VoiceBubbleState extends State<VoiceBubble> {
         (_position.inMilliseconds /
                 (_total.inMilliseconds > 0 ? _total.inMilliseconds : 1))
             .clamp(0.0, 1.0);
+    final scheme = Theme.of(context).colorScheme;
+    final fg = widget.isMine ? scheme.onPrimary : scheme.onSurface;
     return Row(
-      mainAxisSize: MainAxisSize.min,
+      mainAxisSize: MainAxisSize.max,
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        IconButton(
-          icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
-          onPressed: _toggle,
+        // Sender avatar with the mic badge (WhatsApp shows the same).
+        Stack(
+          clipBehavior: Clip.none,
+          children: [
+            UserAvatar(
+              name: widget.avatarName,
+              color: widget.avatarColor,
+              radius: 20,
+              imageUrl: widget.avatarUrl,
+            ),
+            Positioned(
+              right: -2,
+              bottom: -2,
+              child: Container(
+                width: 16,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHighest,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: scheme.surfaceContainerHighest,
+                    width: 1,
+                  ),
+                ),
+                child: Icon(
+                  Icons.mic_rounded,
+                  size: 10,
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
         ),
-        Flexible(
-          child: SizedBox(
-            width: 120,
-            child: LinearProgressIndicator(value: progress),
+        const SizedBox(width: 4),
+        IconButton(
+          icon: Icon(
+            _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+            color: fg,
+            size: 28,
+          ),
+          onPressed: _toggle,
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+        ),
+        const SizedBox(width: 4),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (widget.waveform.isNotEmpty)
+                _BubbleWaveform(
+                  levels: widget.waveform,
+                  progress: progress,
+                  color: fg,
+                )
+              else
+                LinearProgressIndicator(
+                  value: progress,
+                  color: fg,
+                  backgroundColor: fg.withValues(alpha: 0.3),
+                ),
+              const SizedBox(height: 4),
+              Text(
+                _playing
+                    ? _fmt(_position)
+                    : '0:${widget.durationSec.toString().padLeft(2, '0')}',
+                style: TextStyle(fontSize: 12, color: fg.withValues(alpha: 0.8)),
+              ),
+            ],
           ),
         ),
-        const SizedBox(width: 8),
-        Text(
-          _playing
-              ? _fmt(_position)
-              : '0:${widget.durationSec.toString().padLeft(2, '0')}',
-          style: const TextStyle(fontSize: 12),
-        ),
       ],
+    );
+  }
+}
+
+/// The waveform inside a voice bubble: bars resampled to the width
+/// available, played bars in full [color], the rest faded, with a
+/// dot at the playhead — WhatsApp's look.
+class _BubbleWaveform extends StatelessWidget {
+  const _BubbleWaveform({
+    required this.levels,
+    required this.progress,
+    required this.color,
+  });
+  final List<double> levels;
+  final double progress;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    const maxH = 28.0;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 160.0;
+        final count = (width / 5).floor().clamp(8, 48);
+        final barW = width / count;
+        final played = (progress * count).floor();
+        return SizedBox(
+          width: width,
+          height: maxH,
+          child: Stack(
+            children: [
+              Row(
+                children: List.generate(count, (i) {
+                  final src = levels.isEmpty
+                      ? 0
+                      : (i * levels.length / count).floor().clamp(
+                          0,
+                          levels.length - 1,
+                        );
+                  final level = levels.isEmpty
+                      ? 0.0
+                      : levels[src].clamp(0.0, 1.0);
+                  final h = 4.0 + level * (maxH - 4.0);
+                  return Container(
+                    margin: EdgeInsets.only(right: i < count - 1 ? 2 : 0),
+                    width: 3,
+                    height: h,
+                    decoration: BoxDecoration(
+                      color: i < played
+                          ? color
+                          : color.withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  );
+                }),
+              ),
+              // Playhead dot at the boundary between played / unplayed.
+              Positioned(
+                left: (played * barW - 4).clamp(0.0, width - 8),
+                top: (maxH - 8) / 2,
+                child: Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: color,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

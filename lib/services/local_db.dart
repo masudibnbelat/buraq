@@ -23,9 +23,10 @@ class LocalDb {
   static final LocalDb instance = LocalDb._();
 
   static const _dbName = 'buraq.db';
-  // v2 adds outbox.view_once (view-once voice). onUpgrade below
-  // migrates phones that already have the v1 database.
-  static const _dbVersion = 2;
+  // v2 adds outbox.view_once (view-once voice). v3 adds
+  // outbox.waveform (voice waveform). onUpgrade below migrates
+  // phones that already have an older database.
+  static const _dbVersion = 3;
 
   /// Max messages loaded for one chat in a single call. ChatScreen
   /// pages older messages in on demand — this cap is the RAM guard.
@@ -63,6 +64,7 @@ class LocalDb {
           'media_kind TEXT, '
           'file_name TEXT, '
           'view_once INTEGER NOT NULL DEFAULT 0, '
+          'waveform TEXT NOT NULL DEFAULT \'\', '
           'created_at INTEGER NOT NULL)',
         );
         await db.execute(
@@ -73,6 +75,11 @@ class LocalDb {
         if (oldVersion < 2) {
           await db.execute(
             'ALTER TABLE outbox ADD COLUMN view_once INTEGER NOT NULL DEFAULT 0',
+          );
+        }
+        if (oldVersion < 3) {
+          await db.execute(
+            'ALTER TABLE outbox ADD COLUMN waveform TEXT NOT NULL DEFAULT \'\'',
           );
         }
       },
@@ -211,6 +218,7 @@ class LocalDb {
       'media_kind': message.mediaKind,
       'file_name': message.fileName,
       'view_once': message.viewOnce ? 1 : 0,
+      'waveform': encodeWaveform(message.waveform),
       'created_at': message.createdAt.millisecondsSinceEpoch,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
@@ -232,6 +240,7 @@ class LocalDb {
             mediaKind: r['media_kind'] as String?,
             fileName: r['file_name'] as String?,
             viewOnce: (r['view_once'] as num?)?.toInt() == 1,
+            waveform: decodeWaveform(r['waveform'] as String?),
             createdAt: DateTime.fromMillisecondsSinceEpoch(
               (r['created_at'] as num).toInt(),
             ),
@@ -256,6 +265,17 @@ class LocalDb {
   }
 }
 
+/// Voice waveform, compact: each level (0..1) becomes one digit
+/// 0-9, so 32 bars fit in 32 chars — small enough for the socket
+/// envelope and the outbox row. [decodeWaveform] restores 0..1.
+String encodeWaveform(List<double> levels) =>
+    levels.map((v) => (v.clamp(0.0, 1.0) * 9).round()).join();
+
+List<double> decodeWaveform(String? s) {
+  if (s == null || s.isEmpty) return const [];
+  return s.split('').map((c) => (int.tryParse(c) ?? 0) / 9).toList();
+}
+
 /// One queued offline message. The `clientMsgId` is the dedup key
 /// the server stores — re-sending the same row after a crash or a
 /// reconnect returns the original message instead of a duplicate.
@@ -270,6 +290,7 @@ class OutboxMessage {
     this.mediaKind,
     this.fileName,
     this.viewOnce = false,
+    this.waveform = const [],
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -282,5 +303,6 @@ class OutboxMessage {
   final String? mediaKind;
   final String? fileName;
   final bool viewOnce;
+  final List<double> waveform;
   final DateTime createdAt;
 }

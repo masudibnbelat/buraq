@@ -24,6 +24,7 @@ class LiveMessage {
     this.fileName,
     this.groupId,
     this.viewOnce = false,
+    this.waveform = const [],
   });
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
@@ -44,6 +45,9 @@ class LiveMessage {
 
   /// View-once voice: the receiver may play it exactly once.
   final bool viewOnce;
+
+  /// Voice waveform levels (0..1) for the bubble's waveform.
+  final List<double> waveform;
 }
 
 /// A real delivery receipt from the server / recipient — never
@@ -229,6 +233,7 @@ class ChatService {
     String? clientMsgId,
     String? chatId,
     bool viewOnce = false,
+    List<double> waveform = const [],
   }) {
     final id = clientMsgId ?? newClientMsgId();
     if (_channel == null || !connected.value) {
@@ -244,6 +249,7 @@ class ChatService {
             mediaKind: mediaKind,
             fileName: fileName,
             viewOnce: viewOnce,
+            waveform: waveform,
           ),
         ),
       );
@@ -258,6 +264,7 @@ class ChatService {
       mediaKind: mediaKind,
       fileName: fileName,
       viewOnce: viewOnce,
+      waveform: waveform,
     );
     return id;
   }
@@ -271,6 +278,7 @@ class ChatService {
     String? mediaKind,
     String? fileName,
     bool viewOnce = false,
+    List<double> waveform = const [],
   }) {
     final envelope = base64Encode(
       utf8.encode(
@@ -284,6 +292,7 @@ class ChatService {
           // The server forwards the envelope opaque (base64) — it
           // never reads this, so no server change is needed.
           if (viewOnce) 'view_once': true,
+          if (waveform.isNotEmpty) 'waveform': encodeWaveform(waveform),
         }),
       ),
     );
@@ -316,6 +325,7 @@ class ChatService {
           mediaKind: row.mediaKind,
           fileName: row.fileName,
           viewOnce: row.viewOnce,
+          waveform: row.waveform,
         );
       } catch (_) {
         return; // stop here — retry the rest on the next reconnect.
@@ -445,6 +455,7 @@ class ChatService {
             fileName: decoded.$6,
             groupId: decoded.$7,
             viewOnce: decoded.$8,
+            waveform: decoded.$9,
           ),
         );
         // Confirm receipt so the server deletes its stored copy,
@@ -491,9 +502,19 @@ class ChatService {
   }
 
   /// Returns (fromUsername, kind, text, mediaId, mediaKind, fileName,
-  /// groupId, viewOnce). Old plain envelopes fall back to ('',
-  /// 'message', plaintext, null, null, null, null, false).
-  (String, String, String, String?, String?, String?, String?, bool)
+  /// groupId, viewOnce, waveform). Old plain envelopes fall back to
+  /// ('', 'message', plaintext, null, null, null, null, false, []).
+  (
+    String,
+    String,
+    String,
+    String?,
+    String?,
+    String?,
+    String?,
+    bool,
+    List<double>,
+  )
   _decodeEnvelope(String envelope) {
     try {
       final raw = utf8.decode(base64Decode(envelope));
@@ -508,9 +529,10 @@ class ChatService {
           j['file_name'] as String?,
           j['group_id'] as String?,
           j['view_once'] as bool? ?? false,
+          decodeWaveform(j['waveform'] as String?),
         );
       }
-      return ('', 'message', raw, null, null, null, null, false);
+      return ('', 'message', raw, null, null, null, null, false, const []);
     } catch (_) {
       try {
         return (
@@ -522,9 +544,10 @@ class ChatService {
           null,
           null,
           false,
+          const [],
         );
       } catch (_) {
-        return ('', 'message', envelope, null, null, null, null, false);
+        return ('', 'message', envelope, null, null, null, null, false, const []);
       }
     }
   }

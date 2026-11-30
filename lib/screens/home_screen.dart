@@ -139,14 +139,15 @@ class _HomeScreenState extends State<HomeScreen> {
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 250),
               child: index == 0
-                  // Messenger bubble, custom-drawn (see below):
-                  // solid bubble with a tail, no bolt. Blue when
-                  // selected, grey when not — same shape both ways.
+                  // Messenger bubble, drawn from the user's exact
+                  // SVG (see _MessengerBubblePainter below): solid
+                  // blue when selected, grey outline when not.
                   ? _MessengerIcon(
                       key: ValueKey(selected),
                       color: selected
                           ? scheme.primary
                           : scheme.onSurfaceVariant,
+                      filled: selected,
                     )
                   : Icon(
                       selected ? selectedIcon : icon,
@@ -1191,55 +1192,91 @@ class _ChatListPageState extends State<ChatListPage> {
   }
 }
 
-/// Messenger bubble icon, exactly like the user's screenshot: a
-/// solid bubble with a small tail at the bottom-left — and NO bolt
-/// (the bolt was wrong). Flutter has no Messenger logo icon and no
-/// stock bubble has this tail, so it is drawn with CustomPaint: a
-/// rounded body plus a curved tail.
+/// Messenger bubble icon, drawn from the user's exact SVG
+/// (viewBox 0 0 50 50): a speech bubble with the tail at the
+/// bottom-left. Flutter has no Messenger logo icon and no stock
+/// bubble has this tail, so the SVG path data is drawn with
+/// CustomPaint — no plugin, no asset file.
+/// * selected: the outer path filled solid (the blue bubble from
+///   the user's first screenshot).
+/// * unselected: outer + inner paths with even-odd fill, which
+///   renders as the outline bubble from the user's SVG.
 class _MessengerIcon extends StatelessWidget {
-  const _MessengerIcon({super.key, required this.color});
+  const _MessengerIcon({
+    super.key,
+    required this.color,
+    required this.filled,
+  });
   final Color color;
+  final bool filled;
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
       width: 26,
       height: 26,
-      child: CustomPaint(painter: _MessengerBubblePainter(color)),
+      child: CustomPaint(
+        painter: _MessengerBubblePainter(color, filled),
+      ),
     );
   }
 }
 
 class _MessengerBubblePainter extends CustomPainter {
-  _MessengerBubblePainter(this.color);
+  _MessengerBubblePainter(this.color, this.filled);
   final Color color;
+  final bool filled;
+
+  /// Outer bubble (solid shape, tail at bottom-left) — the first
+  /// subpath of the user's SVG.
+  static final Path _outer = Path()
+    ..moveTo(25, 4.0625)
+    ..cubicTo(12.414063, 4.0625, 2.0625, 12.925781, 2.0625, 24)
+    ..cubicTo(2.0625, 30.425781, 5.625, 36.09375, 11, 39.71875)
+    ..cubicTo(10.992188, 39.933594, 11, 40.265625, 10.71875, 41.3125)
+    ..cubicTo(10.371094, 42.605469, 9.683594, 44.4375, 8.25, 46.46875)
+    ..lineTo(7.21875, 47.90625)
+    ..lineTo(9, 47.9375)
+    ..cubicTo(15.175781, 47.964844, 18.753906, 43.90625, 19.3125, 43.25)
+    ..cubicTo(21.136719, 43.65625, 23.035156, 43.9375, 25, 43.9375)
+    ..cubicTo(37.582031, 43.9375, 47.9375, 35.074219, 47.9375, 24)
+    ..cubicTo(47.9375, 12.925781, 37.582031, 4.0625, 25, 4.0625)
+    ..close();
+
+  /// Outline bubble: outer + inner subpaths with even-odd fill —
+  /// the full path of the user's SVG.
+  static final Path _outline = Path()
+    ..fillType = PathFillType.evenOdd
+    ..addPath(_outer, Offset.zero)
+    ..moveTo(25, 5.9375)
+    ..cubicTo(36.714844, 5.9375, 46.0625, 14.089844, 46.0625, 24)
+    ..cubicTo(46.0625, 33.910156, 36.714844, 42.0625, 25, 42.0625)
+    ..cubicTo(22.996094, 42.0625, 21.050781, 41.820313, 19.21875, 41.375)
+    ..lineTo(18.65625, 41.25)
+    ..lineTo(18.28125, 41.71875)
+    ..cubicTo(18.28125, 41.71875, 15.390625, 44.976563, 10.78125, 45.75)
+    ..cubicTo(11.613281, 44.257813, 12.246094, 42.871094, 12.53125, 41.8125)
+    ..cubicTo(12.929688, 40.332031, 12.9375, 39.3125, 12.9375, 39.3125)
+    ..lineTo(12.9375, 38.8125)
+    ..lineTo(12.5, 38.53125)
+    ..cubicTo(7.273438, 35.21875, 3.9375, 29.941406, 3.9375, 24)
+    ..cubicTo(3.9375, 14.089844, 13.28125, 5.9375, 25, 5.9375)
+    ..close();
 
   @override
   void paint(Canvas canvas, Size size) {
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.fill;
-    final w = size.width;
-    final h = size.height;
-    // Bubble body: wide rounded rect (top ~3/4 of the box).
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.04, h * 0.04, w * 0.92, h * 0.70),
-        Radius.circular(w * 0.30),
-      ),
-      paint,
-    );
-    // Tail: curved, from the bottom-left of the body, pointing
-    // down-left. It overlaps the body so there is no gap.
-    final tail = Path()
-      ..moveTo(w * 0.20, h * 0.68)
-      ..quadraticBezierTo(w * 0.08, h * 0.84, w * 0.12, h * 0.96)
-      ..quadraticBezierTo(w * 0.24, h * 0.82, w * 0.40, h * 0.68)
-      ..close();
-    canvas.drawPath(tail, paint);
+    // The SVG is drawn in a 50x50 box; scale it to the widget size.
+    final scale = size.width / 50;
+    canvas.save();
+    canvas.scale(scale, scale);
+    canvas.drawPath(filled ? _outer : _outline, paint);
+    canvas.restore();
   }
 
   @override
   bool shouldRepaint(covariant _MessengerBubblePainter old) =>
-      old.color != color;
+      old.color != color || old.filled != filled;
 }

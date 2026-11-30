@@ -512,6 +512,7 @@ class _ChatScreenState extends State<ChatScreen> {
       mediaId: msg.mediaId,
       mediaKind: msg.mediaKind,
       viewOnce: msg.viewOnce,
+      waveform: msg.waveform,
     );
   }
 
@@ -553,6 +554,14 @@ class _ChatScreenState extends State<ChatScreen> {
           fileSizeBytes: bytes.length,
           mediaId: m.mediaId,
           mediaKind: m.mediaKind,
+          // Preserve these — dropping them here used to reset a
+          // downloaded voice to 0:00 and strip view-once/waveform.
+          durationSec: m.durationSec,
+          status: m.status,
+          clientMsgId: m.clientMsgId,
+          viewOnce: m.viewOnce,
+          viewOnceOpened: m.viewOnceOpened,
+          waveform: m.waveform,
         ),
       );
     } catch (_) {
@@ -805,6 +814,7 @@ class _ChatScreenState extends State<ChatScreen> {
     String caption = '',
     int durationSec = 0,
     bool viewOnce = false,
+    List<double> waveform = const [],
   }) async {
     final bytes = await File(filePath).readAsBytes();
     final store = FriendRequestStore.instance;
@@ -836,6 +846,7 @@ class _ChatScreenState extends State<ChatScreen> {
             mediaKind: mediaKind,
             fileName: fileName,
             viewOnce: viewOnce,
+            waveform: waveform,
           );
           if (isRequest && liveId != null) {
             await store.markOutgoing(widget.chat.username);
@@ -870,6 +881,7 @@ class _ChatScreenState extends State<ChatScreen> {
           mediaKind: mediaKind,
           durationSec: durationSec,
           viewOnce: viewOnce,
+          waveform: waveform,
           // Pending until the server acks the envelope. Offline
           // media has no envelope (upload needs a connection), so it
           // stays local-only with an honest snack — see _sendMedia.
@@ -952,6 +964,7 @@ class _ChatScreenState extends State<ChatScreen> {
     String filePath,
     int seconds, {
     bool viewOnce = false,
+    List<double> waveform = const [],
   }) async {
     await _sendMedia(
       kind: MessageKind.voice,
@@ -959,6 +972,7 @@ class _ChatScreenState extends State<ChatScreen> {
       fileName: filePath.split('/').last,
       durationSec: seconds,
       viewOnce: viewOnce,
+      waveform: waveform,
     );
   }
 
@@ -994,6 +1008,7 @@ class _ChatScreenState extends State<ChatScreen> {
         durationSec: m.durationSec,
         viewOnce: true,
         viewOnceOpened: true,
+        waveform: m.waveform,
       ),
     );
   }
@@ -1242,6 +1257,7 @@ class _ChatScreenState extends State<ChatScreen> {
       mediaKind: mediaKind,
       durationSec: isMedia ? m.durationSec : 0,
       viewOnce: m.viewOnce,
+      waveform: m.waveform,
       status: MessageStatus.pending,
       isSending: true,
     );
@@ -1280,6 +1296,7 @@ class _ChatScreenState extends State<ChatScreen> {
         fileName: isMedia ? m.fileName : null,
         chatId: picked,
         viewOnce: m.viewOnce,
+        waveform: m.waveform,
       );
       await ChatStore.instance.upsert(
         picked,
@@ -1297,6 +1314,7 @@ class _ChatScreenState extends State<ChatScreen> {
           mediaKind: fwd.mediaKind,
           durationSec: fwd.durationSec,
           viewOnce: fwd.viewOnce,
+          waveform: fwd.waveform,
           status: MessageStatus.pending,
           isSending: liveId != null,
           clientMsgId: liveId,
@@ -1983,11 +2001,12 @@ class _ChatScreenState extends State<ChatScreen> {
                                       _pickPhoto(ImageSource.camera),
                                 ),
                               VoiceRecorderBar(
-                                onSendVoice: (path, secs, viewOnce) =>
+                                onSendVoice: (path, secs, viewOnce, waveform) =>
                                     _sendVoice(
                                       path,
                                       secs,
                                       viewOnce: viewOnce,
+                                      waveform: waveform,
                                     ),
                                 onRecordingChanged: (recording) {
                                   if (_voiceRecording != recording) {
@@ -2248,6 +2267,19 @@ class _ChatScreenState extends State<ChatScreen> {
                             filePath: m.filePath,
                             viewOnce: m.viewOnce,
                             viewOnceOpened: m.viewOnceOpened,
+                            waveform: m.waveform,
+                            // Sender avatar on the left, WhatsApp-style.
+                            avatarName: m.isMine
+                                ? (AuthService.instance.username ?? '')
+                                : widget.chat.name,
+                            avatarColor: m.isMine
+                                ? Theme.of(context).colorScheme.primary
+                                : widget.chat.avatarColor,
+                            avatarUrl: ApiClient().avatarUrl(
+                              m.isMine
+                                  ? (AuthService.instance.username ?? '')
+                                  : widget.chat.username,
+                            ),
                             // Received view-once voices: one full
                             // play uses them up (file deleted).
                             onViewOnceOpened: !m.isMine && m.viewOnce
@@ -2311,27 +2343,50 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                       ),
                     ),
-                  // Ticks are REAL only (see MessageStatus): pending =
-                  // clock, sent = single tick (server ack), delivered =
-                  // double tick, read = double tick in blue. The clock
-                  // time itself is hidden until the bubble is tapped.
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (m.edited)
+                  // Voice bubbles show the WhatsApp footer: clock
+                  // time + tick at the bottom-RIGHT, inside the
+                  // bubble. Other bubbles keep the old footer (tick
+                  // only, time hidden until tapped).
+                  if (m.kind == MessageKind.voice)
+                    Row(
+                      mainAxisSize: MainAxisSize.max,
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
                         Text(
-                          'Edited',
+                          TimeFormat.clockLabel(m.time),
                           style: TextStyle(
                             fontSize: 11,
                             color: fg.withOpacity(0.7),
                           ),
                         ),
-                      if (m.isMine) ...[
-                        const SizedBox(width: 4),
-                        _tickIcon(m, fg),
+                        if (m.isMine) ...[
+                          const SizedBox(width: 4),
+                          _tickIcon(m, fg),
+                        ],
                       ],
-                    ],
-                  ),
+                    )
+                  else
+                    // Ticks are REAL only (see MessageStatus): pending =
+                    // clock, sent = single tick (server ack), delivered =
+                    // double tick, read = double tick in blue. The clock
+                    // time itself is hidden until the bubble is tapped.
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (m.edited)
+                          Text(
+                            'Edited',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: fg.withOpacity(0.7),
+                            ),
+                          ),
+                        if (m.isMine) ...[
+                          const SizedBox(width: 4),
+                          _tickIcon(m, fg),
+                        ],
+                      ],
+                    ),
                   // Full timestamp, shown only after a tap, with a
                   // subtle expand animation. Tap again to hide.
                   AnimatedSize(

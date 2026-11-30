@@ -38,8 +38,10 @@ class ChatMessage {
     List<String>? readBy,
     this.viewOnce = false,
     this.viewOnceOpened = false,
+    List<double>? waveform,
   }) : reactions = reactions ?? [],
-       readBy = readBy ?? [];
+       readBy = readBy ?? [],
+       waveform = waveform ?? const [];
 
   final String id;
   final String chatId;
@@ -93,6 +95,12 @@ class ChatMessage {
   final bool viewOnce;
   bool viewOnceOpened;
 
+  /// Voice waveform: the mic levels (0..1) sampled while recording,
+  /// sent with the message so the bubble draws the real WhatsApp
+  /// waveform instead of a plain line. Empty for non-voice messages
+  /// and for voices from before this field existed.
+  final List<double> waveform;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'chatId': chatId,
@@ -117,6 +125,7 @@ class ChatMessage {
     'mediaKind': mediaKind,
     'viewOnce': viewOnce,
     'viewOnceOpened': viewOnceOpened,
+    'waveform': waveform,
   };
 
   factory ChatMessage.fromJson(Map<String, dynamic> j) {
@@ -158,6 +167,10 @@ class ChatMessage {
       mediaKind: j['mediaKind'] as String?,
       viewOnce: j['viewOnce'] as bool? ?? false,
       viewOnceOpened: j['viewOnceOpened'] as bool? ?? false,
+      waveform: (j['waveform'] as List?)
+              ?.map((e) => (e as num).toDouble())
+              .toList() ??
+          const [],
     );
   }
 }
