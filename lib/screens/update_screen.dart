@@ -49,6 +49,11 @@ class _UpdateScreenState extends State<UpdateScreen> {
     setState(() {
       _checking = false;
       _latest = latest;
+      // A failed check must say so — showing "You are up to date"
+      // when GitHub was never reached hid real updates.
+      _error = latest == null
+          ? AppUpdater.instance.lastCheckError
+          : null;
     });
   }
 
@@ -136,7 +141,7 @@ class _UpdateScreenState extends State<UpdateScreen> {
               const SizedBox(height: 16),
               const Center(child: CircularProgressIndicator()),
             ],
-            if (!_checking && latest == null) ...[
+            if (!_checking && latest == null && _error == null) ...[
               const SizedBox(height: 16),
               const Text(
                 'You are up to date.',
@@ -147,6 +152,19 @@ class _UpdateScreenState extends State<UpdateScreen> {
                 'New releases from GitHub appear here automatically.',
                 style: TextStyle(fontSize: 13),
               ),
+            ],
+            if (!_checking && latest == null && _error != null) ...[
+              const SizedBox(height: 16),
+              Text(
+                "Couldn't check for updates.",
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.error,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(_error!, style: const TextStyle(fontSize: 13)),
             ],
             if (latest != null) ...[
               if (latest.notes.isNotEmpty) ...[
@@ -183,7 +201,9 @@ class _UpdateScreenState extends State<UpdateScreen> {
                 ),
               ],
             ],
-            if (_error != null) ...[
+            // Download errors only — check errors already have
+            // their own block above, so they are never shown twice.
+            if (_error != null && latest != null) ...[
               const SizedBox(height: 12),
               Text(_error!, style: TextStyle(color: scheme.error)),
             ],

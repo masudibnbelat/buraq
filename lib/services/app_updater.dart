@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// In-app update from GitHub releases — no Play Store, no manual
 /// download. The flow, exactly like Moan's updater:
@@ -19,11 +21,18 @@ import 'package:path_provider/path_provider.dart';
 ///      after that the update installs over the current app and all
 ///      chats, login and settings stay as they are.
 ///
-/// A failed check (offline, GitHub API down) returns null and is
-/// never shown to the user as an error — the app just carries on.
+/// A failed check (offline, GitHub API down, rate limit) returns
+/// null AND sets [lastCheckError] — the Update screen shows that
+/// reason instead of lying "You are up to date". The silent
+/// auto-check on launch still stays silent (it only shows a dialog
+/// when an update really exists).
+///
 /// The public GitHub API allows 60 unauthenticated requests per
-/// hour per IP, and we check at most once per app launch (plus a
-/// manual check from Settings), so the limit is never a problem.
+/// hour per IP — and on a shared mobile/Wi-Fi network that IP is
+/// shared with many people, so the limit CAN run out. To survive
+/// that, the last release JSON + ETag are cached: a repeat check
+/// sends If-None-Match, and GitHub's 304 reply does not count
+/// against the limit.
 class UpdateInfo {
   const UpdateInfo({
     required this.tag,
@@ -68,6 +77,10 @@ class AppUpdater {
   bool _checkedThisLaunch = false;
   String? _currentVersion;
 
+  /// Why the last check failed (null when it succeeded, even when
+  /// there is no newer version). The Update screen shows this.
+  String? lastCheckError;
+
   /// Installed version, e.g. 1.0.4 (from pubspec.yaml, no +build).
   Future<String> currentVersion() async {
     _currentVersion ??= (await PackageInfo.fromPlatform()).version;
@@ -76,19 +89,44 @@ class AppUpdater {
 
   /// Ask GitHub for the latest release. Returns the update when a
   /// newer version exists with an APK for this phone, else null.
+  /// On failure returns null and sets [lastCheckError].
   Future<UpdateInfo?> checkForUpdate() async {
+    lastCheckError = null;
     try {
       final current = await currentVersion();
+      final prefs = await SharedPreferences.getInstance();
+      final etag = prefs.getString('updater_etag');
+      final cachedJson = prefs.getString('updater_release_json');
       final res = await http
           .get(
             Uri.parse(
               'https://api.github.com/repos/$githubRepo/releases/latest',
             ),
-            headers: {'Accept': 'application/vnd.github+json'},
+            headers: {
+              'Accept': 'application/vnd.github+json',
+              'User-Agent': 'burak-app',
+              if (etag != null) 'If-None-Match': etag,
+            },
           )
           .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return null;
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final Map<String, dynamic> data;
+      if (res.statusCode == 304 && cachedJson != null) {
+        // Nothing changed since the last check — reuse the cached
+        // release. A 304 does not count against GitHub's limit.
+        data = jsonDecode(cachedJson) as Map<String, dynamic>;
+      } else if (res.statusCode == 200) {
+        data = jsonDecode(res.body) as Map<String, dynamic>;
+        final newEtag = res.headers['etag'];
+        if (newEtag != null) {
+          await prefs.setString('updater_etag', newEtag);
+        }
+        await prefs.setString('updater_release_json', res.body);
+      } else {
+        lastCheckError = res.statusCode == 403
+            ? 'GitHub limit for this network is used up right now. Try again in a bit, or switch network (Wi-Fi / mobile data).'
+            : 'GitHub returned ${res.statusCode}. Try again.';
+        return null;
+      }
       final tag = (data['tag_name'] as String? ?? '').trim();
       final version = tag.startsWith('v') ? tag.substring(1) : tag;
       if (version.isEmpty || !_isNewer(version, current)) return null;
@@ -96,7 +134,11 @@ class AppUpdater {
         (data['assets'] as List? ?? []).cast<Map<String, dynamic>>(),
         await _supportedAbis(),
       );
-      if (asset == null) return null;
+      if (asset == null) {
+        lastCheckError =
+            'Release ${tag.isEmpty ? 'found' : tag} has no APK for this phone.';
+        return null;
+      }
       return UpdateInfo(
         tag: tag,
         version: version,
@@ -105,7 +147,13 @@ class AppUpdater {
         fileName: asset['name'] as String? ?? 'burak-update.apk',
         sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
       );
+    } on TimeoutException {
+      lastCheckError =
+          'Timed out reaching GitHub. Check your connection and try again.';
+      return null;
     } catch (_) {
+      lastCheckError ??=
+          'Could not reach GitHub. Check your connection and try again.';
       return null;
     }
   }
