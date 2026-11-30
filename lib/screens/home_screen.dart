@@ -1,0 +1,1007 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/models.dart';
+import '../services/api_client.dart';
+import '../services/app_lock_service.dart';
+import '../services/auth_service.dart';
+import '../services/call_service.dart';
+import '../services/chat_service.dart';
+import '../services/chat_store.dart';
+import '../services/friend_requests.dart';
+import '../services/notification_service.dart';
+import '../theme/app_theme.dart';
+import '../utils/time_format.dart';
+import '../widgets/common.dart';
+import '../widgets/responsive.dart';
+import 'calls_screen.dart';
+import 'chat_screen.dart';
+import 'group_create_screen.dart';
+import 'invite_sheet.dart';
+import 'settings_screen.dart';
+import 'stories_screen.dart';
+
+/// Home: Chats, Calls, Settings. Stories live as a bubble row on
+/// the Chats tab now (Messenger-style) — there is no Stories tab.
+/// Chat list starts EMPTY except one built-in chat, "Note to self"
+/// (local only). No demo chats, no "Live" card — the search icon in
+/// the header IS the username search.
+/// New chats appear only when you start one.
+///
+/// NAV BUG FIX: the tab pages are created ONCE in initState and kept
+/// in `_pages`, and each page is a StatefulWidget with its own state.
+/// Previously the pages were rebuilt inside build() on every setState,
+/// so tapping one tab re-created every page and animated all of them.
+/// Now only the selected destination animates.
+///
+/// Bottom nav: custom, not NavigationBar — the selected tab's pill
+/// covers icon + label together, with generous padding and a 250 ms
+/// animation (NavigationBar's indicator only wraps the icon). The
+/// bar is TALL on purpose: big touch targets, big pill.
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({
+    super.key,
+    required this.themeController,
+    required this.onLogout,
+  });
+  final ThemeController themeController;
+  final VoidCallback onLogout;
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  int _tab = 0;
+  late final List<Widget> _pages;
+
+  static const _tabs = [
+    // Modern message icon (was the old chat-bubble icon).
+    (Icons.message_outlined, Icons.message_rounded, 'Chats'),
+    (Icons.call_outlined, Icons.call_rounded, 'Calls'),
+    (Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _pages = <Widget>[
+      ChatListPage(
+        onLogout: widget.onLogout,
+        themeController: widget.themeController,
+      ),
+      const CallsScreen(),
+      SettingsScreen(
+        themeController: widget.themeController,
+        onLogout: widget.onLogout,
+      ),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Scaffold(
+      body: IndexedStack(index: _tab, children: _pages),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Container(
+          decoration: BoxDecoration(
+            color: scheme.surface,
+            border: Border(
+              top: BorderSide(color: scheme.outlineVariant, width: 1),
+            ),
+          ),
+          padding: EdgeInsets.symmetric(
+            horizontal: Responsive.wPct(context, 0.02),
+            vertical: Responsive.hPct(context, 0.016),
+          ),
+          child: Row(
+            children: [
+              for (var i = 0; i < _tabs.length; i++)
+                Expanded(child: _navItem(i, scheme)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// One bottom-nav destination: an animated pill that wraps the
+  /// icon AND the label. Selected = filled pill with generous
+  /// padding; unselected = transparent.
+  Widget _navItem(int index, ColorScheme scheme) {
+    final selected = _tab == index;
+    final (icon, selectedIcon, label) = _tabs[index];
+    return GestureDetector(
+      onTap: () => setState(() => _tab = index),
+      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeInOut,
+        // Small fixed padding (was 4% of width + 2% gap): the
+        // "Settings" pill overflowed by 0.904 px on narrow phones.
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+        decoration: BoxDecoration(
+          color: selected ? scheme.primaryContainer : Colors.transparent,
+          borderRadius: BorderRadius.circular(28),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 250),
+              child: Icon(
+                selected ? selectedIcon : icon,
+                key: ValueKey(selected),
+                size: 24,
+                // Chats tab, when selected, is Messenger-blue like the
+                // Messenger bubble icon (user order) instead of the
+                // plain pill colour the other tabs use.
+                color: selected
+                    ? (index == 0 ? scheme.primary : scheme.onPrimaryContainer)
+                    : scheme.onSurfaceVariant,
+              ),
+            ),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 250),
+              curve: Curves.easeInOut,
+              child: selected
+                  ? Row(
+                      children: [
+                        const SizedBox(width: 6),
+                        Text(
+                          label,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
+                            color: scheme.onPrimaryContainer,
+                          ),
+                        ),
+                      ],
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The Chats tab: stories row + username search + real chat list +
+/// friend requests + groups. Owns the shared WebSocket connection
+/// (idempotent connect) and the incoming-message subscription.
+class ChatListPage extends StatefulWidget {
+  const ChatListPage({
+    super.key,
+    required this.onLogout,
+    required this.themeController,
+  });
+  final VoidCallback onLogout;
+  final ThemeController themeController;
+
+  @override
+  State<ChatListPage> createState() => _ChatListPageState();
+}
+
+class _ChatListPageState extends State<ChatListPage> {
+  final _searchCtrl = TextEditingController();
+  Timer? _searchTimer;
+  bool? _found;
+  bool _searchBusy = false;
+  String? _searchError;
+
+  // Real chats only: accepted + outgoing-pending, from local state.
+  List<ChatItem> _chats = <ChatItem>[];
+  // Pinned chat ids (long-press a chat to pin/unpin).
+  Set<String> _pinnedIds = {};
+  // Archived chats: hidden from the main list, shown under "Archived".
+  Set<String> _archivedIds = {};
+  // Hidden chats: hidden from the main list AND from Archived.
+  // Opening them needs the app-lock PIN when the app lock is on.
+  Set<String> _hiddenIds = {};
+  bool _showArchived = false;
+  bool _showHidden = false;
+  bool _hiddenUnlocked = false;
+  // Local display-name overrides, set from inside a chat.
+  Map<String, String> _displayNames = {};
+  StreamSubscription<LiveMessage>? _incomingSub;
+
+  ChatItem get _noteToSelf => ChatItem(
+    id: 'note-to-self',
+    name: 'Note to self',
+    username: '',
+    lastMessage: 'Your private notes, on this phone only',
+    time: DateTime.now(),
+    avatarColor: Colors.teal,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _reloadFromStore();
+    final auth = AuthService.instance;
+    if (auth.isLoggedIn && auth.token != null) {
+      ChatService.instance.connect(auth.token!, username: auth.username ?? '');
+    }
+    _incomingSub = ChatService.instance.incoming.listen(_onIncoming);
+    // Incoming calls: show the call screen even from inside a chat.
+    CallService.instance.ensureListening();
+    CallService.instance.incoming.addListener(_onIncomingCall);
+  }
+
+  void _onIncomingCall() {
+    if (!CallService.instance.incoming.value) return;
+    CallService.instance.incoming.value = false;
+    if (!mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const CallScreen()),
+    );
+  }
+
+  @override
+  void dispose() {
+    _searchTimer?.cancel();
+    _searchCtrl.dispose();
+    _incomingSub?.cancel();
+    CallService.instance.incoming.removeListener(_onIncomingCall);
+    super.dispose();
+  }
+
+  Future<void> _reloadFromStore() async {
+    final store = FriendRequestStore.instance;
+    await store.load();
+    final prefs = await SharedPreferences.getInstance();
+    final names = <String, String>{};
+    for (final k in prefs.getKeys()) {
+      if (!k.startsWith(ChatScreen.displayNameKeyPrefix)) continue;
+      final v = prefs.getString(k);
+      if (v != null && v.isNotEmpty) {
+        names[k.substring(ChatScreen.displayNameKeyPrefix.length)] = v;
+      }
+    }
+    final pinned = (prefs.getStringList('pinned_chats_v1') ?? []).toSet();
+    final archived = (prefs.getStringList('archived_chats_v1') ?? []).toSet();
+    final hidden = (prefs.getStringList('hidden_chats_v1') ?? []).toSet();
+    final chats = <ChatItem>[
+      for (final u in store.accepted) _chatFor(u, 'Tap to open chat'),
+      for (final u in store.outgoingPending)
+        if (!store.accepted.contains(u))
+          _chatFor(u, 'Request sent — waiting for a reply'),
+    ];
+    // Groups from the server (skipped offline — local chats still show).
+    final token = AuthService.instance.token;
+    if (token != null) {
+      try {
+        final data = await ApiClient().myGroups(token);
+        final groups = data['groups'] as List? ?? [];
+        for (final g in groups) {
+          final map = g as Map<String, dynamic>;
+          final id = map['group_id'] as String? ?? '';
+          if (id.isEmpty) continue;
+          final members = (map['members'] as List? ?? [])
+              .map((e) => e.toString())
+              .toList();
+          final createdAt = DateTime.fromMillisecondsSinceEpoch(
+            ((map['created_at'] as num?)?.toInt() ?? 0) * 1000,
+          );
+          // Last message from local history, else the member count.
+          var last =
+              '${members.length} member${members.length == 1 ? '' : 's'}';
+          DateTime when = createdAt;
+          try {
+            final msgs = await ChatStore.instance.load('group-$id');
+            if (msgs.isNotEmpty) {
+              final m = msgs.last;
+              last = m.text.isNotEmpty ? m.text : m.kind.name;
+              when = m.time;
+            }
+          } catch (_) {}
+          chats.add(
+            ChatItem(
+              id: 'group-$id',
+              name: map['name'] as String? ?? 'Group',
+              username: '',
+              lastMessage: last,
+              time: when,
+              avatarColor: Colors.teal,
+              isGroup: true,
+              groupId: id,
+              members: members,
+            ),
+          );
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {
+      _displayNames = names;
+      _pinnedIds = pinned;
+      _archivedIds = archived;
+      _hiddenIds = hidden;
+      _chats = chats;
+    });
+  }
+
+  ChatItem _chatFor(String username, String lastMessage) => ChatItem(
+    id: 'live-$username',
+    name: _displayNames[username] ?? username,
+    username: username,
+    lastMessage: lastMessage,
+    time: DateTime.now(),
+    avatarColor: Colors.teal,
+  );
+
+  void _onIncoming(LiveMessage msg) {
+    final me = AuthService.instance.username;
+    if (msg.fromUsername.isEmpty || msg.fromUsername == me) return;
+    // Backgrounded? Notify fast (local notification). Foreground:
+    // the user is already looking at the app — no buzz.
+    if (!NotificationService.isAppInForeground) {
+      unawaited(
+        NotificationService.instance.showMessage(
+          senderName: msg.fromUsername,
+          preview: msg.text.isEmpty ? 'New message' : msg.text,
+          chatId: msg.kind == 'group' && msg.groupId != null
+              ? 'group-${msg.groupId!}'
+              : msg.fromUsername,
+        ),
+      );
+    }
+    // Group message: route to the group chat, prefixed by the sender.
+    if (msg.kind == 'group' && msg.groupId != null) {
+      _upsertGroup(msg.groupId!, '@${msg.fromUsername}: ${msg.text}');
+      return;
+    }
+    final from = msg.fromUsername;
+    final store = FriendRequestStore.instance;
+    if (msg.kind == 'accept') {
+      store.markAccepted(from);
+      _upsertChat(from, 'Request accepted — say hi');
+      return;
+    }
+    if (store.isAccepted(from)) {
+      _upsertChat(from, msg.text.isEmpty ? 'New message' : msg.text, unread: 1);
+    } else {
+      store.addIncoming(from, msg.text, msg.time);
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _upsertChat(String username, String lastMessage, {int unread = 0}) {
+    if (!mounted) return;
+    setState(() {
+      final i = _chats.indexWhere((c) => c.username == username);
+      if (i >= 0) {
+        _chats[i].lastMessage = lastMessage;
+        _chats[i].unread += unread;
+      } else {
+        _chats.insert(0, _chatFor(username, lastMessage)..unread = unread);
+      }
+    });
+  }
+
+  void _upsertGroup(String groupId, String lastMessage, {int unread = 1}) {
+    if (!mounted) return;
+    setState(() {
+      final i = _chats.indexWhere((c) => c.groupId == groupId);
+      if (i >= 0) {
+        _chats[i].lastMessage = lastMessage;
+        _chats[i].unread += unread;
+      }
+    });
+  }
+
+  /// Long-press a chat: pin it to the top (or unpin it).
+  Future<void> _togglePin(ChatItem chat) async {
+    final prefs = await SharedPreferences.getInstance();
+    final pinned = Set<String>.of(_pinnedIds);
+    if (pinned.contains(chat.id)) {
+      pinned.remove(chat.id);
+    } else {
+      pinned.add(chat.id);
+    }
+    await prefs.setStringList('pinned_chats_v1', pinned.toList());
+    if (mounted) setState(() => _pinnedIds = pinned);
+  }
+
+  /// Archive: removes the chat from the main list; it stays under
+  /// "Archived" and can be unarchived from there.
+  Future<void> _toggleArchive(ChatItem chat) async {
+    final prefs = await SharedPreferences.getInstance();
+    final archived = Set<String>.of(_archivedIds);
+    if (archived.contains(chat.id)) {
+      archived.remove(chat.id);
+    } else {
+      archived.add(chat.id);
+    }
+    await prefs.setStringList('archived_chats_v1', archived.toList());
+    if (mounted) setState(() => _archivedIds = archived);
+  }
+
+  /// Hide: removes the chat from the main list AND from Archived.
+  /// It lives under "Hidden chats", which asks for the app-lock PIN
+  /// when the app lock is turned on.
+  Future<void> _toggleHidden(ChatItem chat) async {
+    final prefs = await SharedPreferences.getInstance();
+    final hidden = Set<String>.of(_hiddenIds);
+    if (hidden.contains(chat.id)) {
+      hidden.remove(chat.id);
+    } else {
+      hidden.add(chat.id);
+    }
+    await prefs.setStringList('hidden_chats_v1', hidden.toList());
+    if (mounted) {
+      setState(() {
+        _hiddenIds = hidden;
+        if (hidden.contains(chat.id)) _hiddenUnlocked = false;
+      });
+    }
+  }
+
+  /// Unlock the Hidden section: no app lock set -> just open it;
+  /// app lock on -> ask for its PIN (same PIN as the app lock).
+  Future<void> _unlockHidden() async {
+    if (!AppLockService.instance.enabled) {
+      setState(() {
+        _hiddenUnlocked = true;
+        _showHidden = true;
+      });
+      return;
+    }
+    final ctrl = TextEditingController();
+    var error = '';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Hidden chats'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: ctrl,
+                obscureText: true,
+                keyboardType: TextInputType.number,
+                autofocus: true,
+                decoration: const InputDecoration(labelText: 'App lock PIN'),
+                onSubmitted: (_) async {
+                  final good =
+                      await AppLockService.instance.verify(ctrl.text.trim());
+                  if (ctx.mounted) Navigator.pop(ctx, good);
+                },
+              ),
+              if (error.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(error, style: const TextStyle(color: Colors.red)),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final good =
+                    await AppLockService.instance.verify(ctrl.text.trim());
+                if (!good) {
+                  setDialogState(() => error = 'Wrong PIN. Try again.');
+                  return;
+                }
+                if (ctx.mounted) Navigator.pop(ctx, true);
+              },
+              child: const Text('Unlock'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true && mounted) {
+      setState(() {
+        _hiddenUnlocked = true;
+        _showHidden = true;
+      });
+    }
+  }
+
+  void _showChatMenu(ChatItem chat) {
+    final pinned = _pinnedIds.contains(chat.id);
+    final archived = _archivedIds.contains(chat.id);
+    final hidden = _hiddenIds.contains(chat.id);
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: Icon(
+                pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
+              ),
+              title: Text(pinned ? 'Unpin chat' : 'Pin chat'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _togglePin(chat);
+              },
+            ),
+            ListTile(
+              leading: Icon(
+                archived
+                    ? Icons.unarchive_rounded
+                    : Icons.archive_rounded,
+              ),
+              title: Text(archived ? 'Unarchive chat' : 'Archive chat'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _toggleArchive(chat);
+              },
+            ),
+            ListTile(
+              leading: Icon(
+                hidden ? Icons.visibility_rounded : Icons.visibility_off_rounded,
+              ),
+              title: Text(hidden ? 'Unhide chat' : 'Hide chat'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _toggleHidden(chat);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _onSearchChanged(String v) {
+    _searchTimer?.cancel();
+    final q = v.trim().toLowerCase();
+    if (q.isEmpty) {
+      setState(() {
+        _found = null;
+        _searchError = null;
+      });
+      return;
+    }
+    if (q.length < 4) {
+      // Short query: clear any stale result so it never lingers.
+      setState(() {
+        _found = null;
+        _searchError = null;
+      });
+      return;
+    }
+    _searchTimer = Timer(
+      const Duration(milliseconds: 600),
+      () => _checkUser(q),
+    );
+  }
+
+  Future<void> _checkUser(String username) async {
+    final uErr = validateUsername(username);
+    setState(() {
+      _found = null;
+      _searchError = uErr;
+      _searchBusy = uErr == null;
+    });
+    if (uErr != null) return;
+    try {
+      final exists = await ApiClient().userExists(username);
+      if (mounted) setState(() => _found = exists);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _searchError = e.message);
+    } catch (_) {
+      if (mounted) setState(() => _searchError = 'Could not reach the server.');
+    } finally {
+      if (mounted) setState(() => _searchBusy = false);
+    }
+  }
+
+  void _clearSearch() {
+    _searchTimer?.cancel();
+    _searchCtrl.clear();
+    setState(() {
+      _found = null;
+      _searchError = null;
+      _searchBusy = false;
+    });
+  }
+
+  Future<void> _openChat(ChatItem chat) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    );
+    _reloadFromStore();
+  }
+
+  Future<void> _acceptRequest(String username) async {
+    await FriendRequestStore.instance.accept(username);
+    ChatService.instance.sendSystem(toUsername: username, kind: 'accept');
+    _reloadFromStore();
+    if (mounted) {
+      _openChat(_chatFor(username, 'Tap to open chat'));
+    }
+  }
+
+  Future<void> _declineRequest(String username) async {
+    await FriendRequestStore.instance.decline(username);
+    if (mounted) setState(() {});
+  }
+
+  /// Pen FAB: new chat or new group.
+  void _showNewSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.chat_bubble_outline_rounded),
+              title: const Text('New chat'),
+              onTap: () {
+                Navigator.pop(ctx);
+                showInviteSheet(context);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.group_rounded),
+              title: const Text('New group'),
+              onTap: () async {
+                Navigator.pop(ctx);
+                final created = await Navigator.push<Map<String, dynamic>>(
+                  context,
+                  MaterialPageRoute(builder: (_) => const GroupCreateScreen()),
+                );
+                if (created != null) _reloadFromStore();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final requests = FriendRequestStore.instance.incomingList;
+    final scheme = Theme.of(context).colorScheme;
+    final visibleChats = _chats
+        .where((c) => !_archivedIds.contains(c.id) && !_hiddenIds.contains(c.id))
+        .toList();
+    final pinnedChats = visibleChats.where((c) => _pinnedIds.contains(c.id)).toList();
+    final otherChats = visibleChats.where((c) => !_pinnedIds.contains(c.id)).toList();
+    final archivedChats = _chats.where((c) => _archivedIds.contains(c.id)).toList();
+    final hiddenChats = _chats.where((c) => _hiddenIds.contains(c.id)).toList();
+    return Scaffold(
+      floatingActionButton: FloatingActionButton(
+        heroTag: 'new-chat',
+        tooltip: 'New chat or group',
+        shape: const CircleBorder(),
+        onPressed: _showNewSheet,
+        // + icon (was the old pen/edit icon).
+        child: const Icon(Icons.add_rounded, size: 30),
+      ),
+      body: ResponsiveCenter(
+        maxWidth: 720,
+        padding: 0,
+        child: Column(
+          children: [
+            // Header: Signal-style — app name on its own line, then
+            // the search field ALWAYS visible below it. No search
+            // icon, no expanding bar, no blue outline, no '@'.
+            SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  Responsive.horizontalPadding(context),
+                  Responsive.hPct(context, 0.008),
+                  Responsive.horizontalPadding(context),
+                  Responsive.hPct(context, 0.006),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'burak',
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 22,
+                      ),
+                    ),
+                    SizedBox(height: Responsive.hPct(context, 0.01)),
+                    _signalSearchBar(scheme),
+                  ],
+                ),
+              ),
+            ),
+            // Live username result — the only search result there is.
+            if (_searchBusy)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              )
+            else if (_searchError != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  _searchError!,
+                  style: TextStyle(color: scheme.error, fontSize: 12),
+                ),
+              )
+            else if (_found == true)
+              Card(
+                margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: ListTile(
+                  leading: UserAvatar(
+                    name: _searchCtrl.text.trim(),
+                    color: Colors.teal,
+                  ),
+                  title: Text('@${_searchCtrl.text.trim()}'),
+                  trailing: FilledButton(
+                    onPressed: () => _openChat(
+                      _chatFor(_searchCtrl.text.trim().toLowerCase(), ''),
+                    ),
+                    child: const Text('Message'),
+                  ),
+                ),
+              )
+            else if (_found == false)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'No user with this username',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            // Stories row (Messenger-style bubbles), right under the
+            // header. No separate Stories tab any more.
+            const StoryRow(),
+            SizedBox(height: Responsive.hPct(context, 0.008)),
+            Expanded(
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 250),
+                child: ListView(
+                  key: ValueKey(
+                    'list-${_chats.length}-${requests.length}-${_pinnedIds.length}-${_archivedIds.length}-${_hiddenIds.length}',
+                  ),
+                  padding: const EdgeInsets.only(bottom: 16),
+                  children: [
+                    // Requests — hidden when empty.
+                    if (requests.isNotEmpty) ...[
+                      const SectionTitle('Requests'),
+                      ...requests.map(
+                        (r) => AnimatedSize(
+                          duration: const Duration(milliseconds: 250),
+                          child: Card(
+                            margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                            child: ListTile(
+                              leading: UserAvatar(
+                                name: r.username,
+                                color: Colors.teal,
+                              ),
+                              title: Text('@${r.username}'),
+                              subtitle: Text(
+                                r.text.isEmpty ? 'Wants to chat' : r.text,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    icon: Icon(
+                                      Icons.check_rounded,
+                                      color: scheme.primary,
+                                    ),
+                                    tooltip: 'Accept',
+                                    onPressed: () => _acceptRequest(r.username),
+                                  ),
+                                  IconButton(
+                                    icon: Icon(
+                                      Icons.close_rounded,
+                                      color: scheme.error,
+                                    ),
+                                    tooltip: 'Decline',
+                                    onPressed: () =>
+                                        _declineRequest(r.username),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                    // Pinned: Note to self + pinned chats.
+                    const SectionTitle('Pinned'),
+                    _chatTile(_noteToSelf),
+                    ...pinnedChats.map(_chatTile),
+                    if (otherChats.isNotEmpty) ...[
+                      const SectionTitle('Chats'),
+                      ...otherChats.map(_chatTile),
+                    ],
+                    // Archived: tap to expand, long-press one to unarchive.
+                    if (archivedChats.isNotEmpty) ...[
+                      ListTile(
+                        leading: const Icon(Icons.archive_rounded),
+                        title: Text('Archived (${archivedChats.length})'),
+                        trailing: Icon(
+                          _showArchived
+                              ? Icons.expand_less_rounded
+                              : Icons.expand_more_rounded,
+                        ),
+                        onTap: () => setState(
+                          () => _showArchived = !_showArchived,
+                        ),
+                      ),
+                      if (_showArchived) ...archivedChats.map(_chatTile),
+                    ],
+                    // Hidden: needs the app-lock PIN when the lock is on.
+                    if (hiddenChats.isNotEmpty) ...[
+                      ListTile(
+                        leading: const Icon(Icons.visibility_off_rounded),
+                        title: Text('Hidden chats (${hiddenChats.length})'),
+                        trailing: Icon(
+                          _hiddenUnlocked && _showHidden
+                              ? Icons.expand_less_rounded
+                              : Icons.lock_rounded,
+                        ),
+                        onTap: () {
+                          if (!_hiddenUnlocked) {
+                            _unlockHidden();
+                          } else {
+                            setState(() => _showHidden = !_showHidden);
+                          }
+                        },
+                      ),
+                      if (_hiddenUnlocked && _showHidden)
+                        ...hiddenChats.map(_chatTile),
+                    ],
+                    // No "No chats yet" state: Note to self is always
+                    // here, so the list is never empty.
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Signal search, same to same: a full-width grey pill — light
+  /// #F6F6F6, dark #2B2B2B — magnifier on the left, hint "Search",
+  /// NO border, NO blue outline, NO '@' prefix. The X lives INSIDE
+  /// the pill and only shows while there is text to clear. Typing
+  /// searches usernames live, exactly as before.
+  Widget _signalSearchBar(ColorScheme scheme) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    const radius = BorderRadius.all(Radius.circular(24));
+    final noBorder = OutlineInputBorder(
+      borderRadius: radius,
+      borderSide: BorderSide.none,
+    );
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _searchCtrl,
+      builder: (context, value, _) {
+        return TextField(
+          controller: _searchCtrl,
+          onChanged: _onSearchChanged,
+          onSubmitted: (v) => _checkUser(v.trim().toLowerCase()),
+          decoration: InputDecoration(
+            prefixIcon: Icon(
+              Icons.search_rounded,
+              size: 22,
+              color: scheme.onSurfaceVariant,
+            ),
+            hintText: 'Search',
+            hintStyle: TextStyle(
+              color: isDark ? const Color(0xFF9E9E9E) : const Color(0xFF848484),
+              fontSize: 16,
+            ),
+            suffixIcon: value.text.isEmpty
+                ? null
+                : IconButton(
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 20,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    tooltip: 'Clear search',
+                    onPressed: _clearSearch,
+                  ),
+            filled: true,
+            fillColor: isDark
+                ? const Color(0xFF2B2B2B)
+                : const Color(0xFFF6F6F6),
+            border: noBorder,
+            enabledBorder: noBorder,
+            focusedBorder: noBorder,
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 12,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _chatTile(ChatItem chat) {
+    final scheme = Theme.of(context).colorScheme;
+    final time = chat.id == 'note-to-self'
+        ? null
+        : TimeFormat.timeLabel(chat.time);
+    final pinned = _pinnedIds.contains(chat.id);
+    return ListTile(
+      leading: chat.isGroup
+          ? CircleAvatar(
+              radius: 24,
+              backgroundColor: Colors.teal,
+              child: const Icon(Icons.group_rounded, color: Colors.white),
+            )
+          : UserAvatar(name: chat.name, color: chat.avatarColor),
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              chat.name,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (pinned) ...[
+            const SizedBox(width: 4),
+            Icon(
+              Icons.push_pin_rounded,
+              size: 14,
+              color: scheme.onSurfaceVariant,
+            ),
+          ],
+        ],
+      ),
+      subtitle: Text(
+        chat.lastMessage,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      trailing: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (time != null)
+            Text(
+              time,
+              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+            ),
+          if (chat.unread > 0) ...[
+            const SizedBox(height: 4),
+            CircleAvatar(
+              radius: 11,
+              backgroundColor: scheme.primary,
+              child: Text(
+                '${chat.unread}',
+                style: TextStyle(color: scheme.onPrimary, fontSize: 11),
+              ),
+            ),
+          ],
+        ],
+      ),
+      onTap: () => _openChat(chat),
+      // Long-press: pin / unpin.
+      onLongPress: chat.id == 'note-to-self' ? null : () => _showChatMenu(chat),
+    );
+  }
+}

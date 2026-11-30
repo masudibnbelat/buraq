@@ -1,0 +1,224 @@
+import 'package:flutter/material.dart';
+
+enum MessageKind { text, image, video, voice, drawing, document, system, sticker }
+
+/// Delivery status of MY OWN messages. Driven ONLY by real server /
+/// recipient events — never by a UI timer:
+/// * pending   — queued on this phone, not yet sent (offline outbox)
+/// * sent      — the server acked it (`sent` / `queued` frame)
+/// * delivered — the recipient's device received it (`delivered` frame)
+/// * read      — the recipient opened the chat (`read` frame)
+/// Incoming messages never carry a status (they are already here).
+enum MessageStatus { pending, sent, delivered, read }
+
+class ChatMessage {
+  ChatMessage({
+    required this.id,
+    required this.chatId,
+    required this.text,
+    required this.isMine,
+    required this.time,
+    this.kind = MessageKind.text,
+    this.edited = false,
+    this.isRead = false,
+    this.isSending = false,
+    this.isScheduled = false,
+    this.scheduledFor,
+    this.replyTo,
+    this.durationSec = 0,
+    this.playbackSpeed = 1.0,
+    List<String>? reactions,
+    this.filePath,
+    this.fileName,
+    this.fileSizeBytes = 0,
+    this.mediaId,
+    this.mediaKind,
+    this.status = MessageStatus.sent,
+    this.clientMsgId,
+    List<String>? readBy,
+  }) : reactions = reactions ?? [],
+       readBy = readBy ?? [];
+
+  final String id;
+  final String chatId;
+  String text;
+  final bool isMine;
+  final DateTime time;
+  final MessageKind kind;
+  bool edited;
+  bool isRead;
+  bool isSending;
+
+  /// Real delivery status (see MessageStatus). `isRead` / `isSending`
+  /// are kept for old saved messages and for code that reads them;
+  /// `status` is the source of truth for ticks from v1.0.0.
+  MessageStatus status;
+
+  /// The client-generated id for this message (UUID v4 from
+  /// ChatService). For my own messages this equals `id`; for
+  /// incoming ones it is the server envelope id. Dedup key.
+  final String? clientMsgId;
+
+  /// Group chats: usernames that have read this message (their
+  /// avatars are shown under the bubble). 1-1 chats use `status`.
+  final List<String> readBy;
+  bool isScheduled;
+  DateTime? scheduledFor;
+  final String? replyTo;
+  final int durationSec;
+  double playbackSpeed;
+  final List<String> reactions;
+
+  /// Local file for image / video / voice / document / drawing
+  /// messages (path inside the app documents directory). Null for
+  /// plain text. Persisted with the message — this is what makes
+  /// media survive leaving the chat and restarting the app.
+  final String? filePath;
+  final String? fileName;
+  final int fileSizeBytes;
+
+  /// Server media id (POST /media/upload) for live chats, so the
+  /// other side can download the file once. Null for local-only
+  /// messages (Note to self). mediaKind is the true kind
+  /// ('image' | 'video' | 'voice' | 'document' | 'drawing').
+  final String? mediaId;
+  final String? mediaKind;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'chatId': chatId,
+    'text': text,
+    'isMine': isMine,
+    'time': time.toIso8601String(),
+    'kind': kind.name,
+    'edited': edited,
+    'isRead': isRead,
+    'status': status.name,
+    'clientMsgId': clientMsgId ?? id,
+    'readBy': readBy,
+    'isScheduled': isScheduled,
+    'scheduledFor': scheduledFor?.toIso8601String(),
+    'replyTo': replyTo,
+    'durationSec': durationSec,
+    'reactions': reactions,
+    'filePath': filePath,
+    'fileName': fileName,
+    'fileSizeBytes': fileSizeBytes,
+    'mediaId': mediaId,
+    'mediaKind': mediaKind,
+  };
+
+  factory ChatMessage.fromJson(Map<String, dynamic> j) {
+    MessageKind kind = MessageKind.text;
+    try {
+      kind = MessageKind.values.byName(j['kind'] as String? ?? 'text');
+    } catch (_) {
+      kind = MessageKind.text;
+    }
+    return ChatMessage(
+      id: j['id'] as String? ?? '',
+      chatId: j['chatId'] as String? ?? '',
+      text: j['text'] as String? ?? '',
+      isMine: j['isMine'] as bool? ?? false,
+      time: DateTime.tryParse(j['time'] as String? ?? '') ?? DateTime.now(),
+      kind: kind,
+      edited: j['edited'] as bool? ?? false,
+      isRead: j['isRead'] as bool? ?? false,
+      // Old saves have no `status`: derive it from the old flags so
+      // ticks do not regress to "pending" for already-sent messages.
+      status: _statusFromJson(j),
+      clientMsgId: j['clientMsgId'] as String? ?? j['id'] as String?,
+      readBy:
+          (j['readBy'] as List?)?.map((e) => e.toString()).toList() ??
+          <String>[],
+      isScheduled: j['isScheduled'] as bool? ?? false,
+      scheduledFor: j['scheduledFor'] == null
+          ? null
+          : DateTime.tryParse(j['scheduledFor'] as String),
+      replyTo: j['replyTo'] as String?,
+      durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
+      reactions:
+          (j['reactions'] as List?)?.map((e) => e.toString()).toList() ??
+          <String>[],
+      filePath: j['filePath'] as String?,
+      fileName: j['fileName'] as String?,
+      fileSizeBytes: (j['fileSizeBytes'] as num?)?.toInt() ?? 0,
+      mediaId: j['mediaId'] as String?,
+      mediaKind: j['mediaKind'] as String?,
+    );
+  }
+}
+
+/// Backwards-compatible status parse: explicit `status` wins; old
+/// saves fall back to `isRead` / `isSending`.
+MessageStatus _statusFromJson(Map<String, dynamic> j) {
+  final raw = j['status'] as String?;
+  if (raw != null) {
+    try {
+      return MessageStatus.values.byName(raw);
+    } catch (_) {}
+  }
+  if (j['isRead'] as bool? ?? false) return MessageStatus.read;
+  if (j['isSending'] as bool? ?? false) return MessageStatus.pending;
+  return MessageStatus.sent;
+}
+
+class ChatItem {
+  ChatItem({
+    required this.id,
+    required this.name,
+    required this.username,
+    required this.lastMessage,
+    required this.time,
+    this.unread = 0,
+    this.pinned = false,
+    this.disappearing = 'Off',
+    required this.avatarColor,
+    this.accentSeed,
+    this.isGroup = false,
+    this.groupId,
+    this.members = const [],
+    this.online = false,
+    this.isRequest = false,
+  });
+
+  final String id;
+  final String name;
+  final String username;
+  String lastMessage;
+  final DateTime time;
+  int unread;
+  final bool pinned;
+  String disappearing;
+  final Color avatarColor;
+  final Color? accentSeed;
+  final bool isGroup;
+
+  /// Server group id (only when isGroup is true).
+  final String? groupId;
+
+  /// Member usernames (only when isGroup is true).
+  final List<String> members;
+  final bool online;
+  final bool isRequest;
+}
+
+/// Username rules: 4-32 chars (user asked for min 4, was 5),
+/// lowercase English, digits, dot, underscore; must not start
+/// with a digit. Server enforces the same (auth.rs).
+String? validateUsername(String value) {
+  final v = value.trim();
+  if (v.length < 4 || v.length > 32) {
+    return 'Username must be 4-32 characters.';
+  }
+  if (!RegExp(r'^[a-z][a-z0-9._]*$').hasMatch(v)) {
+    return 'Lowercase letters, digits, dot and underscore only. Must not start with a digit.';
+  }
+  return null;
+}
+
+String? validatePassword(String value) {
+  // Min 4 (user asked for 4, was 8). Server enforces the same (auth.rs).
+  if (value.length < 4) return 'Password must be at least 4 characters.';
+  return null;
+}

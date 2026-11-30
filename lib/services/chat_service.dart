@@ -1,0 +1,541 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import '../config/api_config.dart';
+import 'local_db.dart';
+
+/// One incoming live message (decoded from a `message` frame).
+class LiveMessage {
+  LiveMessage({
+    required this.fromUserId,
+    required this.fromUsername,
+    required this.kind,
+    required this.id,
+    required this.text,
+    required this.time,
+    this.mediaId,
+    this.mediaKind,
+    this.fileName,
+    this.groupId,
+  });
+  final String fromUserId;
+  final String fromUsername; // '' when the sender used the old format
+  final String kind; // 'message' | 'request' | 'accept' | 'group'
+  final String id;
+  final String text;
+  final DateTime time;
+
+  /// Server group id (only when kind == 'group').
+  final String? groupId;
+
+  /// Server media id for image/video/voice/document messages
+  /// (download once via GET /media/:id). Null for plain text.
+  final String? mediaId;
+  final String?
+  mediaKind; // 'image' | 'video' | 'voice' | 'document' | 'drawing'
+  final String? fileName; // original file name (documents / voice)
+}
+
+/// A real delivery receipt from the server / recipient — never
+/// synthesised locally. `kind` is 'delivered' (reached the
+/// recipient's device) or 'read' (recipient opened the chat).
+class DeliveryReceipt {
+  DeliveryReceipt({
+    required this.clientMsgId,
+    required this.kind,
+    required this.byUserId,
+    required this.byUsername,
+    this.readBy = const [],
+  });
+  final String clientMsgId;
+  final String kind; // 'delivered' | 'read'
+  final String byUserId;
+  final String byUsername;
+
+  /// Group chats: every username that has read the message so far.
+  final List<String> readBy;
+}
+
+/// WebSocket relay client for `GET /ws?token=...`.
+///
+/// SINGLETON: Home and ChatScreen share one connection. The server
+/// keeps only one live socket per user (its peers map is keyed by
+/// user id), so a second connection would steal delivery from the
+/// first. Never call dispose() from a screen — only cancel your own
+/// subscriptions.
+///
+/// ENVELOPE FORMAT (client-side, server is an opaque relay):
+/// base64(json {"from": "<my username>", "kind": "message"|"request"|"accept",
+/// "text": "..."}). The server sends `from` as a user id, so the
+/// sender's username must travel inside the envelope — otherwise the
+/// receiver could never tell WHO sent a friend request. Old plain
+/// base64(plaintext) envelopes still decode as kind 'message'.
+/// There is NO new server endpoint for requests: 'request' and
+/// 'accept' are just kinds of the same relayed envelope.
+///
+/// OFFLINE (v1.0.0): [send] NEVER returns null any more. When the
+/// socket is down the message is written to the SQLite outbox
+/// ([LocalDb]) with a UUID `client_msg_id`, shown immediately in the
+/// UI as Pending, and flushed in order when the socket reconnects
+/// or connectivity returns. The server stores that id and returns
+/// the existing message instead of duplicating it, so a retry after
+/// a crash can never double-send.
+///
+/// RECEIPTS (v1.0.0): ticks come only from real frames — `sent` /
+/// `queued` (server ack), `delivered` (recipient device got it),
+/// `read` (recipient opened the chat). Nothing here is faked from a
+/// timer. When the socket is down, receipts fall back to
+/// POST /receipts (server patch required — see delivery.rs).
+///
+/// HONESTY — NO REAL E2EE YET: the Phase 3 Rust crypto core (X3DH +
+/// Double Ratchet) is not built. Until then the envelope is just
+/// base64(JSON). The server relays it verbatim and never logs it,
+/// but it is NOT end-to-end encrypted.
+class ChatService {
+  ChatService._internal();
+  static final ChatService instance = ChatService._internal();
+  factory ChatService() => instance;
+
+  WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _subscription;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  String? _token;
+  String _myUsername = '';
+
+  /// True while the socket is open.
+  final ValueNotifier<bool> connected = ValueNotifier<bool>(false);
+
+  final StreamController<LiveMessage> _incomingController =
+      StreamController<LiveMessage>.broadcast();
+  final StreamController<String> _ackedController =
+      StreamController<String>.broadcast();
+  final StreamController<String> _typingController =
+      StreamController<String>.broadcast();
+  final StreamController<String> _warningsController =
+      StreamController<String>.broadcast();
+  final StreamController<Map<String, dynamic>> _signalController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<DeliveryReceipt> _receiptController =
+      StreamController<DeliveryReceipt>.broadcast();
+
+  /// Incoming messages from other users.
+  Stream<LiveMessage> get incoming => _incomingController.stream;
+
+  /// Call-signaling frames from other users: {'from': user id,
+  /// 'payload': {...}} — opaque SDP/ICE, relayed live by the server.
+  Stream<Map<String, dynamic>> get signals => _signalController.stream;
+
+  /// Client message ids the server acked (`sent` / `queued`).
+  Stream<String> get acked => _ackedController.stream;
+
+  /// Real delivered / read receipts for my messages.
+  Stream<DeliveryReceipt> get receipts => _receiptController.stream;
+
+  /// User ids that are typing right now.
+  Stream<String> get typingFrom => _typingController.stream;
+
+  /// Recovery warnings the server sends on connect.
+  Stream<String> get warnings => _warningsController.stream;
+
+  bool get isConnected => connected.value;
+
+  /// Envelope ids already delivered to listeners in this session.
+  /// The server dedups on `client_msg_id` too, but a reconnect can
+  /// still re-deliver a stored envelope — this stops a double bubble.
+  final Set<String> _seenIncomingIds = <String>{};
+
+  /// After a username change: envelopes carry the sender's username,
+  /// so the socket must use the new name without reconnecting.
+  void updateUsername(String username) {
+    _myUsername = username;
+  }
+
+  /// UUID v4 (no `uuid` package needed — Random.secure + the RFC
+  /// version/variant bits). One per message; the server stores it
+  /// and dedups on it.
+  static String newClientMsgId() {
+    final r = Random.secure();
+    final bytes = List<int>.generate(16, (_) => r.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3F) | 0x80; // variant 10
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
+        '${hex.substring(20)}';
+  }
+
+  /// Idempotent: reconnecting with the same token does nothing.
+  void connect(String token, {String username = ''}) {
+    if (_channel != null && connected.value && _token == token) return;
+    _token = token;
+    _myUsername = username;
+    disconnectSocketOnly();
+    try {
+      _channel = WebSocketChannel.connect(Uri.parse(ApiConfig.wsUrl(token)));
+    } catch (_) {
+      connected.value = false;
+      return;
+    }
+    connected.value = true;
+    _subscription = _channel!.stream.listen(
+      (event) => _onFrame(event),
+      onError: (_) => connected.value = false,
+      onDone: () => connected.value = false,
+      cancelOnError: false,
+    );
+    // Flush anything queued while offline, in order.
+    unawaited(flushOutbox());
+    _listenConnectivity();
+  }
+
+  /// Watch for the network coming back (Wi-Fi / mobile on, airplane
+  /// mode off). The socket itself is re-opened by Home/ChatScreen
+  /// calling [connect] on resume; this listener only flushes the
+  /// outbox once a socket is live again, so a reconnect never
+  /// leaves queued messages sitting unsent.
+  void _listenConnectivity() {
+    _connectivitySub ??= Connectivity().onConnectivityChanged.listen((results) {
+      final online = results.any((r) => r != ConnectivityResult.none);
+      if (online && isConnected) unawaited(flushOutbox());
+    });
+  }
+
+  /// Sends a message. `kind` is 'message' (accepted chat) or
+  /// 'request' (first message to someone new). Returns the client
+  /// message id (UUID), which the server echoes back in its `sent` /
+  /// `queued` ack and in later `delivered` / `read` receipts.
+  ///
+  /// OFFLINE: never returns null any more — the message is queued
+  /// in the SQLite outbox as Pending and flushed on reconnect.
+  /// The caller must create the bubble with that id and
+  /// `MessageStatus.pending` right away.
+  String send({
+    required String toUsername,
+    required String text,
+    String kind = 'message',
+    String? mediaId,
+    String? mediaKind,
+    String? fileName,
+    String? clientMsgId,
+    String? chatId,
+  }) {
+    final id = clientMsgId ?? newClientMsgId();
+    if (_channel == null || !connected.value) {
+      unawaited(
+        LocalDb.instance.enqueue(
+          OutboxMessage(
+            clientMsgId: id,
+            chatId: chatId ?? toUsername,
+            toUsername: toUsername,
+            kind: kind,
+            text: text,
+            mediaId: mediaId,
+            mediaKind: mediaKind,
+            fileName: fileName,
+          ),
+        ),
+      );
+      return id;
+    }
+    _sendFrame(
+      id: id,
+      toUsername: toUsername,
+      text: text,
+      kind: kind,
+      mediaId: mediaId,
+      mediaKind: mediaKind,
+      fileName: fileName,
+    );
+    return id;
+  }
+
+  void _sendFrame({
+    required String id,
+    required String toUsername,
+    required String text,
+    required String kind,
+    String? mediaId,
+    String? mediaKind,
+    String? fileName,
+  }) {
+    final envelope = base64Encode(
+      utf8.encode(
+        jsonEncode({
+          'from': _myUsername,
+          'kind': kind,
+          'text': text,
+          if (mediaId != null) 'media_id': mediaId,
+          if (mediaKind != null) 'media_kind': mediaKind,
+          if (fileName != null) 'file_name': fileName,
+        }),
+      ),
+    );
+    _channel!.sink.add(
+      jsonEncode({
+        'type': 'send',
+        'to': toUsername,
+        'envelope': envelope,
+        'id': id,
+        'client_msg_id': id,
+      }),
+    );
+  }
+
+  /// Flush the offline outbox in order. A row is deleted only after
+  /// its frame was handed to the socket; a failure stops at that
+  /// row so order is never scrambled. Safe to call any time.
+  Future<void> flushOutbox() async {
+    if (!isConnected || _channel == null) return;
+    final pending = await LocalDb.instance.pendingOutbox();
+    for (final row in pending) {
+      if (!isConnected || _channel == null) return;
+      try {
+        _sendFrame(
+          id: row.clientMsgId,
+          toUsername: row.toUsername,
+          text: row.text,
+          kind: row.kind,
+          mediaId: row.mediaId,
+          mediaKind: row.mediaKind,
+          fileName: row.fileName,
+        );
+      } catch (_) {
+        return; // stop here — retry the rest on the next reconnect.
+      }
+      await LocalDb.instance.removeFromOutbox(row.clientMsgId);
+    }
+  }
+
+  Future<int> pendingOutboxCount() => LocalDb.instance.outboxCount();
+
+  /// System frame: 'accept' tells the other side their request was
+  /// accepted, so their chat unlocks. No text, no chat message.
+  /// Queued like a normal message when offline.
+  String sendSystem({
+    required String toUsername,
+    required String kind,
+    String? chatId,
+  }) {
+    return send(toUsername: toUsername, text: '', kind: kind, chatId: chatId);
+  }
+
+  void sendTyping(String toUsername) {
+    if (_channel == null || !connected.value) return;
+    _channel!.sink.add(jsonEncode({'type': 'typing', 'to': toUsername}));
+  }
+
+  /// Tell the sender this message reached my device. Sent for every
+  /// incoming message (the server forwards it to the original
+  /// sender, who then shows the double tick). Falls back to
+  /// POST /receipts when the socket is down.
+  void sendDelivered(String messageId, String toUsername) {
+    _sendReceipt('delivered', messageId, toUsername);
+  }
+
+  /// Tell the sender I opened the chat and saw this message.
+  /// ChatScreen calls this only for messages actually on screen.
+  void sendRead(String messageId, String toUsername) {
+    _sendReceipt('read', messageId, toUsername);
+  }
+
+  void _sendReceipt(String kind, String messageId, String toUsername) {
+    if (toUsername.isEmpty || messageId.isEmpty) return;
+    if (_channel != null && connected.value) {
+      try {
+        _channel!.sink.add(
+          jsonEncode({'type': kind, 'id': messageId, 'to': toUsername}),
+        );
+        return;
+      } catch (_) {
+        // Fall through to the REST fallback below.
+      }
+    }
+    unawaited(_sendReceiptRest(kind, messageId, toUsername));
+  }
+
+  /// REST fallback for receipts (POST /receipts). Needs the server
+  /// patch in delivery.rs; a 404 from an old server deploy is
+  /// swallowed silently — the WS path is the primary one.
+  Future<void> _sendReceiptRest(
+    String kind,
+    String messageId,
+    String toUsername,
+  ) async {
+    final token = _token;
+    if (token == null) return;
+    try {
+      await http
+          .post(
+            Uri.parse('${ApiConfig.baseUrl}/receipts'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode({'id': messageId, 'kind': kind, 'to': toUsername}),
+          )
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {
+      // Offline entirely — the receipt is lost, not queued: a
+      // delivered/read receipt for a message the sender may already
+      // have re-read is stale by the time we are back. The sender
+      // still has the `sent` tick from the server ack.
+    }
+  }
+
+  /// Call signaling (Phase 3): SDP offer/answer, ICE candidates,
+  /// hangup/decline. Live-only relay — the server never stores it,
+  /// and drops it silently when the peer is offline.
+  void sendSignal({
+    required String toUsername,
+    required Map<String, dynamic> payload,
+  }) {
+    if (_channel == null || !connected.value) return;
+    _channel!.sink.add(
+      jsonEncode({'type': 'signal', 'to': toUsername, 'payload': payload}),
+    );
+  }
+
+  void _onFrame(dynamic event) {
+    Map<String, dynamic> data;
+    try {
+      data = jsonDecode(event as String) as Map<String, dynamic>;
+    } catch (_) {
+      return;
+    }
+    final type = data['type'] as String? ?? '';
+    switch (type) {
+      case 'message':
+        final id = data['id'] as String? ?? '';
+        // Dedup: a reconnect can re-deliver a stored envelope.
+        if (id.isNotEmpty) {
+          if (_seenIncomingIds.contains(id)) return;
+          _seenIncomingIds.add(id);
+          if (_seenIncomingIds.length > 1000) _seenIncomingIds.clear();
+        }
+        final envelope = data['envelope'] as String? ?? '';
+        final decoded = _decodeEnvelope(envelope);
+        _incomingController.add(
+          LiveMessage(
+            fromUserId: data['from'] as String? ?? 'unknown',
+            fromUsername: decoded.$1,
+            kind: decoded.$2,
+            id: id,
+            text: decoded.$3,
+            time: DateTime.now(),
+            mediaId: decoded.$4,
+            mediaKind: decoded.$5,
+            fileName: decoded.$6,
+            groupId: decoded.$7,
+          ),
+        );
+        // Confirm receipt so the server deletes its stored copy,
+        // and tell the sender it reached this device (double tick).
+        if (id.isNotEmpty) {
+          _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
+          if (decoded.$1.isNotEmpty) sendDelivered(id, decoded.$1);
+        }
+      case 'sent':
+      case 'queued':
+        final id = data['id'] as String?;
+        if (id != null) _ackedController.add(id);
+      case 'delivered':
+      case 'read':
+        final id = data['id'] as String?;
+        if (id == null || id.isEmpty) return;
+        final readBy =
+            (data['read_by'] as List?)?.map((e) => e.toString()).toList() ??
+            <String>[];
+        _receiptController.add(
+          DeliveryReceipt(
+            clientMsgId: id,
+            kind: type,
+            byUserId: data['from'] as String? ?? '',
+            byUsername: data['by'] as String? ?? '',
+            readBy: readBy,
+          ),
+        );
+      case 'typing':
+        final from = data['from'] as String?;
+        if (from != null) _typingController.add(from);
+      case 'signal':
+        final payload = data['payload'];
+        if (payload is Map<String, dynamic>) {
+          _signalController.add({
+            'from': data['from'] as String? ?? '',
+            'payload': payload,
+          });
+        }
+      case 'recovery_warning':
+        final message = data['message'] as String?;
+        if (message != null) _warningsController.add(message);
+    }
+  }
+
+  /// Returns (fromUsername, kind, text, mediaId, mediaKind, fileName,
+  /// groupId). Old plain envelopes fall back to ('', 'message',
+  /// plaintext, null, null, null, null).
+  (String, String, String, String?, String?, String?, String?) _decodeEnvelope(
+    String envelope,
+  ) {
+    try {
+      final raw = utf8.decode(base64Decode(envelope));
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      if (j.containsKey('text')) {
+        return (
+          j['from'] as String? ?? '',
+          j['kind'] as String? ?? 'message',
+          j['text'] as String? ?? '',
+          j['media_id'] as String?,
+          j['media_kind'] as String?,
+          j['file_name'] as String?,
+          j['group_id'] as String?,
+        );
+      }
+      return ('', 'message', raw, null, null, null, null);
+    } catch (_) {
+      try {
+        return (
+          '',
+          'message',
+          utf8.decode(base64Decode(envelope)),
+          null,
+          null,
+          null,
+          null,
+        );
+      } catch (_) {
+        return ('', 'message', envelope, null, null, null, null);
+      }
+    }
+  }
+
+  void disconnectSocketOnly() {
+    _subscription?.cancel();
+    _subscription = null;
+    try {
+      _channel?.sink.close();
+    } catch (_) {}
+    _channel = null;
+    connected.value = false;
+  }
+
+  /// Only call at app shutdown. Screens must NOT call this — the
+  /// connection is shared (see class doc).
+  void dispose() {
+    disconnectSocketOnly();
+    _connectivitySub?.cancel();
+    _incomingController.close();
+    _ackedController.close();
+    _typingController.close();
+    _warningsController.close();
+    _signalController.close();
+    _receiptController.close();
+    connected.dispose();
+  }
+}

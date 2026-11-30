@@ -1,0 +1,480 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+import '../config/api_config.dart';
+
+enum ApiErrorKind {
+  network,
+  wakingUp,
+  rateLimited,
+  unauthorized,
+  notFound,
+  serverError,
+}
+
+/// One error type for every API failure, so screens can show a plain
+/// message instead of a stack trace.
+class ApiException implements Exception {
+  ApiException(this.message, {this.kind = ApiErrorKind.serverError});
+  final String message;
+  final ApiErrorKind kind;
+
+  @override
+  String toString() => message;
+}
+
+class RegisterResult {
+  RegisterResult({
+    required this.userId,
+    required this.username,
+    required this.recoveryPhrase,
+    required this.token,
+    required this.expiresAt,
+  });
+  final String userId;
+  final String username;
+  final String recoveryPhrase;
+  final String token;
+  final int expiresAt;
+}
+
+class LoginResult {
+  LoginResult({
+    required this.userId,
+    required this.username,
+    required this.token,
+    required this.expiresAt,
+    required this.recoveryPending,
+  });
+  final String userId;
+  final String username;
+  final String token;
+  final int expiresAt;
+  final bool recoveryPending;
+}
+
+/// Thin HTTP client for the Axum Phase 1 server. No crypto here —
+/// envelopes are handled by ChatService; this file is plain REST.
+class ApiClient {
+  ApiClient({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
+  Map<String, String> get _jsonHeaders => {'Content-Type': 'application/json'};
+
+  Map<String, String> _authHeaders(String token) => {
+    'Content-Type': 'application/json',
+    'Authorization': 'Bearer $token',
+  };
+
+  Future<bool> health() async {
+    try {
+      final res = await _client
+          .get(Uri.parse('${ApiConfig.baseUrl}/health'))
+          .timeout(ApiConfig.longTimeout);
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<RegisterResult> register({
+    required String username,
+    required String password,
+    required String publicKey,
+    String? dob,
+  }) async {
+    final body = <String, dynamic>{
+      'username': username,
+      'password': password,
+      'public_key': publicKey,
+    };
+    if (dob != null && dob.trim().isNotEmpty) body['dob'] = dob.trim();
+    final data = await _post('/register', body, timeout: ApiConfig.longTimeout);
+    return RegisterResult(
+      userId: data['user_id'] as String,
+      username: data['username'] as String,
+      recoveryPhrase: data['recovery_phrase'] as String,
+      token: data['token'] as String,
+      expiresAt: (data['expires_at'] as num).toInt(),
+    );
+  }
+
+  Future<LoginResult> login({
+    required String username,
+    required String password,
+  }) async {
+    final data = await _post('/login', {
+      'username': username,
+      'password': password,
+    }, timeout: ApiConfig.longTimeout);
+    return LoginResult(
+      userId: data['user_id'] as String,
+      username: data['username'] as String,
+      token: data['token'] as String,
+      expiresAt: (data['expires_at'] as num).toInt(),
+      recoveryPending: data['recovery_pending'] as bool? ?? false,
+    );
+  }
+
+  Future<bool> userExists(String username) async {
+    final data = await _get('/users/${Uri.encodeComponent(username)}/exists');
+    return data['exists'] as bool? ?? false;
+  }
+
+  Future<Map<String, dynamic>> publicKey(String username) async {
+    return _get('/users/${Uri.encodeComponent(username)}/public-key');
+  }
+
+  // -- profile: display name + avatar, visible to everyone -----------
+
+  /// Public profile: {"username", "display_name" (or null),
+  /// "has_avatar": bool}. 404 when the username does not exist.
+  Future<Map<String, dynamic>> getProfile(String username) async {
+    return _get('/users/${Uri.encodeComponent(username)}/profile');
+  }
+
+  /// Direct avatar image URL for a username (404 when they have none).
+  String avatarUrl(String username) =>
+      '${ApiConfig.baseUrl}/users/${Uri.encodeComponent(username)}/avatar';
+
+  /// Set my display name (1-32 chars, server-enforced). Returns the
+  /// saved name. Everyone sees it.
+  Future<String> setDisplayName(String token, String name) async {
+    final data = await _post(
+      '/users/me/display-name',
+      {'display_name': name},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+    return data['display_name'] as String? ?? name;
+  }
+
+  /// Change my username (4-32 chars, lowercase/digits/dot/underscore,
+  /// must not start with a digit — server-enforced). Returns the saved
+  /// name. The token carries the user id, so it stays valid.
+  Future<String> setUsername(String token, String name) async {
+    final data = await _post(
+      '/users/me/username',
+      {'username': name},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+    return data['username'] as String? ?? name;
+  }
+
+  /// Avatar upload: raw JPEG/PNG bytes, max 512 KB (server limit).
+  Future<void> uploadAvatar(
+    String token,
+    List<int> bytes,
+    String contentType,
+  ) async {
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('${ApiConfig.baseUrl}/users/me/avatar'),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': contentType,
+            },
+            body: bytes,
+          )
+          .timeout(ApiConfig.longTimeout);
+      _decode(res);
+    } on TimeoutException {
+      throw ApiException(
+        'Server is waking up. Please try again in a moment.',
+        kind: ApiErrorKind.wakingUp,
+      );
+    } on SocketException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    } on http.ClientException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    }
+  }
+
+  // -- groups -----------------------------------------------------------
+
+  /// Create a group. Members are usernames; 0 members is allowed
+  /// (a group of just me). Returns {"group_id", "name", "members"}.
+  Future<Map<String, dynamic>> createGroup(
+    String token,
+    String name,
+    List<String> members,
+  ) async {
+    return _post(
+      '/groups',
+      {'name': name, 'members': members},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Groups I belong to: {"groups": [{"group_id", "name",
+  /// "members": [usernames], "created_at"}]}.
+  Future<Map<String, dynamic>> myGroups(String token) async {
+    return _get('/groups/mine', token: token);
+  }
+
+  /// Send a text message to a group. The server fans it out to every
+  /// other member (live over their WebSocket, or stored for delivery
+  /// when they reconnect). Returns {"sent_to": n}.
+  Future<Map<String, dynamic>> sendGroupMessage(
+    String token,
+    String groupId,
+    String text,
+  ) async {
+    return _post(
+      '/groups/$groupId/messages',
+      {'text': text},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Step 1 of recovery: identification only. DOB is NEVER proof.
+  Future<String> recoveryStart({required String username, String? dob}) async {
+    final body = <String, dynamic>{'username': username};
+    if (dob != null && dob.trim().isNotEmpty) body['dob'] = dob.trim();
+    final data = await _post(
+      '/recovery/start',
+      body,
+      timeout: ApiConfig.longTimeout,
+    );
+    return data['message'] as String? ?? 'Account identified.';
+  }
+
+  /// Step 2: the 12-word phrase is the only proof. The new password
+  /// takes effect 24h after confirmation (server-enforced).
+  Future<Map<String, dynamic>> recoveryConfirm({
+    required String username,
+    required String recoveryPhrase,
+    required String newPassword,
+  }) async {
+    return _post('/recovery/confirm', {
+      'username': username,
+      'recovery_phrase': recoveryPhrase,
+      'new_password': newPassword,
+    }, timeout: ApiConfig.longTimeout);
+  }
+
+  Future<void> recoveryCancel(String token) async {
+    await _post('/recovery/cancel', {}, token: token);
+  }
+
+  // -- unified user form / secret recovery / share / receipts --------
+  // (v1.0.0; AuthService/ShareService/ChatService still carry their
+  // own tiny _postJson helpers — these are the canonical versions.)
+
+  /// Unified login-or-register: existing username + right password
+  /// logs in; wrong password errors; new username registers.
+  Future<Map<String, dynamic>> userForm({
+    required String username,
+    required String password,
+    required String publicKey,
+  }) async =>
+      _post('/auth/user-form', {
+        'username': username,
+        'password': password,
+        'public_key': publicKey,
+      }, timeout: ApiConfig.longTimeout);
+
+  Future<void> setRecoverySecret(String token, String secret) async =>
+      _post('/recovery/secret/set', {'secret': secret},
+          token: token, timeout: ApiConfig.longTimeout);
+
+  Future<Map<String, dynamic>> recoverWithSecret({
+    required String username,
+    required String secret,
+    required String newPassword,
+  }) async =>
+      _post('/recovery/secret/confirm', {
+        'username': username,
+        'secret': secret,
+        'new_password': newPassword,
+      }, timeout: ApiConfig.longTimeout);
+
+  Future<Map<String, dynamic>> createShare(
+    String token,
+    String viewerUsername,
+    String kind,
+  ) async =>
+      _post('/share/create', {'viewer_username': viewerUsername, 'kind': kind},
+          token: token, timeout: ApiConfig.longTimeout);
+
+  Future<Map<String, dynamic>> joinShare(
+    String token,
+    String roomId,
+    String password,
+  ) async =>
+      _post('/share/join', {'room_id': roomId, 'password': password},
+          token: token, timeout: ApiConfig.longTimeout);
+
+  Future<void> revokeShare(String token, String roomId) async =>
+      _post('/share/revoke', {'room_id': roomId},
+          token: token, timeout: ApiConfig.longTimeout);
+
+  Future<void> setFcmToken(String token, String fcmToken) async =>
+      _post('/users/me/fcm-token', {'fcm_token': fcmToken},
+          token: token, timeout: ApiConfig.longTimeout);
+
+  Future<void> postReceipt(
+    String token,
+    String id,
+    String kind,
+    String to,
+  ) async =>
+      _post('/receipts', {'id': id, 'kind': kind, 'to': to},
+          token: token, timeout: ApiConfig.longTimeout);
+
+  /// Chunked media upload (server POST /media/upload, raw bytes per
+  /// chunk, max 10 MB per chunk). Returns (mediaId, url).
+  /// NOTE: the server only accepts kind image|video. Voice and
+  /// document bytes are uploaded in the `video` slot (100 MB limit)
+  /// until the server gains audio/document kinds — the true kind
+  /// travels in the chat envelope (media_kind), not in this call.
+  Future<(String, String)> uploadMedia({
+    required String token,
+    required String kind,
+    required List<int> bytes,
+  }) async {
+    final serverKind = (kind == 'image') ? 'image' : 'video';
+    const chunkSize = 4 * 1024 * 1024; // 4 MB chunks, well under 10 MB
+    final totalChunks = (bytes.length + chunkSize - 1) ~/ chunkSize;
+    final uploadId = 'u${DateTime.now().millisecondsSinceEpoch}${bytes.length}';
+    Map<String, dynamic> last = {};
+    for (var i = 0; i < totalChunks; i++) {
+      final start = i * chunkSize;
+      final end = (start + chunkSize).clamp(0, bytes.length);
+      final chunk = bytes.sublist(start, end);
+      final res = await _client
+          .post(
+            Uri.parse('${ApiConfig.baseUrl}/media/upload?kind=$serverKind'),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'X-Upload-Id': uploadId,
+              'X-Chunk-Index': '$i',
+              'X-Total-Chunks': '$totalChunks',
+              'Content-Type': 'application/octet-stream',
+            },
+            body: chunk,
+          )
+          .timeout(ApiConfig.longTimeout);
+      last = _decode(res);
+    }
+    return (last['media_id'] as String, last['url'] as String? ?? '');
+  }
+
+  /// Download-once media (server GET /media/:id). Returns the raw
+  /// bytes; the server deletes its copy after this download.
+  Future<List<int>> downloadMedia(String token, String mediaId) async {
+    final res = await _client
+        .get(
+          Uri.parse(
+            '${ApiConfig.baseUrl}/media/$mediaId?token=${Uri.encodeComponent(token)}',
+          ),
+          headers: {'Authorization': 'Bearer $token'},
+        )
+        .timeout(ApiConfig.longTimeout);
+    if (res.statusCode >= 200 && res.statusCode < 300) return res.bodyBytes;
+    throw ApiException(
+      'Could not download media (${res.statusCode}).',
+      kind: ApiErrorKind.serverError,
+    );
+  }
+
+  // -- low-level helpers -------------------------------------------------
+
+  Future<Map<String, dynamic>> _get(String path, {String? token}) async {
+    try {
+      final res = await _client
+          .get(
+            Uri.parse('${ApiConfig.baseUrl}$path'),
+            headers: token == null ? _jsonHeaders : _authHeaders(token),
+          )
+          .timeout(ApiConfig.shortTimeout);
+      return _decode(res);
+    } on TimeoutException {
+      throw ApiException(
+        'Server is waking up. Please try again in a moment.',
+        kind: ApiErrorKind.wakingUp,
+      );
+    } on SocketException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    } on http.ClientException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    }
+  }
+
+  Future<Map<String, dynamic>> _post(
+    String path,
+    Map<String, dynamic> body, {
+    String? token,
+    Duration timeout = ApiConfig.shortTimeout,
+  }) async {
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('${ApiConfig.baseUrl}$path'),
+            headers: token == null ? _jsonHeaders : _authHeaders(token),
+            body: jsonEncode(body),
+          )
+          .timeout(timeout);
+      return _decode(res);
+    } on TimeoutException {
+      throw ApiException(
+        'Server is waking up. Please try again in a moment.',
+        kind: ApiErrorKind.wakingUp,
+      );
+    } on SocketException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    } on http.ClientException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    }
+  }
+
+  Map<String, dynamic> _decode(http.Response res) {
+    // NOTE: `data` must NOT be final — assigning it in both try and
+    // catch makes the compiler complain "might already be assigned".
+    Map<String, dynamic> data = <String, dynamic>{};
+    try {
+      data = jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (_) {
+      data = <String, dynamic>{};
+    }
+    if (res.statusCode >= 200 && res.statusCode < 300) return data;
+    final message =
+        data['error'] as String? ?? 'Server error (${res.statusCode}).';
+    switch (res.statusCode) {
+      case 401:
+        throw ApiException(message, kind: ApiErrorKind.unauthorized);
+      case 404:
+        throw ApiException(message, kind: ApiErrorKind.notFound);
+      case 429:
+        throw ApiException(message, kind: ApiErrorKind.rateLimited);
+      default:
+        throw ApiException(message, kind: ApiErrorKind.serverError);
+    }
+  }
+}

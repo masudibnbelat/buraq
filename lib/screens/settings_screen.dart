@@ -1,0 +1,587 @@
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../services/api_client.dart';
+import '../services/app_lock_service.dart';
+import '../services/auth_service.dart';
+import '../theme/app_theme.dart';
+import '../widgets/common.dart';
+import '../widgets/responsive.dart';
+import 'app_lock_screen.dart';
+import 'profile_screen.dart';
+
+/// Settings, redesigned: big profile header on top (photo, name,
+/// username), then the necessary settings only, each in a card.
+/// No descriptions under the rows — titles only. All sizes are %
+/// of the screen so the layout never breaks. No Appearance section:
+/// the theme sun/moon toggle lives in the top corner.
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({
+    super.key,
+    required this.themeController,
+    required this.onLogout,
+  });
+  final ThemeController themeController;
+  final VoidCallback onLogout;
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  // App lock: the toggle opens the password flow.
+  bool _appLock = AppLockService.instance.enabled;
+  bool _readReceipts = true;
+
+  // My profile (server): display name everyone sees + avatar.
+  String _displayName = '';
+  bool _hasAvatar = false;
+  int _avatarVersion = 0;
+  bool _uploadingAvatar = false;
+
+  String get _me => AuthService.instance.username ?? '';
+
+  @override
+  void initState() {
+    super.initState();
+    _displayName = _me;
+    _loadProfile();
+  }
+
+  Future<void> _loadProfile() async {
+    if (_me.isEmpty) return;
+    // Local fallback first (works offline), then the server truth.
+    final prefs = await SharedPreferences.getInstance();
+    final local = prefs.getString('display_name_v1');
+    if (local != null && local.isNotEmpty && mounted) {
+      setState(() => _displayName = local);
+    }
+    try {
+      final profile = await ApiClient().getProfile(_me);
+      if (!mounted) return;
+      setState(() {
+        final name = profile['display_name'] as String?;
+        if (name != null && name.isNotEmpty) _displayName = name;
+        _hasAvatar = profile['has_avatar'] as bool? ?? false;
+      });
+    } catch (_) {
+      // Offline or server without profiles yet — keep local values.
+    }
+  }
+
+  /// Change the profile photo: pick, then upload to the server.
+  /// Permanent — everyone sees it. Max 512 KB (server limit).
+  Future<void> _changeAvatar() async {
+    final token = AuthService.instance.token;
+    if (token == null || _me.isEmpty) return;
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_rounded),
+              title: const Text('Choose from gallery'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+            ListTile(
+              leading: const Icon(Icons.camera_alt_rounded),
+              title: const Text('Take a photo'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+    final picked = await ImagePicker().pickImage(
+      source: source,
+      maxWidth: 512,
+      maxHeight: 512,
+      imageQuality: 85,
+    );
+    if (picked == null || !mounted) return;
+    final bytes = await picked.readAsBytes();
+    if (bytes.length > 512 * 1024) {
+      showInfoSnack(context, 'Photo is too large (max 512 KB).');
+      return;
+    }
+    final lower = picked.path.toLowerCase();
+    final contentType = lower.endsWith('.png')
+        ? 'image/png'
+        : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : '';
+    if (contentType.isEmpty) {
+      showInfoSnack(context, 'Use a JPG or PNG photo.');
+      return;
+    }
+    setState(() => _uploadingAvatar = true);
+    try {
+      await ApiClient().uploadAvatar(token, bytes, contentType);
+      if (!mounted) return;
+      setState(() {
+        _hasAvatar = true;
+        _avatarVersion++;
+      });
+      showInfoSnack(context, 'Profile photo updated.');
+    } on ApiException catch (e) {
+      if (mounted) showInfoSnack(context, e.message);
+    } finally {
+      if (mounted) setState(() => _uploadingAvatar = false);
+    }
+  }
+
+  /// Edit my display name (server — everyone sees it).
+  Future<void> _editDisplayName() async {
+    final token = AuthService.instance.token;
+    if (token == null || _me.isEmpty) return;
+    final ctrl = TextEditingController(text: _displayName);
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Display name'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 32,
+          decoration: const InputDecoration(hintText: 'Your name'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (result == null || result.isEmpty || !mounted) return;
+    try {
+      final saved = await ApiClient().setDisplayName(token, result);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('display_name_v1', saved);
+      if (mounted) setState(() => _displayName = saved);
+    } on ApiException catch (e) {
+      if (mounted) showInfoSnack(context, e.message);
+    }
+  }
+
+  /// App-lock delay: how long after leaving the app before it locks.
+  Future<void> _pickLockDelay() async {
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Lock after'),
+        children: AppLockService.delayOptions
+            .map(
+              (s) => SimpleDialogOption(
+                onPressed: () => Navigator.pop(ctx, s),
+                child: Text(AppLockService.delayLabel(s)),
+              ),
+            )
+            .toList(),
+      ),
+    );
+    if (picked == null) return;
+    await AppLockService.instance.setLockDelay(picked);
+    if (mounted) setState(() {});
+  }
+
+  /// Toggle tapped: turning ON opens the set-password screen;
+  /// turning OFF (or changing) first asks the CURRENT password.
+  Future<void> _onAppLockToggle(bool value) async {
+    if (value && !AppLockService.instance.enabled) {
+      final set = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AppLockScreen(
+            mode: AppLockMode.setup,
+            onSuccess: () => Navigator.pop(context, true),
+          ),
+        ),
+      );
+      if (mounted) setState(() => _appLock = set == true);
+      return;
+    }
+    if (!value && AppLockService.instance.enabled) {
+      final verified = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AppLockScreen(
+            mode: AppLockMode.verify,
+            title: 'Enter current password to turn off',
+            onSuccess: () => Navigator.pop(context, true),
+          ),
+        ),
+      );
+      if (verified == true) {
+        await AppLockService.instance.disable();
+        if (mounted) setState(() => _appLock = false);
+      }
+    }
+  }
+
+  Future<void> _changeAppLockPassword() async {
+    final verified = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AppLockScreen(
+          mode: AppLockMode.verify,
+          title: 'Enter current password',
+          onSuccess: () => Navigator.pop(context, true),
+        ),
+      ),
+    );
+    if (verified != true || !mounted) return;
+    final set = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AppLockScreen(
+          mode: AppLockMode.setup,
+          title: 'Set new app-lock password',
+          onSuccess: () => Navigator.pop(context, true),
+        ),
+      ),
+    );
+    if (mounted && set == true) {
+      showInfoSnack(context, 'App-lock password changed.');
+    }
+  }
+
+  /// One modern settings row: big tinted icon + title + trailing
+  /// control. Titles only, no subtitles. Taller than before, with a
+  /// staggered fade-and-slide entrance (see _Entrance).
+  Widget _row({
+    required IconData icon,
+    required String title,
+    required int index,
+    Widget? trailing,
+    VoidCallback? onTap,
+    Color? titleColor,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final pad = Responsive.horizontalPadding(context);
+    final iconSize = Responsive.wPct(
+      context,
+      0.13,
+    ).clamp(48.0, 56.0).toDouble();
+    return _Entrance(
+      index: index,
+      child: Card(
+        margin: EdgeInsets.fromLTRB(
+          pad,
+          0,
+          pad,
+          Responsive.hPct(context, 0.012),
+        ),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(18),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(context, 0.04),
+              vertical: Responsive.hPct(context, 0.02),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: iconSize,
+                  height: iconSize,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: iconSize * 0.52,
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(context, 0.035)),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: titleColor ?? scheme.onSurface,
+                    ),
+                  ),
+                ),
+                if (trailing != null) trailing,
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sectionLabel(String text) => Padding(
+    padding: EdgeInsets.fromLTRB(
+      Responsive.wPct(context, 0.05),
+      Responsive.hPct(context, 0.025),
+      Responsive.wPct(context, 0.05),
+      Responsive.hPct(context, 0.008),
+    ),
+    child: Text(
+      text.toUpperCase(),
+      style: TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.bold,
+        letterSpacing: 1.2,
+        color: Theme.of(context).colorScheme.primary,
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final avatarRadius = Responsive.wPct(
+      context,
+      0.13,
+    ).clamp(48.0, 64.0).toDouble();
+    final avatarUrl = _hasAvatar
+        ? '${ApiClient().avatarUrl(_me)}?v=$_avatarVersion'
+        : null;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Settings'),
+        actions: [
+          // Theme toggle in the top corner — no Appearance section.
+          ValueListenableBuilder<ThemeSettings>(
+            valueListenable: widget.themeController,
+            builder: (context, settings, _) {
+              final isDark = Theme.of(context).brightness == Brightness.dark;
+              return IconButton(
+                icon: Icon(
+                  isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+                ),
+                tooltip: isDark ? 'Light mode' : 'Dark mode',
+                onPressed: () => widget.themeController.setMode(
+                  isDark ? AppThemeMode.light : AppThemeMode.dark,
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+      body: ResponsiveCenter(
+        maxWidth: 720,
+        padding: 0,
+        child: ListView(
+          children: [
+            // Big profile header: photo (tap to change), name + pen,
+            // username. The photo and name live on the server — every
+            // user sees them.
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                Responsive.horizontalPadding(context),
+                Responsive.hPct(context, 0.015),
+                Responsive.horizontalPadding(context),
+                Responsive.hPct(context, 0.01),
+              ),
+              child: Card(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    vertical: Responsive.hPct(context, 0.032),
+                  ),
+                  child: Column(
+                    children: [
+                      Stack(
+                        alignment: Alignment.bottomRight,
+                        children: [
+                          GestureDetector(
+                            onTap: _uploadingAvatar ? null : _changeAvatar,
+                            child: _uploadingAvatar
+                                ? CircleAvatar(
+                                    radius: avatarRadius,
+                                    child: const CircularProgressIndicator(),
+                                  )
+                                : UserAvatar(
+                                    name: _displayName.isEmpty
+                                        ? _me
+                                        : _displayName,
+                                    color: scheme.primary,
+                                    radius: avatarRadius,
+                                    imageUrl: avatarUrl,
+                                  ),
+                          ),
+                          Container(
+                            decoration: BoxDecoration(
+                              color: scheme.primary,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: scheme.surface,
+                                width: 2,
+                              ),
+                            ),
+                            padding: const EdgeInsets.all(6),
+                            child: Icon(
+                              Icons.camera_alt_rounded,
+                              size: 16,
+                              color: scheme.onPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      SizedBox(height: Responsive.hPct(context, 0.012)),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              _displayName.isEmpty ? _me : _displayName,
+                              style: Theme.of(context).textTheme.titleLarge
+                                  ?.copyWith(fontWeight: FontWeight.bold),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.edit_rounded, size: 18),
+                            tooltip: 'Change display name',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 36,
+                              minHeight: 36,
+                            ),
+                            onPressed: _editDisplayName,
+                          ),
+                        ],
+                      ),
+                      Text(
+                        '@$_me',
+                        style: TextStyle(
+                          color: scheme.onSurfaceVariant,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            _sectionLabel('Account'),
+            _row(
+              index: 0,
+              icon: Icons.account_circle_rounded,
+              title: 'Profile',
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const ProfileScreen()),
+              ),
+            ),
+            _row(
+              index: 1,
+              icon: Icons.logout_rounded,
+              title: 'Log out',
+              titleColor: scheme.error,
+              onTap: widget.onLogout,
+            ),
+            _sectionLabel('Chat'),
+            _row(
+              index: 2,
+              icon: Icons.lock_rounded,
+              title: 'App lock',
+              trailing: Switch(value: _appLock, onChanged: _onAppLockToggle),
+            ),
+            if (_appLock)
+              _row(
+                index: 3,
+                icon: Icons.timer_rounded,
+                title: 'Lock after',
+                trailing: Text(
+                  AppLockService.delayLabel(
+                    AppLockService.instance.lockDelaySeconds,
+                  ),
+                ),
+                onTap: _pickLockDelay,
+              ),
+            if (_appLock)
+              _row(
+                index: 4,
+                icon: Icons.password_rounded,
+                title: 'Change app-lock password',
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: _changeAppLockPassword,
+              ),
+            _row(
+              index: 5,
+              icon: Icons.done_all_rounded,
+              title: 'Read receipts',
+              trailing: Switch(
+                value: _readReceipts,
+                onChanged: (v) => setState(() => _readReceipts = v),
+              ),
+            ),
+            _sectionLabel('About'),
+            _row(
+              index: 6,
+              icon: Icons.info_rounded,
+              title: 'burak',
+              trailing: const Text('1.0.2'),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.03)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Staggered entrance: each row fades in and slides up a little,
+/// one after another (index * 60 ms), 300 ms each. One controller
+/// per row, disposed with the row.
+class _Entrance extends StatefulWidget {
+  const _Entrance({required this.index, required this.child});
+  final int index;
+  final Widget child;
+
+  @override
+  State<_Entrance> createState() => _EntranceState();
+}
+
+class _EntranceState extends State<_Entrance>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 300),
+  );
+  late final Animation<double> _opacity = CurvedAnimation(
+    parent: _ctrl,
+    curve: Curves.easeOut,
+  );
+  late final Animation<Offset> _slide = Tween<Offset>(
+    begin: const Offset(0, 0.15),
+    end: Offset.zero,
+  ).animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeOut));
+
+  @override
+  void initState() {
+    super.initState();
+    Future.delayed(Duration(milliseconds: widget.index * 60), () {
+      if (mounted) _ctrl.forward();
+    });
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _opacity,
+      child: SlideTransition(position: _slide, child: widget.child),
+    );
+  }
+}

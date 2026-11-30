@@ -1,0 +1,524 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/models.dart';
+import '../services/api_client.dart';
+import '../services/auth_service.dart';
+import '../services/call_service.dart';
+import '../services/chat_service.dart';
+import '../widgets/common.dart';
+import '../widgets/responsive.dart';
+import 'calls_screen.dart';
+import 'chat_screen.dart';
+import 'qr_view_screen.dart';
+
+/// Profile — view-first, Signal-style.
+///
+/// Own profile (no username passed): the QR code sits open at the top
+/// — no profile picture here, the picture already lives on Home/chat —
+/// then the display name and @username, then Name and About as plain
+/// rows with a pen icon to edit. Nothing is an input on the page
+/// itself; tapping a pen opens an edit dialog (input with the same
+/// light outline border as the buttons), never an open editor.
+/// Removed on purpose: Safety-number chip (Phase 3, not needed here),
+/// the separate Username card (the @username is already under the
+/// name), Log out and the App card (both live in Settings).
+///
+/// Visitor profile (username passed): the same page for someone else —
+/// their QR, name and @username, and Message + Call buttons instead of
+/// pen icons. Message opens a 1:1 chat; calls are WebRTC in Phase 3,
+/// so the Call button honestly says so, like the chat screen does.
+/// The server profile has no bio field, so About is hidden for
+/// visitors. Open it by tapping a chat header avatar.
+class ProfileScreen extends StatefulWidget {
+  const ProfileScreen({super.key, this.username});
+  final String? username;
+
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  static const _displayNameKey = 'display_name_v1';
+  static const _bioKey = 'profile_bio_v1';
+  String _displayName = '';
+  String _bio = '';
+  bool _loading = false;
+
+  String get _ownUsername => AuthService.instance.username ?? '';
+  String get _username => widget.username == null || widget.username!.isEmpty
+      ? _ownUsername
+      : widget.username!;
+  bool get _isMine => _username == _ownUsername;
+
+  /// QR payload: `buraq://user/<username>` — a real resolvable
+  /// identifier inside the app. Scanning it identifies the user:
+  /// parse the username after `buraq://user/` (see
+  /// `parseBuraqUserLink` in qr_view_screen.dart), then confirm the
+  /// account exists via GET /users/:username/profile and open their
+  /// ProfileScreen. The old payload was
+  /// `https://buraq-server-dbik.onrender.com/invite/<username>` —
+  /// NOT resolvable: the server has no /invite route (it 404s), so
+  /// a scanned QR led nowhere. Do not put the https invite URL back
+  /// until a real web /invite/<username> page exists.
+  String get _qrData => 'buraq://user/$_username';
+
+  @override
+  void initState() {
+    super.initState();
+    _displayName = _username;
+    if (_isMine) {
+      _loadOwnProfile();
+    } else {
+      _loadVisitorProfile();
+    }
+  }
+
+  Future<void> _loadOwnProfile() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedName = prefs.getString(_displayNameKey);
+    final savedBio = prefs.getString(_bioKey);
+    if (!mounted) return;
+    setState(() {
+      if (savedName != null && savedName.trim().isNotEmpty) {
+        _displayName = savedName;
+      }
+      if (savedBio != null) _bio = savedBio;
+    });
+    // Server is the source of truth for the name everyone else
+    // sees — refresh the local cache from it, so a name changed on
+    // another device (or the one saved here) shows up everywhere
+    // this phone displays it. Local cache stays the fallback.
+    try {
+      final data = await ApiClient().getProfile(_username);
+      final remote = data['display_name'] as String?;
+      if (remote != null && remote.trim().isNotEmpty) {
+        await prefs.setString(_displayNameKey, remote);
+        if (mounted) setState(() => _displayName = remote);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _loadVisitorProfile() async {
+    setState(() => _loading = true);
+    try {
+      final data = await ApiClient().getProfile(_username);
+      if (!mounted) return;
+      final remote = data['display_name'] as String?;
+      setState(() {
+        if (remote != null && remote.trim().isNotEmpty) {
+          _displayName = remote;
+        }
+      });
+    } catch (_) {
+      // Offline or unknown user — the username itself is the name.
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  /// Edit dialog input — the same light outline border the outlined
+  /// buttons have, primary ring on focus.
+  InputDecoration _editDecoration(BuildContext context, String hint) {
+    final scheme = Theme.of(context).colorScheme;
+    OutlineInputBorder border(Color color, [double width = 1]) =>
+        OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: color, width: width),
+        );
+    return InputDecoration(
+      hintText: hint,
+      border: border(scheme.outlineVariant),
+      enabledBorder: border(scheme.outlineVariant),
+      focusedBorder: border(scheme.primary, 1.5),
+    );
+  }
+
+  Future<String?> _askEdit(
+    BuildContext context, {
+    required String title,
+    required String initial,
+    required String hint,
+    int maxLength = 32,
+    int maxLines = 1,
+  }) async {
+    final ctrl = TextEditingController(text: initial);
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: maxLength,
+          maxLines: maxLines,
+          decoration: _editDecoration(ctx, hint),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    return result;
+  }
+
+  Future<void> _editName() async {
+    final result = await _askEdit(
+      context,
+      title: 'Display name',
+      initial: _displayName,
+      hint: 'Your name',
+      maxLength: 32,
+    );
+    if (result == null || result.isEmpty || !mounted) return;
+    // Server first (everyone sees it), local-only fallback when the
+    // server is unreachable — said plainly in the snack.
+    var synced = false;
+    final token = AuthService.instance.token;
+    if (token != null) {
+      try {
+        final saved = await ApiClient().setDisplayName(token, result);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_displayNameKey, saved);
+        if (mounted) setState(() => _displayName = saved);
+        synced = true;
+      } on ApiException catch (_) {
+        synced = false;
+      }
+    }
+    if (!synced) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_displayNameKey, result);
+      if (mounted) setState(() => _displayName = result);
+    }
+    if (mounted) {
+      showInfoSnack(
+        context,
+        synced
+            ? 'Display name updated.'
+            : 'Saved on this phone only (server unreachable).',
+      );
+    }
+  }
+
+  /// Username change: server-enforced rule (4-32 chars, lowercase
+  /// letters/digits/dot/underscore, must start with a letter — same
+  /// as registration). The token stays valid (it carries the user
+  /// id); the stored identity and the live socket follow the new
+  /// name. Old invite links stop working.
+  Future<void> _editUsername() async {
+    final result = await _askEdit(
+      context,
+      title: 'Username',
+      initial: _username,
+      hint: 'lowercase, 4-32 characters',
+      maxLength: 32,
+    );
+    if (result == null || result.isEmpty || !mounted) return;
+    final name = result.trim().toLowerCase();
+    if (name.length < 4 || !RegExp(r'^[a-z][a-z0-9._]*$').hasMatch(name)) {
+      showInfoSnack(
+        context,
+        'Username must be 4-32 characters, start with a letter, '
+        'lowercase letters, digits, dot and underscore only.',
+      );
+      return;
+    }
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    final old = _username;
+    try {
+      final saved = await ApiClient().setUsername(token, name);
+      await AuthService.instance.updateUsername(saved);
+      ChatService.instance.updateUsername(saved);
+      final prefs = await SharedPreferences.getInstance();
+      // Display name was just the old username — follow the new one.
+      final savedName = prefs.getString(_displayNameKey);
+      if (savedName == null || savedName == old) {
+        await prefs.setString(_displayNameKey, saved);
+      }
+      if (!mounted) return;
+      setState(() {
+        if (_displayName == old) _displayName = saved;
+      });
+      showInfoSnack(
+        context,
+        'Username changed to @$saved. Your old invite link no longer works.',
+      );
+    } on ApiException catch (e) {
+      if (mounted) showInfoSnack(context, e.message);
+    }
+  }
+
+  /// Bio is local-only: the server profile has no bio field.
+  Future<void> _editBio() async {
+    final result = await _askEdit(
+      context,
+      title: 'About',
+      initial: _bio,
+      hint: 'Write something about yourself',
+      maxLength: 140,
+      maxLines: 3,
+    );
+    if (result == null || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_bioKey, result);
+    if (mounted) setState(() => _bio = result);
+    if (mounted) showInfoSnack(context, 'Bio updated.');
+  }
+
+  void _openChat() {
+    final chat = ChatItem(
+      id: 'live-$_username',
+      name: _displayName.isEmpty ? _username : _displayName,
+      username: _username,
+      lastMessage: '',
+      time: DateTime.now(),
+      avatarColor: Colors.teal,
+    );
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    );
+  }
+
+  void _copyLink() {
+    Clipboard.setData(ClipboardData(text: _qrData));
+    showInfoSnack(context, 'Invite code copied — buraq://user/$_username');
+  }
+
+  /// Audio call to this person (visitor profiles only).
+  Future<void> _startCall() async {
+    final ok = await CallService.instance.startCall(
+      peerUsername: _username,
+      peerDisplayName: _displayName.isEmpty ? _username : _displayName,
+      isVideo: false,
+    );
+    if (!ok) {
+      if (mounted) {
+        showInfoSnack(
+          context,
+          'Could not start the call. Check mic/camera permission.',
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const CallScreen()),
+    );
+  }
+
+  void _share() {
+    SharePlus.instance.share(
+      ShareParams(text: 'Chat with me on burak: $_qrData'),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final username = _username;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Profile')),
+      body: ResponsiveCenter(
+        maxWidth: 600,
+        child: ListView(
+          padding: EdgeInsets.symmetric(
+            vertical: Responsive.heightOf(context) * 0.02,
+          ),
+          children: [
+            Center(
+              child: Column(
+                children: [
+                  // QR open at the top, where the picture used to be.
+                  // Tap for the full-screen QR.
+                  GestureDetector(
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => QrViewScreen(username: username),
+                      ),
+                    ),
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: QrImageView(
+                        data: _qrData,
+                        version: QrVersions.auto,
+                        size: 200,
+                        backgroundColor: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _copyLink,
+                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        label: const Text('Copy link'),
+                      ),
+                      const SizedBox(width: 12),
+                      OutlinedButton.icon(
+                        onPressed: _share,
+                        icon: const Icon(Icons.share_rounded, size: 18),
+                        label: const Text('Share'),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: Responsive.heightOf(context) * 0.02),
+                  _loading
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                _displayName.isEmpty ? username : _displayName,
+                                style: Theme.of(
+                                  context,
+                                ).textTheme.headlineSmall,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            // Pen next to the display name (own
+                            // profile only): edit dialog -> server
+                            // POST /users/me/display-name + local
+                            // cache refresh, so the new name shows
+                            // in Home, chat headers, groups, stories.
+                            if (_isMine) ...[
+                              const SizedBox(width: 2),
+                              InkWell(
+                                onTap: _editName,
+                                borderRadius: BorderRadius.circular(12),
+                                child: Padding(
+                                  padding: const EdgeInsets.all(4),
+                                  child: Icon(
+                                    Icons.edit_outlined,
+                                    size: 16,
+                                    color: scheme.onSurfaceVariant.withValues(
+                                      alpha: 0.7,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '@$username',
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                      if (_isMine) ...[
+                        const SizedBox(width: 2),
+                        InkWell(
+                          onTap: _editUsername,
+                          borderRadius: BorderRadius.circular(12),
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.edit_outlined,
+                              size: 14,
+                              color: scheme.onSurfaceVariant.withValues(
+                                alpha: 0.7,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  if (!_isMine) ...[
+                    SizedBox(height: Responsive.heightOf(context) * 0.02),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _openChat,
+                          icon: const Icon(Icons.message_rounded, size: 18),
+                          label: const Text('Message'),
+                        ),
+                        const SizedBox(width: 12),
+                        OutlinedButton.icon(
+                          onPressed: _startCall,
+                          icon: const Icon(Icons.call_rounded, size: 18),
+                          label: const Text('Call'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (_isMine) ...[
+              const SectionTitle('Name'),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _displayName.isEmpty ? username : _displayName,
+                      style: const TextStyle(fontSize: 17),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.edit_outlined, size: 20),
+                    tooltip: 'Edit name',
+                    onPressed: _editName,
+                  ),
+                ],
+              ),
+              const SectionTitle('About'),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: _bio.isEmpty
+                        ? Text(
+                            'Add a bio',
+                            style: TextStyle(
+                              color: scheme.onSurfaceVariant,
+                              fontSize: 16,
+                            ),
+                          )
+                        : Text(_bio, style: const TextStyle(fontSize: 16)),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.edit_outlined, size: 20),
+                    tooltip: 'Edit bio',
+                    onPressed: _editBio,
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

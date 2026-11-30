@@ -1,0 +1,228 @@
+// Location: lib/services/notification_service.dart
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:http/http.dart' as http;
+
+import '../config/api_config.dart';
+
+/// Local notifications for messages + incoming calls.
+///
+/// SOUND / DND — DELIBERATELY NOT OVERRIDDEN: both channels use the
+/// system default sound and importance only. When the phone is on
+/// Silent, Vibration or Do-Not-Disturb, Android itself silences or
+/// hides these notifications — the app never forces sound, vibration
+/// or a bypass. Volume keys and DND keep working exactly as the user
+/// set them. (Full-screen incoming-call UI is still shown because
+/// Android treats an incoming call as an interruption the user asked
+/// for by enabling calls — it still obeys DND's "calls from anyone /
+/// starred contacts" rule via the channel, not by the app.)
+///
+/// HONEST LIMIT — CLOSED APP: when the app is fully closed (swiped
+/// away / killed), no Dart code runs, so no local notification can
+/// fire. True closed-app push needs Firebase Cloud Messaging:
+///   1. The user creates a free Firebase project, adds the Android
+///      app, and puts google-services.json in android/app/.
+///   2. The coordinator adds `firebase_core` + `firebase_messaging`
+///      to pubspec.yaml and initialises Firebase in main.dart.
+///   3. main.dart passes the FCM token to [registerFcmToken] below.
+///   4. The server stores it (POST /users/me/fcm-token, delivery.rs)
+///      and sends via FCM — see [FcmSend] in delivery.rs: it is a
+///      STUB that does nothing until FCM credentials env vars are
+///      set on the server. Until all four steps are done, a message
+///      or call to a fully-closed app will NOT notify — it will be
+///      delivered the next time the app opens. That is stated here
+///      so nobody ships this believing push "just works".
+///
+/// What DOES work now: app in foreground or background (not killed)
+/// — incoming messages notify fast, and an incoming call shows a
+/// full-screen incoming UI + a persistent, ongoing notification
+/// that cannot be swiped away until the call is answered, declined
+/// or times out (30 s, CallService).
+class NotificationService {
+  NotificationService._();
+  static final NotificationService instance = NotificationService._();
+
+  static const _messagesChannelId = 'buraq_messages';
+  static const _callsChannelId = 'buraq_calls';
+  static const _messageNotificationId = 1001;
+  static const _callNotificationId = 1002;
+
+  final FlutterLocalNotificationsPlugin _plugin =
+      FlutterLocalNotificationsPlugin();
+
+  bool _ready = false;
+
+  /// True while the app is in the foreground. main.dart sets this
+  /// from didChangeAppLifecycleState (see the coordinator patch in
+  /// the Phase 1 report). Home only shows a message notification
+  /// when this is false — no buzz while the user is already looking
+  /// at the chat.
+  static bool isAppInForeground = true;
+
+  /// Tapped notification payloads (`incoming_call:<username>` /
+  /// `message:<chatId>`). main.dart sets this so a tap on a
+  /// backgrounded call notification opens the call screen.
+  /// Null = no handler wired yet (tap just opens the app).
+  void Function(String payload)? onNotificationTap;
+
+  Future<void> init() async {
+    if (_ready || kIsWeb) return;
+    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    const settings = InitializationSettings(android: androidInit);
+    try {
+      // flutter_local_notifications 22+: all positional params became
+      // named — initialize(settings: ...), show(id:/title:/body:/
+      // notificationDetails:/payload:), cancel(id: ...).
+      await _plugin.initialize(
+        settings: settings,
+        onDidReceiveNotificationResponse: (response) {
+          final payload = response.payload;
+          if (payload != null && payload.isNotEmpty) {
+            onNotificationTap?.call(payload);
+          }
+        },
+      );
+      // Android 13+: ask once. If the user says no, notifications
+      // simply never appear — messaging still works in-app.
+      try {
+        await _plugin
+            .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin
+            >()
+            ?.requestNotificationsPermission();
+      } catch (_) {}
+      // Android 14+: full-screen intent needs its own permission.
+      // If denied, the call still shows as a high-priority heads-up
+      // notification instead of full-screen.
+      try {
+        await _plugin
+            .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin
+            >()
+            ?.requestFullScreenIntentPermission();
+      } catch (_) {}
+      _ready = true;
+    } catch (_) {
+      _ready = false;
+    }
+  }
+
+  AndroidNotificationDetails get _messageDetails =>
+      const AndroidNotificationDetails(
+        _messagesChannelId,
+        'Messages',
+        channelDescription: 'New chat messages',
+        importance: Importance.high,
+        priority: Priority.high,
+        // No custom sound / vibration pattern: the system default
+        // applies, so Silent / Vibration / DND are respected.
+        category: AndroidNotificationCategory.message,
+        visibility: NotificationVisibility.private,
+      );
+
+  AndroidNotificationDetails get _callDetails =>
+      const AndroidNotificationDetails(
+        _callsChannelId,
+        'Incoming calls',
+        channelDescription: 'Incoming voice and video calls',
+        importance: Importance.max,
+        priority: Priority.max,
+        // Ongoing + full-screen: cannot be swiped away, opens the
+        // incoming-call UI even from the lock screen / background.
+        // Sound still follows the system (no custom sound set).
+        ongoing: true,
+        fullScreenIntent: true,
+        category: AndroidNotificationCategory.call,
+        visibility: NotificationVisibility.public,
+      );
+
+  /// Fast background message notification. Shows the sender + a
+  /// short preview (never the full E2EE payload — the preview is
+  /// what the app already displays in the chat list).
+  Future<void> showMessage({
+    required String senderName,
+    required String preview,
+    required String chatId,
+  }) async {
+    if (!_ready) return;
+    try {
+      await _plugin.show(
+        id: _messageNotificationId,
+        title: senderName,
+        body: preview,
+        notificationDetails: NotificationDetails(android: _messageDetails),
+        payload: 'message:$chatId',
+      );
+    } catch (_) {}
+  }
+
+  /// Incoming call: persistent full-screen notification. Stays up
+  /// until [cancelCall] is called (accept / decline / timeout /
+  /// hangup) — it does not disappear on its own.
+  Future<void> showIncomingCall({
+    required String callerName,
+    required String callerUsername,
+    required bool isVideo,
+  }) async {
+    if (!_ready) return;
+    try {
+      await _plugin.show(
+        id: _callNotificationId,
+        title: 'Incoming ${isVideo ? 'video' : 'voice'} call',
+        body: '$callerName is calling…',
+        notificationDetails: NotificationDetails(android: _callDetails),
+        payload: 'incoming_call:$callerUsername',
+      );
+    } catch (_) {}
+  }
+
+  Future<void> cancelCall() async {
+    if (!_ready) return;
+    try {
+      await _plugin.cancel(id: _callNotificationId);
+    } catch (_) {}
+  }
+
+  Future<void> cancelMessage() async {
+    if (!_ready) return;
+    try {
+      await _plugin.cancel(id: _messageNotificationId);
+    } catch (_) {}
+  }
+
+  Future<void> cancelAll() async {
+    if (!_ready) return;
+    try {
+      await _plugin.cancelAll();
+    } catch (_) {}
+  }
+
+  /// Register this device's FCM token with the server so it can push
+  /// to a closed app (see the honest-limit note at the top of this
+  /// file). The token itself comes from `firebase_messaging` in
+  /// main.dart — this file deliberately does NOT import Firebase,
+  /// so local notifications keep working before Firebase is set up.
+  /// A 404 means the server deploy predates the /users/me/fcm-token
+  /// route (delivery.rs patch) — harmless, token is just not stored.
+  Future<bool> registerFcmToken(String token, String fcmToken) async {
+    if (fcmToken.isEmpty) return false;
+    try {
+      final res = await http
+          .post(
+            Uri.parse('${ApiConfig.baseUrl}/users/me/fcm-token'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode({'fcm_token': fcmToken}),
+          )
+          .timeout(const Duration(seconds: 15));
+      return res.statusCode >= 200 && res.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+}
