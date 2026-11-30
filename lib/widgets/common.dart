@@ -4,7 +4,17 @@ import 'responsive.dart';
 
 /// Shared lightweight widgets: avatar, empty state, section title.
 /// No package, no heavy animation — plain Material 3.
-class UserAvatar extends StatelessWidget {
+///
+/// Shared avatar: photo when it loads, initial letter otherwise.
+///
+/// BUG FIX (v1.1.13): this used to be a StatelessWidget that dropped
+/// the initial-letter child whenever [imageUrl] was non-null — even
+/// when the photo 404'd (the normal case: most users have no photo).
+/// The result was a bare coloured disc with no letter — in a voice
+/// bubble, whose own colour IS the avatar colour, the disc vanished
+/// into the bubble and only the little mic badge was visible. Now
+/// the load failure is tracked in state and the letter comes back.
+class UserAvatar extends StatefulWidget {
   const UserAvatar(
       {super.key,
       required this.name,
@@ -21,28 +31,46 @@ class UserAvatar extends StatelessWidget {
   final String? imageUrl;
 
   @override
+  State<UserAvatar> createState() => _UserAvatarState();
+}
+
+class _UserAvatarState extends State<UserAvatar> {
+  bool _imageFailed = false;
+
+  @override
+  void didUpdateWidget(UserAvatar old) {
+    super.didUpdateWidget(old);
+    // A different photo URL gets a fresh load attempt.
+    if (old.imageUrl != widget.imageUrl) _imageFailed = false;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final initial = name.isEmpty ? '?' : name[0].toUpperCase();
+    final initial = widget.name.isEmpty ? '?' : widget.name[0].toUpperCase();
+    final showImage = widget.imageUrl != null && !_imageFailed;
     return Stack(
       children: [
         CircleAvatar(
-          radius: radius,
-          backgroundColor: color,
+          radius: widget.radius,
+          backgroundColor: widget.color,
           // Luminance-based letter colour: white on dark avatars,
           // black on light ones — never washed out either way.
           backgroundImage:
-              imageUrl != null ? NetworkImage(imageUrl!) : null,
-          onBackgroundImageError:
-              imageUrl != null ? (_, __) {} : null,
-          child: imageUrl == null
-              ? Text(initial,
-                  style: TextStyle(
-                      color: ThemeController.onColor(color),
-                      fontWeight: FontWeight.bold,
-                      fontSize: radius * 0.8))
+              showImage ? NetworkImage(widget.imageUrl!) : null,
+          onBackgroundImageError: showImage
+              ? (_, __) {
+                  if (mounted) setState(() => _imageFailed = true);
+                }
               : null,
+          child: showImage
+              ? null
+              : Text(initial,
+                  style: TextStyle(
+                      color: ThemeController.onColor(widget.color),
+                      fontWeight: FontWeight.bold,
+                      fontSize: widget.radius * 0.8)),
         ),
-        if (online)
+        if (widget.online)
           Positioned(
             right: 0,
             bottom: 0,

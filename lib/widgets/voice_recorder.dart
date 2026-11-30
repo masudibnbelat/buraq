@@ -508,38 +508,17 @@ class _VoiceBubbleState extends State<VoiceBubble> {
       mainAxisSize: MainAxisSize.max,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        // Sender avatar with the mic badge (WhatsApp shows the same).
-        Stack(
-          clipBehavior: Clip.none,
-          children: [
-            UserAvatar(
-              name: widget.avatarName,
-              color: widget.avatarColor,
-              radius: 20,
-              imageUrl: widget.avatarUrl,
-            ),
-            Positioned(
-              right: -2,
-              bottom: -2,
-              child: Container(
-                width: 16,
-                height: 16,
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest,
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: scheme.surfaceContainerHighest,
-                    width: 1,
-                  ),
-                ),
-                child: Icon(
-                  Icons.mic_rounded,
-                  size: 10,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          ],
+        // Sender avatar on the left: the profile photo when there
+        // is one, otherwise the initial letter (UserAvatar falls
+        // back to the letter when the photo 404s). The old mic
+        // badge is gone: it was the only thing visible when the
+        // photo failed to load, and the user read it as the avatar
+        // itself missing.
+        UserAvatar(
+          name: widget.avatarName,
+          color: widget.avatarColor,
+          radius: 20,
+          imageUrl: widget.avatarUrl,
         ),
         const SizedBox(width: 4),
         IconButton(

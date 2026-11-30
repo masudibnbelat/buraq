@@ -36,18 +36,18 @@ final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 // (token in shared_preferences) so reopening the app opens the same
 // account — that is a saved login, NOT an automatic account.
 //
-// STARTUP (v1.1.7): the first frame must never wait on disk, network
-// or a permission dialog. runApp shows a loading screen immediately;
-// Auth / Notification / AppLock init + theme load run concurrently
-// afterwards and only then swap in the real app.
+// STARTUP (v1.1.11): the first frame must never wait on disk, network
+// or a permission dialog. runApp shows a dark branded loading screen
+// immediately; the fast SharedPreferences inits (Auth / AppLock /
+// theme) run concurrently and then swap in the real app.
+// NotificationService.init() is deliberately NOT awaited here — the
+// plugin call used to block the first real frame. It runs unawaited
+// after the real app mounts; a cold-start notification tap is still
+// never dropped (pending queue below + post-frame drain in
+// _SignalCloneAppState.initState).
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const _LoadingApp());
-  // Notifications first, and the tap handler right after — a tap
-  // that launches the app cold must not be dropped while the rest
-  // of init is still running (see the pending queue below).
-  await NotificationService.instance.init();
-  NotificationService.instance.onNotificationTap = handleNotificationTap;
   final themeController = ThemeController();
   await Future.wait([
     AuthService.instance.init(),
@@ -55,6 +55,16 @@ Future<void> main() async {
     themeController.load(),
   ]);
   runApp(SignalCloneApp(themeController: themeController));
+  // Notifications initialise AFTER the real app is up — the plugin
+  // call used to block the first real frame. A cold-start tap is
+  // still never dropped: the plugin delivers the launch tap when
+  // init registers its callback, and handleNotificationTap queues
+  // anything that arrives before the Navigator exists.
+  unawaited(
+    NotificationService.instance.init().then((_) {
+      NotificationService.instance.onNotificationTap = handleNotificationTap;
+    }),
+  );
 }
 
 /// A notification tap that arrived before the real app's Navigator
@@ -139,17 +149,49 @@ Future<ChatItem?> _chatForNotification(String chatId) async {
   );
 }
 
-/// The very first frame: a plain spinner. No init has run yet, so
-/// this must not read AuthService, the theme controller, or prefs.
+/// The very first frame: dark and branded, not a white void. No init
+/// has run yet, so this must not read AuthService, the theme
+/// controller, or prefs. White circle with a dark 'b' (same mark as
+/// the launcher icon) + the app's dark-theme blue spinner.
 class _LoadingApp extends StatelessWidget {
   const _LoadingApp();
 
   @override
   Widget build(BuildContext context) {
-    return const MaterialApp(
+    return MaterialApp(
       title: 'burak',
       debugShowCheckedModeBanner: false,
-      home: Scaffold(body: Center(child: CircularProgressIndicator())),
+      home: Scaffold(
+        backgroundColor: const Color(0xFF1B1B1B),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 96,
+                height: 96,
+                alignment: Alignment.center,
+                decoration: const BoxDecoration(
+                  color: Colors.white,
+                  shape: BoxShape.circle,
+                ),
+                child: const Text(
+                  'b',
+                  style: TextStyle(
+                    color: Color(0xFF1B1B1B),
+                    fontSize: 56,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 28),
+              const CircularProgressIndicator(
+                color: Color(0xFF6191F3),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

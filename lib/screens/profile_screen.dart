@@ -15,22 +15,21 @@ import 'calls_screen.dart';
 import 'chat_screen.dart';
 import 'qr_view_screen.dart';
 
-/// Profile — view-first, Signal-style.
+/// Profile — view-first, Signal-style. Layout, top to bottom:
+/// big circular picture (photo when the server has one, otherwise
+/// the initial letter), display name with a pen, @username, then
+/// (visitors only) round Message / Audio / Video buttons, then the
+/// QR code with Copy link + Share under it. Your own profile keeps
+/// the Name and About edit rows below that.
 ///
-/// Own profile (no username passed): the QR code sits open at the top
-/// — no profile picture here, the picture already lives on Home/chat —
-/// then the display name and @username, then Name and About as plain
-/// rows with a pen icon to edit. Nothing is an input on the page
-/// itself; tapping a pen opens an edit dialog (input with the same
-/// light outline border as the buttons), never an open editor.
-/// Removed on purpose: Safety-number chip (Phase 3, not needed here),
-/// the separate Username card (the @username is already under the
-/// name), Log out and the App card (both live in Settings).
+/// The pen on your own profile edits the server display name
+/// (everyone sees it); the pen on someone else's profile renames
+/// them on this phone only — the same local rename as the chat
+/// 3-dot menu, stored under the same prefs key. Removed on purpose:
+/// Safety-number chip (Phase 3, not needed here), the separate
+/// Username card (the @username is already under the name), Log out
+/// and the App card (both live in Settings).
 ///
-/// Visitor profile (username passed): the same page for someone else —
-/// their QR, name and @username, and Message + Call buttons instead of
-/// pen icons. Message opens a 1:1 chat; calls are WebRTC in Phase 3,
-/// so the Call button honestly says so, like the chat screen does.
 /// The server profile has no bio field, so About is hidden for
 /// visitors. Open it by tapping a chat header avatar.
 class ProfileScreen extends StatefulWidget {
@@ -47,6 +46,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
   String _displayName = '';
   String _bio = '';
   bool _loading = false;
+
+  /// Visitor-only local rename (same prefs key as the chat 3-dot
+  /// menu's rename). Null = no local rename: the server name shows.
+  String? _localDisplayName;
+
+  /// True when the server says this user has a profile photo.
+  /// The photo URL is only used then — otherwise the initial
+  /// letter shows (a 404 URL would load nothing).
+  bool _hasAvatar = false;
+
+  /// Name shown everywhere on this page: a local rename (visitor)
+  /// wins, otherwise the server display name, otherwise the username.
+  String get _shownName {
+    final n = _localDisplayName ?? _displayName;
+    return n.isEmpty ? _username : n;
+  }
 
   String get _ownUsername => AuthService.instance.username ?? '';
   String get _username => widget.username == null || widget.username!.isEmpty
@@ -99,16 +114,29 @@ class _ProfileScreenState extends State<ProfileScreen> {
         await prefs.setString(_displayNameKey, remote);
         if (mounted) setState(() => _displayName = remote);
       }
+      if (mounted) {
+        setState(() => _hasAvatar = data['has_avatar'] as bool? ?? false);
+      }
     } catch (_) {}
   }
 
   Future<void> _loadVisitorProfile() async {
     setState(() => _loading = true);
+    // A local rename (from the chat menu or this screen) wins over
+    // the server name — same rule as the chat header.
+    final prefs = await SharedPreferences.getInstance();
+    final local = prefs.getString(
+      '${ChatScreen.displayNameKeyPrefix}$_username',
+    );
+    if (mounted && local != null && local.isNotEmpty) {
+      setState(() => _localDisplayName = local);
+    }
     try {
       final data = await ApiClient().getProfile(_username);
       if (!mounted) return;
       final remote = data['display_name'] as String?;
       setState(() {
+        _hasAvatar = data['has_avatar'] as bool? ?? false;
         if (remote != null && remote.trim().isNotEmpty) {
           _displayName = remote;
         }
@@ -278,10 +306,59 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (mounted) showInfoSnack(context, 'Bio updated.');
   }
 
+  /// Rename this person on this phone only (visitor profiles).
+  /// Same dialog and same prefs key as the chat 3-dot menu's
+  /// rename, so a rename made here shows in the chat header and
+  /// Home, and vice versa. Reset restores the server name. The
+  /// server name is never touched — you cannot rename someone
+  /// else's account.
+  Future<void> _editLocalDisplayName() async {
+    final ctrl = TextEditingController(text: _shownName);
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Display name'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 32,
+          decoration: _editDecoration(ctx, _username).copyWith(
+            helperText: 'Only on this phone — @$_username stays the same.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''),
+            child: const Text('Reset'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (result == null || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    final key = '${ChatScreen.displayNameKeyPrefix}$_username';
+    if (result.isEmpty) {
+      await prefs.remove(key);
+      setState(() => _localDisplayName = null);
+    } else {
+      await prefs.setString(key, result);
+      setState(() => _localDisplayName = result);
+    }
+  }
+
   void _openChat() {
     final chat = ChatItem(
       id: 'live-$_username',
-      name: _displayName.isEmpty ? _username : _displayName,
+      name: _shownName,
       username: _username,
       lastMessage: '',
       time: DateTime.now(),
@@ -298,12 +375,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
     showInfoSnack(context, 'Invite code copied — buraq://user/$_username');
   }
 
-  /// Audio call to this person (visitor profiles only).
-  Future<void> _startCall() async {
+  /// Voice or video call to this person (visitor profiles only).
+  /// Same path as the chat screen's call buttons.
+  Future<void> _startCall({required bool isVideo}) async {
     final ok = await CallService.instance.startCall(
       peerUsername: _username,
-      peerDisplayName: _displayName.isEmpty ? _username : _displayName,
-      isVideo: false,
+      peerDisplayName: _shownName,
+      isVideo: isVideo,
     );
     if (!ok) {
       if (mounted) {
@@ -327,10 +405,45 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
+  /// One round action button with a label under it (visitor
+  /// profile): Message / Audio call / Video call.
+  Widget _actionButton({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final size = Responsive.wPct(context, 0.15).clamp(52.0, 64.0).toDouble();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        InkWell(
+          onTap: onTap,
+          customBorder: const CircleBorder(),
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              color: scheme.primaryContainer,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(icon, color: scheme.onPrimaryContainer, size: 26),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          label,
+          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final username = _username;
+    final avatarRadius = Responsive.avatarRadiusPct(context, 56);
     return Scaffold(
       appBar: AppBar(title: const Text('Profile')),
       body: ResponsiveCenter(
@@ -343,8 +456,115 @@ class _ProfileScreenState extends State<ProfileScreen> {
             Center(
               child: Column(
                 children: [
-                  // QR open at the top, where the picture used to be.
-                  // Tap for the full-screen QR.
+                  // Big profile picture: the photo when the server
+                  // has one, otherwise the initial letter — the
+                  // same avatar as everywhere else (own = primary,
+                  // visitor = teal like the chat list).
+                  UserAvatar(
+                    name: _shownName,
+                    color: _isMine ? scheme.primary : Colors.teal,
+                    radius: avatarRadius,
+                    imageUrl: _hasAvatar
+                        ? ApiClient().avatarUrl(username)
+                        : null,
+                  ),
+                  const SizedBox(height: 12),
+                  // Display name + pen. Own profile edits the
+                  // server name; a visitor is renamed on this
+                  // phone only (local display name).
+                  _loading
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                _shownName,
+                                style: Theme.of(
+                                  context,
+                                ).textTheme.headlineSmall,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            InkWell(
+                              onTap: _isMine
+                                  ? _editName
+                                  : _editLocalDisplayName,
+                              borderRadius: BorderRadius.circular(12),
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
+                                child: Icon(
+                                  Icons.edit_outlined,
+                                  size: 16,
+                                  color: scheme.onSurfaceVariant.withValues(
+                                    alpha: 0.7,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '@$username',
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                      if (_isMine) ...[
+                        const SizedBox(width: 2),
+                        InkWell(
+                          onTap: _editUsername,
+                          borderRadius: BorderRadius.circular(12),
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.edit_outlined,
+                              size: 14,
+                              color: scheme.onSurfaceVariant.withValues(
+                                alpha: 0.7,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  // Message / Audio / Video — visitor profiles only.
+                  if (!_isMine) ...[
+                    SizedBox(height: Responsive.heightOf(context) * 0.02),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        _actionButton(
+                          icon: Icons.message_rounded,
+                          label: 'Message',
+                          onTap: _openChat,
+                        ),
+                        SizedBox(width: Responsive.widthOf(context) * 0.08),
+                        _actionButton(
+                          icon: Icons.call_rounded,
+                          label: 'Audio',
+                          onTap: () => _startCall(isVideo: false),
+                        ),
+                        SizedBox(width: Responsive.widthOf(context) * 0.08),
+                        _actionButton(
+                          icon: Icons.videocam_rounded,
+                          label: 'Video',
+                          onTap: () => _startCall(isVideo: true),
+                        ),
+                      ],
+                    ),
+                  ],
+                  SizedBox(height: Responsive.heightOf(context) * 0.025),
+                  // QR code, tap for the full-screen QR.
                   GestureDetector(
                     onTap: () => Navigator.push(
                       context,
@@ -383,96 +603,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                     ],
                   ),
-                  SizedBox(height: Responsive.heightOf(context) * 0.02),
-                  _loading
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(
-                              child: Text(
-                                _displayName.isEmpty ? username : _displayName,
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.headlineSmall,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            // Pen next to the display name (own
-                            // profile only): edit dialog -> server
-                            // POST /users/me/display-name + local
-                            // cache refresh, so the new name shows
-                            // in Home, chat headers, groups, stories.
-                            if (_isMine) ...[
-                              const SizedBox(width: 2),
-                              InkWell(
-                                onTap: _editName,
-                                borderRadius: BorderRadius.circular(12),
-                                child: Padding(
-                                  padding: const EdgeInsets.all(4),
-                                  child: Icon(
-                                    Icons.edit_outlined,
-                                    size: 16,
-                                    color: scheme.onSurfaceVariant.withValues(
-                                      alpha: 0.7,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        '@$username',
-                        style: TextStyle(color: scheme.onSurfaceVariant),
-                      ),
-                      if (_isMine) ...[
-                        const SizedBox(width: 2),
-                        InkWell(
-                          onTap: _editUsername,
-                          borderRadius: BorderRadius.circular(12),
-                          child: Padding(
-                            padding: const EdgeInsets.all(4),
-                            child: Icon(
-                              Icons.edit_outlined,
-                              size: 14,
-                              color: scheme.onSurfaceVariant.withValues(
-                                alpha: 0.7,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                  if (!_isMine) ...[
-                    SizedBox(height: Responsive.heightOf(context) * 0.02),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        FilledButton.icon(
-                          onPressed: _openChat,
-                          icon: const Icon(Icons.message_rounded, size: 18),
-                          label: const Text('Message'),
-                        ),
-                        const SizedBox(width: 12),
-                        OutlinedButton.icon(
-                          onPressed: _startCall,
-                          icon: const Icon(Icons.call_rounded, size: 18),
-                          label: const Text('Call'),
-                        ),
-                      ],
-                    ),
-                  ],
                 ],
               ),
             ),
