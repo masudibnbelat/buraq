@@ -3,7 +3,7 @@ import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
 import 'auth_screen.dart';
 
-/// Welcome — just the logo, "Welcome to the burak", one short
+/// Welcome — just the logo, "Welcome to Buraq", one short
 /// description and a Lets Go button. No feature cards any more
 /// (removed v1.0.3, user order).
 class WelcomeScreen extends StatelessWidget {
@@ -39,7 +39,7 @@ class WelcomeScreen extends StatelessWidget {
               ),
               SizedBox(height: Responsive.hPct(context, 0.03)),
               const Text(
-                'Welcome to the burak',
+                'Welcome to Buraq',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
               ),

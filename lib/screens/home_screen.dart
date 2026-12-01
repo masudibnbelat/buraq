@@ -51,9 +51,14 @@ class HomeScreen extends StatefulWidget {
     super.key,
     required this.themeController,
     required this.onLogout,
+    required this.onAccountGone,
   });
   final ThemeController themeController;
   final VoidCallback onLogout;
+
+  /// The server says the account is gone (v1.1.20) — forwarded to
+  /// Settings; the app clears only the dead session, never wipes.
+  final VoidCallback onAccountGone;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -83,6 +88,7 @@ class _HomeScreenState extends State<HomeScreen> {
       SettingsScreen(
         themeController: widget.themeController,
         onLogout: widget.onLogout,
+        onAccountGone: widget.onAccountGone,
       ),
     ];
   }
@@ -261,7 +267,7 @@ class _ChatListPageState extends State<ChatListPage> {
         title: Text('Update available · ${info.version}'),
         content: Text(
           info.notes.isEmpty
-              ? 'A new version of burak is out. Download and install it from inside the app — no manual download needed.'
+              ? 'A new version of Buraq is out. Download and install it from inside the app — no manual download needed.'
               : info.notes,
           maxLines: 6,
           overflow: TextOverflow.ellipsis,
@@ -921,7 +927,7 @@ class _ChatListPageState extends State<ChatListPage> {
                       children: [
                         Expanded(
                           child: Text(
-                            'burak',
+                            'Buraq',
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
                                   fontWeight: FontWeight.bold,

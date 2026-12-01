@@ -22,9 +22,16 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     required this.themeController,
     required this.onLogout,
+    required this.onAccountGone,
   });
   final ThemeController themeController;
   final VoidCallback onLogout;
+
+  /// Called when the server says my account no longer exists
+  /// (v1.1.20) — the app clears ONLY the dead session and shows
+  /// the register screen. Unlike onLogout this never wipes local
+  /// contacts/messages/notes.
+  final VoidCallback onAccountGone;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -33,7 +40,6 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   // App lock: the toggle opens the password flow.
   bool _appLock = AppLockService.instance.enabled;
-  bool _readReceipts = true;
 
   // My profile (server): display name everyone sees + avatar.
   String _displayName = '';
@@ -71,8 +77,61 @@ class _SettingsScreenState extends State<SettingsScreen> {
         if (name != null && name.isNotEmpty) _displayName = name;
         _hasAvatar = profile['has_avatar'] as bool? ?? false;
       });
+    } on ApiException catch (e) {
+      // The server says this username does not exist any more
+      // (v1.1.20: DB wiped, token still verifies) — say so honestly
+      // and send the user to register, instead of silently showing
+      // the local profile. Other failures (offline, waking up) keep
+      // the local values as before.
+      if (e.isAccountGone && mounted) await _handleAccountGone();
     } catch (_) {
       // Offline or server without profiles yet — keep local values.
+    }
+  }
+
+  /// The account behind this login no longer exists on the server
+  /// (v1.1.20) — e.g. a Render redeploy wiped the DB before the
+  /// backup env vars were set. Show a plain, non-dismissible
+  /// message and, on "Register again", clear ONLY the dead session
+  /// (clearSessionOnly — contacts/messages/notes stay) and go to
+  /// the register screen via widget.onAccountGone. Never show a
+  /// success message for a call the server rejected.
+  Future<void> _handleAccountGone() async {
+    if (!mounted) return;
+    final go = await showGeneralDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      barrierLabel: 'Account not found',
+      barrierColor: Colors.black54,
+      transitionDuration: const Duration(milliseconds: 280),
+      pageBuilder: (ctx, _, __) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Account not found'),
+        content: const Text(
+          'Your account no longer exists on the server. '
+          'Please register again.',
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Register again'),
+          ),
+        ],
+      ),
+      transitionBuilder: (ctx, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutBack,
+        );
+        return ScaleTransition(
+          scale: Tween<double>(begin: 0.85, end: 1.0).animate(curved),
+          child: FadeTransition(opacity: animation, child: child),
+        );
+      },
+    );
+    if (go == true) {
+      await AuthService.instance.clearSessionOnly();
+      widget.onAccountGone();
     }
   }
 
@@ -134,7 +193,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       setState(() => _hasAvatar = true);
       showInfoSnack(context, 'Profile photo updated.');
     } on ApiException catch (e) {
-      if (mounted) showInfoSnack(context, e.message);
+      if (!mounted) return;
+      // Never claim success for a ghost account (v1.1.20): the
+      // server 401s "unknown user" when the user row is gone, and
+      // the upload must not say "Profile photo updated."
+      if (e.isAccountGone) {
+        await _handleAccountGone();
+      } else {
+        showInfoSnack(context, e.message);
+      }
     } finally {
       if (mounted) setState(() => _uploadingAvatar = false);
     }
@@ -217,7 +284,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await prefs.setString('display_name_v1', saved);
       if (mounted) setState(() => _displayName = saved);
     } on ApiException catch (e) {
-      if (mounted) showInfoSnack(context, e.message);
+      if (!mounted) return;
+      if (e.isAccountGone) {
+        await _handleAccountGone();
+      } else {
+        showInfoSnack(context, e.message);
+      }
     }
   }
 
@@ -369,6 +441,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  /// One row inside a multi-row card: the same tinted icon tile +
+  /// title + trailing as [_row], but without its own Card — the
+  /// caller wraps several of these in one Card with dividers
+  /// between them. Only tappable when [onTap] is given.
+  Widget _cardRow({
+    required IconData icon,
+    required String title,
+    Widget? trailing,
+    VoidCallback? onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final iconSize = Responsive.wPct(
+      context,
+      0.13,
+    ).clamp(48.0, 56.0).toDouble();
+    final row = Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: Responsive.wPct(context, 0.04),
+        vertical: Responsive.hPct(context, 0.02),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: iconSize,
+            height: iconSize,
+            decoration: BoxDecoration(
+              color: scheme.primaryContainer,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Icon(
+              icon,
+              size: iconSize * 0.52,
+              color: scheme.onPrimaryContainer,
+            ),
+          ),
+          SizedBox(width: Responsive.wPct(context, 0.035)),
+          Expanded(
+            child: Text(
+              title,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+          if (trailing != null) trailing,
+        ],
+      ),
+    );
+    if (onTap == null) return row;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)),
+      child: row,
     );
   }
 
@@ -560,28 +690,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: _changeAppLockPassword,
               ),
-            _row(
-              index: 5,
-              icon: Icons.done_all_rounded,
-              title: 'Read receipts',
-              trailing: Switch(
-                value: _readReceipts,
-                onChanged: (v) => setState(() => _readReceipts = v),
-              ),
-            ),
             _sectionLabel('About'),
-            _row(
-              index: 6,
-              icon: Icons.info_rounded,
-              title: 'burak',
-              trailing: Text(_appVersion),
-            ),
-            _row(
-              index: 7,
-              icon: Icons.system_update_rounded,
-              title: 'Check for updates',
-              trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: () => showUpdateSheet(context),
+            // One card, two rows: app name + version on top,
+            // Check for updates below, split by a thin divider.
+            // Only the updates row is tappable — it opens the
+            // update sheet, exactly as before.
+            _Entrance(
+              index: 5,
+              child: Card(
+                margin: EdgeInsets.fromLTRB(
+                  Responsive.horizontalPadding(context),
+                  0,
+                  Responsive.horizontalPadding(context),
+                  Responsive.hPct(context, 0.012),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _cardRow(
+                      icon: Icons.info_rounded,
+                      title: 'Buraq',
+                      trailing: Text(_appVersion),
+                    ),
+                    Divider(
+                      height: 1,
+                      indent: Responsive.wPct(context, 0.04),
+                      endIndent: Responsive.wPct(context, 0.04),
+                      color: Theme.of(context).colorScheme.outlineVariant,
+                    ),
+                    _cardRow(
+                      icon: Icons.system_update_rounded,
+                      title: 'Check for updates',
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => showUpdateSheet(context),
+                    ),
+                  ],
+                ),
+              ),
             ),
             SizedBox(height: Responsive.hPct(context, 0.03)),
           ],

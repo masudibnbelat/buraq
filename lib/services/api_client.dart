@@ -22,6 +22,23 @@ class ApiException implements Exception {
   final String message;
   final ApiErrorKind kind;
 
+  /// True when the server says the account behind this token /
+  /// username no longer exists (v1.1.20): the DB was wiped (Render
+  /// redeploy) but the token still verifies, so authed calls answer
+  /// 401 "unknown user — log in again" and the public profile
+  /// answers 404 "no such username". The app must never pretend
+  /// such a call worked — it must say the account is gone and send
+  /// the user to register instead.
+  bool get isAccountGone {
+    if (kind == ApiErrorKind.unauthorized) {
+      return message.contains('unknown user');
+    }
+    if (kind == ApiErrorKind.notFound) {
+      return message.contains('no such username');
+    }
+    return false;
+  }
+
   @override
   String toString() => message;
 }

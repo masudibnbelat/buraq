@@ -609,7 +609,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   void _share() {
     SharePlus.instance.share(
-      ShareParams(text: 'Chat with me on burak: $_qrData'),
+      ShareParams(text: 'Chat with me on Buraq: $_qrData'),
     );
   }
 

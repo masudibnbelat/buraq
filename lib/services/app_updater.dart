@@ -27,7 +27,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///      still works with no API at all.
 ///   3. Download it with a progress bar, then open it in the
 ///      system installer. Android asks once to allow "Install
-///      unknown apps" for burak (system rule for sideloaded apps);
+///      unknown apps" for Buraq (system rule for sideloaded apps);
 ///      after that the update installs over the current app and all
 ///      chats, login and settings stay as they are.
 ///
@@ -89,7 +89,7 @@ class AppUpdater {
   /// v1.1.5, assets named signal-flutter-frontend-<tag>-<abi>.apk.
   static const githubRepo = 'masudibnbelat/buraq';
 
-  static const _apkName = 'burak-update.apk';
+  static const _apkName = 'buraq-update.apk';
 
   /// Last auto-check epoch ms — auto-checks run at most once per
   /// 24h (manual checks ignore this key).
@@ -167,10 +167,8 @@ class AppUpdater {
         Uri.parse('https://github.com/$githubRepo/releases/latest'),
       );
       req.followRedirects = false;
-      req.headers['User-Agent'] = 'burak-app';
-      final res = await client
-          .send(req)
-          .timeout(const Duration(seconds: 15));
+      req.headers['User-Agent'] = 'buraq-app';
+      final res = await client.send(req).timeout(const Duration(seconds: 15));
       // Drain the (empty) body so the connection can be reused.
       await res.stream.drain();
       if (res.statusCode == 404) {
@@ -207,7 +205,7 @@ class AppUpdater {
             ),
             headers: {
               'Accept': 'application/vnd.github+json',
-              'User-Agent': 'burak-app',
+              'User-Agent': 'buraq-app',
             },
           )
           .timeout(const Duration(seconds: 15));
@@ -225,7 +223,7 @@ class AppUpdater {
               version: version,
               notes: (data['body'] as String? ?? '').trim(),
               downloadUrl: url,
-              fileName: asset['name'] as String? ?? 'burak-update.apk',
+              fileName: asset['name'] as String? ?? 'buraq-update.apk',
               sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
             );
           }
@@ -266,12 +264,10 @@ class AppUpdater {
     final cachedJson = prefs.getString('updater_release_json');
     final res = await http
         .get(
-          Uri.parse(
-            'https://api.github.com/repos/$githubRepo/releases/latest',
-          ),
+          Uri.parse('https://api.github.com/repos/$githubRepo/releases/latest'),
           headers: {
             'Accept': 'application/vnd.github+json',
-            'User-Agent': 'burak-app',
+            'User-Agent': 'buraq-app',
             if (etag != null) 'If-None-Match': etag,
           },
         )
@@ -317,7 +313,7 @@ class AppUpdater {
       version: version,
       notes: (data['body'] as String? ?? '').trim(),
       downloadUrl: asset['browser_download_url'] as String? ?? '',
-      fileName: asset['name'] as String? ?? 'burak-update.apk',
+      fileName: asset['name'] as String? ?? 'buraq-update.apk',
       sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
     );
   }
@@ -364,9 +360,7 @@ class AppUpdater {
       final file = File(path);
       if (await file.exists()) await file.delete();
       final req = http.Request('GET', Uri.parse(info.downloadUrl));
-      final res = await client
-          .send(req)
-          .timeout(const Duration(minutes: 10));
+      final res = await client.send(req).timeout(const Duration(minutes: 10));
       if (res.statusCode != 200) return null;
       final total = res.contentLength ?? info.sizeBytes;
       var received = 0;
@@ -390,7 +384,7 @@ class AppUpdater {
 
   /// Opens the downloaded APK in the system installer. Returns true
   /// when the installer opened. Android asks once to allow
-  /// "Install unknown apps" for burak; the update then installs
+  /// "Install unknown apps" for Buraq; the update then installs
   /// over the current app.
   ///
   /// Implemented with a tiny MethodChannel to MainActivity (see
@@ -404,10 +398,9 @@ class AppUpdater {
 
   Future<bool> installApk(String path) async {
     try {
-      final ok = await _installChannel.invokeMethod<bool>(
-        'installApk',
-        {'path': path},
-      );
+      final ok = await _installChannel.invokeMethod<bool>('installApk', {
+        'path': path,
+      });
       return ok ?? false;
     } catch (_) {
       return false;
@@ -454,10 +447,8 @@ class AppUpdater {
   /// [latest] is strictly newer than [current]. Build numbers
   /// (+6) are ignored — the tag core is what matters.
   static bool _isNewer(String latest, String current) {
-    List<int> parts(String v) => v
-        .split('.')
-        .map((e) => int.tryParse(e.trim()) ?? 0)
-        .toList();
+    List<int> parts(String v) =>
+        v.split('.').map((e) => int.tryParse(e.trim()) ?? 0).toList();
     final a = parts(latest);
     final b = parts(current);
     for (var i = 0; i < 3; i++) {

@@ -375,7 +375,7 @@ class _ShareScreenState extends State<ShareScreen> {
                                 child: OutlinedButton.icon(
                                   onPressed: () => Share.share(
                                     _service.session!.link,
-                                    subject: 'burak screen share',
+                                    subject: 'Buraq screen share',
                                   ),
                                   icon: const Icon(Icons.share, size: 18),
                                   label: const Text('Share…'),

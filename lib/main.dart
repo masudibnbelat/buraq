@@ -21,7 +21,7 @@ import 'theme/app_theme.dart';
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 // Placeholder app identity — finalise in Phase 0 before release:
-// display name "burak", package com.example.signalclone.
+// display name "Buraq", package com.example.signalclone.
 // See README.md.
 //
 // Live API: https://buraq-server-dbik.onrender.com (see
@@ -160,7 +160,7 @@ class _LoadingApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'burak',
+      title: 'Buraq',
       debugShowCheckedModeBanner: false,
       home: Scaffold(
         backgroundColor: const Color(0xFF1B1B1B),
@@ -281,11 +281,27 @@ class _SignalCloneAppState extends State<SignalCloneApp>
 
   Future<void> _logout() async {
     await AuthService.instance.logout();
-    if (mounted)
+    if (mounted) {
       setState(() {
         _loggedIn = false;
         _locked = false;
       });
+    }
+  }
+
+  /// The server says the account behind this token no longer exists
+  /// (v1.1.20: DB wiped, token still verifies). Clear ONLY the dead
+  /// session — contacts/messages/notes stay (clearSessionOnly) — and
+  /// show the register screen. Unlike _logout, this never wipes
+  /// local account data.
+  Future<void> _handleAccountGone() async {
+    await AuthService.instance.clearSessionOnly();
+    if (mounted) {
+      setState(() {
+        _loggedIn = false;
+        _locked = false;
+      });
+    }
   }
 
   @override
@@ -294,7 +310,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       valueListenable: themeController,
       builder: (context, settings, _) {
         return MaterialApp(
-          title: 'burak',
+          title: 'Buraq',
           debugShowCheckedModeBanner: false,
           navigatorKey: navigatorKey,
           theme: themeController.lightTheme(),
@@ -309,6 +325,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
                     : HomeScreen(
                         themeController: themeController,
                         onLogout: _logout,
+                        onAccountGone: _handleAccountGone,
                       )
               : WelcomeScreen(
                   themeController: themeController,

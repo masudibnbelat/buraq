@@ -87,7 +87,7 @@ class MediaProjectionService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentTitle("Sharing your screen")
-            .setContentText("burak is sharing your screen")
+            .setContentText("Buraq is sharing your screen")
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()

@@ -95,7 +95,7 @@ class QrViewScreen extends StatelessWidget {
                   const SizedBox(width: 12),
                   OutlinedButton.icon(
                     onPressed: () => SharePlus.instance.share(
-                      ShareParams(text: 'Chat with me on burak: $_qrData'),
+                      ShareParams(text: 'Chat with me on Buraq: $_qrData'),
                     ),
                     icon: const Icon(Icons.share_rounded, size: 18),
                     label: const Text('Share'),
