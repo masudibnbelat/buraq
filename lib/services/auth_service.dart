@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -72,6 +73,9 @@ class AuthService {
     userId = prefs.getString('auth_user_id');
     username = prefs.getString('auth_username');
     expiresAt = prefs.getInt('auth_expires_at');
+    if (username != null && username!.isNotEmpty) {
+      FriendRequestStore.instance.setOwner(username!);
+    }
     // DATA-LOSS FIX (v1.1.15): an expired / dead token (e.g. the server
     // restarted without TOKEN_SECRET, or the server DB was wiped on a
     // Render redeploy) must NEVER wipe the phone's local data. The old
@@ -241,18 +245,25 @@ class AuthService {
     throw ApiException(message, kind: ApiErrorKind.serverError);
   }
 
-  /// Log out fully: token + identity are removed, the live socket is
-  /// closed, and all local state belonging to this account is wiped
-  /// (friend requests, Note to self notes, saved display name) so
-  /// the next launch shows Welcome and the next user starts clean.
+  /// Log out: ONLY the session goes (token + user id + expiry),
+  /// the live socket is closed, and the login screen prefill is
+  /// kept. v1.1.26 — the inbox, contacts, message history, notes
+  /// and display names STAY in SQLite / prefs: logging out used
+  /// to wipe FriendRequestStore + notes, so the whole inbox
+  /// vanished and the other user could not be found again after
+  /// logging back in. Same account logging in again now finds
+  /// its inbox exactly as it left it. A DIFFERENT account is
+  /// handled at login (FriendRequestStore.ensureOwner clears the
+  /// old account's lists then, and contacts are keyed by owner).
   Future<void> logout() async {
-    // ChatService has no `disconnect()` — the socket-only close is
-    // `disconnectSocketOnly()` (dispose() would kill the shared
-    // singleton's controllers, so never call that here).
+    // v1.1.29 — drop this device's FCM token first so the server's
+    // stored token goes stale (its next send 404s and gets deleted
+    // server-side). Never breaks logout: wrapped in try/catch, and
+    // Firebase may be absent on this device.
+    try {
+      await FirebaseMessaging.instance.deleteToken();
+    } catch (_) {}
     ChatService.instance.disconnectSocketOnly();
-    await FriendRequestStore.instance.clear();
-    // Keep the username for the login prefill even on an explicit
-    // log-out — the next sign-in is the same person, same phone.
     final savedUsername = username;
     token = null;
     userId = null;
@@ -263,8 +274,6 @@ class AuthService {
     await prefs.remove('auth_user_id');
     await prefs.remove('auth_username');
     await prefs.remove('auth_expires_at');
-    await prefs.remove('note_to_self_v1');
-    await prefs.remove('display_name_v1');
     if (savedUsername != null && savedUsername.isNotEmpty) {
       await prefs.setString('auth_last_username', savedUsername);
     }
@@ -286,6 +295,9 @@ class AuthService {
     await prefs.setString('auth_username', newUsername);
     await prefs.setString('auth_last_username', newUsername);
     await prefs.setInt('auth_expires_at', newExpiresAt);
+    // Owner switch (v1.1.26): a different account on this phone
+    // starts with its own inbox; the same account keeps its own.
+    await FriendRequestStore.instance.ensureOwner(newUsername);
   }
 
   /// After a username change: the token stays valid (it carries the

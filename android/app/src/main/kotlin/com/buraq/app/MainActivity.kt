@@ -1,5 +1,5 @@
-// Location: android/app/src/main/kotlin/com/example/signalclone/MainActivity.kt
-package com.example.signalclone
+// Location: android/app/src/main/kotlin/com/buraq/app/MainActivity.kt
+package com.buraq.app
 
 import android.content.Intent
 import android.net.Uri

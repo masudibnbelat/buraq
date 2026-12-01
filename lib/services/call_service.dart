@@ -142,12 +142,31 @@ class CallService {
   /// The notification sound is NOT enough — when the app is open
   /// CallScreen shows but nothing rang. Stopped on EVERY end path
   /// via _cleanup/_resetState; _stopRing is safe to call twice.
+  ///
+  /// ASSET PATH (verified v1.1.26 against audioplayers 6.8.1):
+  /// AssetSource takes the name WITHOUT the 'assets/' prefix —
+  /// AudioCache's default prefix IS 'assets/', so 'ringtone.wav'
+  /// loads 'assets/ringtone.wav'. Passing 'assets/ringtone.wav'
+  /// would look for 'assets/assets/ringtone.wav' and fail. The
+  /// ringtone silence was the offer never arriving (listener only
+  /// started in Home), not this path — do not "fix" it again.
   final AudioPlayer _ringPlayer = AudioPlayer();
+
+  /// True while acceptIncoming() is running (getUserMedia +
+  /// answer). CallScreen shows a spinner and blocks double taps —
+  /// the old code ran it synchronously with no loading state, so
+  /// a slow camera start felt like a dead Receive button.
+  final ValueNotifier<bool> accepting = ValueNotifier(false);
 
   /// True once the peer's answer arrived (caller side). A missed
   /// call is only sent when the call was never answered — no-answer
   /// timeout, decline, or hang-up while still ringing.
   bool _wasAnswered = false;
+
+  /// True once the peer answered (caller) or I answered (callee):
+  /// the call is past ringing and is connecting. CallScreen shows
+  /// "Connecting…" instead of "Calling…" for this state.
+  bool get wasAnswered => _wasAnswered;
 
   /// Why getUserMedia failed, when it did ('' = no failure yet).
   /// Set inside _setupPeerConnection so startCall/acceptIncoming
@@ -181,15 +200,19 @@ class CallService {
     });
   }
 
-  /// Loop one of the bundled ring sounds until _stopRing. Any
-  /// failure (missing asset, audio focus) is swallowed — a silent
-  /// call is better than a crashed one.
+  /// Loop one of the bundled ring sounds until _stopRing. A failure
+  /// is logged (debugPrint) instead of swallowed silently — the old
+  /// silent catch is why a missing/failed ringtone could never be
+  /// diagnosed. A silent call is still better than a crashed one.
   Future<void> _playRing(String asset) async {
     try {
       await _ringPlayer.stop();
+      await _ringPlayer.setVolume(1.0);
       await _ringPlayer.setReleaseMode(ReleaseMode.loop);
       await _ringPlayer.play(AssetSource(asset));
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Buraq: ringtone failed ($asset): $e');
+    }
   }
 
   Future<void> _stopRing() async {
@@ -212,8 +235,18 @@ class CallService {
       lastError = 'Already in a call.';
       return false;
     }
-    // Socket down: sendSignal would drop the offer silently and
-    // the caller would stare at "Calling…" forever. Refuse now.
+    // Socket down: the old code refused at once, so a call tapped
+    // right after the app woke (socket still reconnecting) always
+    // failed with "No connection" — the user saw "call jay e na".
+    // Try to reconnect and wait up to ~5s for the handshake first.
+    if (!ChatService.instance.isConnected) {
+      ChatService.instance.reconnectIfNeeded();
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (!ChatService.instance.isConnected &&
+          DateTime.now().isBefore(deadline)) {
+        await Future.delayed(const Duration(milliseconds: 250));
+      }
+    }
     if (!ChatService.instance.isConnected) {
       lastError = 'No connection — check internet and try again';
       return false;
@@ -263,11 +296,24 @@ class CallService {
   }
 
   /// Accept the pending incoming offer. Returns false on failure.
+  /// While it runs, [accepting] is true (CallScreen spinner). On
+  /// failure the screen stays up with [lastError] — the old code
+  /// dropped status to idle, the screen died, and the user felt
+  /// the Receive button did nothing.
   Future<bool> acceptIncoming() async {
     if (status.value != CallStatus.incoming || _pendingOffer == null) {
       lastError = 'No incoming call to answer.';
       return false;
     }
+    accepting.value = true;
+    try {
+      return await _acceptIncomingInner();
+    } finally {
+      accepting.value = false;
+    }
+  }
+
+  Future<bool> _acceptIncomingInner() async {
     incoming.value = false;
     lastError = '';
     _mediaError = '';
@@ -288,6 +334,10 @@ class CallService {
         'sdp': answer.toMap(),
         'from': _myUsername,
       });
+      // I answered: past ringing now, so the screen says
+      // "Connecting…" and a timeout from here is a connection
+      // failure, never a missed call.
+      _wasAnswered = true;
       // ANSWERED (v1.1.14): the old code never changed `status` here,
       // so it stayed `incoming` until the 30s no-answer timer fired
       // and ended the call — the accept button looked dead and the
@@ -310,8 +360,27 @@ class CallService {
       lastError = _mediaError.isNotEmpty
           ? _mediaError
           : 'Could not answer the call. Check mic/camera permission.';
-      await _cleanup();
-      status.value = CallStatus.idle;
+      // Keep the offer + incoming state so the user can tap
+      // Receive again (and sees lastError on the screen). The old
+      // code ran _cleanup() + status idle here, which blanked the
+      // CallScreen while leaving it on the stack — the button
+      // felt dead. Only tear down the half-built peer connection.
+      try {
+        await _pc?.close();
+      } catch (_) {}
+      _pc = null;
+      for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
+        try {
+          await track.stop();
+        } catch (_) {}
+      }
+      try {
+        await _localStream?.dispose();
+      } catch (_) {}
+      _localStream = null;
+      localRenderer.srcObject = null;
+      status.value = CallStatus.incoming;
+      incoming.value = true;
       return false;
     }
   }
@@ -550,6 +619,16 @@ class CallService {
         : frame['from'] as String? ?? '';
     switch (kind) {
       case 'offer':
+        // A previous call that ended with no screen open leaves
+        // status at `ended` for ~1.5s (auto-reset timer). An offer
+        // in that window used to be auto-declined — the caller
+        // heard "declined" for a call that never rang. Treat
+        // `ended` as idle: the old call is over.
+        if (status.value == CallStatus.ended) {
+          _autoResetTimer?.cancel();
+          _autoResetTimer = null;
+          _resetState();
+        }
         // Busy in another call — politely decline.
         if (status.value != CallStatus.idle) {
           ChatService.instance.sendSignal(

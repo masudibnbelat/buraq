@@ -4,10 +4,12 @@ plugins {
     // No kotlin-android plugin: AGP 9 has built-in Kotlin, applying
     // the Kotlin Gradle Plugin breaks the build on AGP 9.
     id("dev.flutter.flutter-gradle-plugin")
+    // v1.1.29 — Firebase (google-services.json in android/app/).
+    id("com.google.gms.google-services")
 }
 
 android {
-    namespace = "com.example.signalclone"
+    namespace = "com.buraq.app"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -25,9 +27,9 @@ android {
     }
 
     defaultConfig {
-        // Placeholder package — finalise the real name/package in Phase 0
+        // Package com.buraq.app (renamed in v1.1.28).
         // before release (see README.md).
-        applicationId = "com.example.signalclone"
+        applicationId = "com.buraq.app"
         minSdk = 26
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

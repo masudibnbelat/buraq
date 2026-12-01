@@ -98,13 +98,17 @@ class DeliveryReceipt {
 /// There is NO new server endpoint for requests: 'request' and
 /// 'accept' are just kinds of the same relayed envelope.
 ///
-/// OFFLINE (v1.0.0): [send] NEVER returns null any more. When the
-/// socket is down the message is written to the SQLite outbox
-/// ([LocalDb]) with a UUID `client_msg_id`, shown immediately in the
-/// UI as Pending, and flushed in order when the socket reconnects
-/// or connectivity returns. The server stores that id and returns
-/// the existing message instead of duplicating it, so a retry after
-/// a crash can never double-send.
+/// OFFLINE (v1.0.0, hardened v1.1.26): [send] NEVER returns null
+/// any more, and it ALWAYS writes the message to the SQLite outbox
+/// FIRST — online or offline — with a UUID `client_msg_id`. The
+/// row is deleted ONLY when the server acks it (`sent` / `queued`
+/// frame, see the ack listener in the constructor). The old code
+/// never enqueued an online send and deleted the row right after
+/// handing the frame to the socket, so a socket drop in between
+/// lost the message while its bubble stayed Pending forever.
+/// A flush resends every still-pending row on reconnect; the
+/// server dedups on `client_msg_id`, so a retry after a crash
+/// can never double-send.
 ///
 /// RECEIPTS (v1.0.0): ticks come only from real frames — `sent` /
 /// `queued` (server ack), `delivered` (recipient device got it),
@@ -117,7 +121,16 @@ class DeliveryReceipt {
 /// base64(JSON). The server relays it verbatim and never logs it,
 /// but it is NOT end-to-end encrypted.
 class ChatService {
-  ChatService._internal();
+  ChatService._internal() {
+    // v1.1.26: an outbox row dies ONLY on its server ack. The
+    // server answers `sent` (peer live) or `queued` (peer offline,
+    // stored) for every send — that ack is the only proof the
+    // message is safe on the server. flushOutbox() resends, it
+    // never deletes.
+    _ackedController.stream.listen((id) {
+      unawaited(LocalDb.instance.removeFromOutbox(id));
+    });
+  }
   static final ChatService instance = ChatService._internal();
   factory ChatService() => instance;
 
@@ -385,10 +398,14 @@ class ChatService {
   /// message id (UUID), which the server echoes back in its `sent` /
   /// `queued` ack and in later `delivered` / `read` receipts.
   ///
-  /// OFFLINE: never returns null any more — the message is queued
-  /// in the SQLite outbox as Pending and flushed on reconnect.
-  /// The caller must create the bubble with that id and
-  /// `MessageStatus.pending` right away.
+  /// ALWAYS ENQUEUED FIRST (v1.1.26): the message goes into the
+  /// SQLite outbox with the FULL chat id ('live-<username>') before
+  /// anything touches the socket, online or offline. The frame is
+  /// then sent if the socket is live; the outbox row is deleted
+  /// only by the server ack (see the constructor listener), so a
+  /// socket drop after send is a resend on reconnect, never a
+  /// lost message. The caller must create the bubble with that id
+  /// and `MessageStatus.pending` right away.
   String send({
     required String toUsername,
     required String text,
@@ -402,23 +419,23 @@ class ChatService {
     List<double> waveform = const [],
   }) {
     final id = clientMsgId ?? newClientMsgId();
-    if (_channel == null || !connected.value) {
-      unawaited(
-        _enqueue(
-          id,
-          toUsername,
-          text,
-          kind,
-          mediaId,
-          mediaKind,
-          fileName,
-          viewOnce,
-          waveform,
-          chatId,
-        ),
-      );
-      return id;
-    }
+    final fullChatId = chatId ?? 'live-$toUsername';
+    // Enqueue first, always — the outbox is the source of truth.
+    unawaited(
+      _enqueue(
+        id,
+        toUsername,
+        text,
+        kind,
+        mediaId,
+        mediaKind,
+        fileName,
+        viewOnce,
+        waveform,
+        fullChatId,
+      ),
+    );
+    if (_channel == null || !connected.value) return id;
     try {
       _sendFrame(
         id: id,
@@ -432,22 +449,9 @@ class ChatService {
         waveform: waveform,
       );
     } catch (_) {
-      // The socket died between the check and the write — queue it
-      // instead of losing it. The reconnect flush sends it.
-      unawaited(
-        _enqueue(
-          id,
-          toUsername,
-          text,
-          kind,
-          mediaId,
-          mediaKind,
-          fileName,
-          viewOnce,
-          waveform,
-          chatId,
-        ),
-      );
+      // The socket died between the check and the write — the
+      // row is already in the outbox, so the reconnect flush
+      // sends it. Nothing is lost.
     }
     return id;
   }
@@ -467,7 +471,10 @@ class ChatService {
     return LocalDb.instance.enqueue(
       OutboxMessage(
         clientMsgId: id,
-        chatId: chatId ?? toUsername,
+        // Full chat id ('live-<username>'), never the bare
+        // username — the old default broke the outbox -> chat
+        // mapping for messages queued while offline.
+        chatId: chatId ?? 'live-$toUsername',
         toUsername: toUsername,
         kind: kind,
         text: text,
@@ -518,9 +525,12 @@ class ChatService {
     );
   }
 
-  /// Flush the offline outbox in order. A row is deleted only after
-  /// its frame was handed to the socket; a failure stops at that
-  /// row so order is never scrambled. Safe to call any time.
+  /// Flush the outbox in order. A row is NEVER deleted here any
+  /// more — it is deleted only by its server ack (`sent` /
+  /// `queued`, constructor listener). A failure stops at that row
+  /// so order is never scrambled; the ack for an already-sent row
+  /// (server dedups on client_msg_id) deletes it on the next
+  /// reconnect. Safe to call any time.
   Future<void> flushOutbox() async {
     if (!isConnected || _channel == null) return;
     final pending = await LocalDb.instance.pendingOutbox();
@@ -541,7 +551,9 @@ class ChatService {
       } catch (_) {
         return; // stop here — retry the rest on the next reconnect.
       }
-      await LocalDb.instance.removeFromOutbox(row.clientMsgId);
+      // No delete here: the ack deletes the row. Deleting on send
+      // was the message-loss bug (socket drop after send, before
+      // the server ever stored it).
     }
   }
 

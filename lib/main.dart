@@ -1,6 +1,10 @@
 import 'dart:async';
 
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+
 import 'models/models.dart';
 import 'screens/app_lock_screen.dart';
 import 'screens/calls_screen.dart';
@@ -11,6 +15,7 @@ import 'services/app_lock_service.dart';
 import 'services/auth_service.dart';
 import 'services/call_service.dart';
 import 'services/chat_service.dart';
+import 'services/fcm_service.dart';
 import 'services/friend_requests.dart';
 import 'services/notification_service.dart';
 import 'theme/app_theme.dart';
@@ -21,7 +26,7 @@ import 'theme/app_theme.dart';
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 // Placeholder app identity — finalise in Phase 0 before release:
-// display name "Buraq", package com.example.signalclone.
+// display name "Buraq", package com.buraq.app.
 // See README.md.
 //
 // Live API: https://buraq-server-mnj7.onrender.com (see
@@ -45,8 +50,94 @@ final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 // after the real app mounts; a cold-start notification tap is still
 // never dropped (pending queue below + post-frame drain in
 // _SignalCloneAppState.initState).
+/// FCM background handler (v1.1.29). Runs in a separate isolate
+/// when the app is closed or backgrounded, so it cannot use the
+/// app's singletons — it builds its own local-notifications plugin
+/// on the SAME channel ids as NotificationService.
+///
+/// Message content is NOT saved here — the server stores an offline
+/// envelope and re-delivers it on the next socket connect; the
+/// message itself arrives through that envelope when the app opens.
+/// FCM here only knocks (shows the notification). Never throws.
+@pragma('vm:entry-point')
+Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+  try {
+    await Firebase.initializeApp();
+    final data = message.data;
+    final type = data['type'] as String? ?? '';
+    if (type != 'message' && type != 'missed_call') return;
+    final plugin = FlutterLocalNotificationsPlugin();
+    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    await plugin.initialize(
+      settings: const InitializationSettings(android: androidInit),
+    );
+    if (type == 'message') {
+      final chatId = data['chat_id'] as String? ?? '';
+      if (chatId.isEmpty) return;
+      final sender =
+          data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
+      final preview = data['preview'] as String? ?? 'New message';
+      await plugin.show(
+        id: NotificationService.messageIdForChat(chatId),
+        title: sender,
+        body: preview,
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            NotificationService.messageChannelId,
+            'Messages',
+            channelDescription: 'New chat messages',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: 'ic_notification',
+            largeIcon: DrawableResourceAndroidBitmap('ic_app_logo'),
+            category: AndroidNotificationCategory.message,
+            visibility: NotificationVisibility.private,
+          ),
+        ),
+        payload: 'message:$chatId',
+      );
+    } else {
+      final chatId = data['chat_id'] as String? ?? '';
+      final caller =
+          data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
+      final isVideo = data['is_video'] == 'true';
+      await plugin.show(
+        // Missed-call notification id — distinct from the per-chat
+        // message ids, so it never overwrites a message notification.
+        id: 1003,
+        title: 'Missed ${isVideo ? 'video' : 'voice'} call',
+        body: '$caller — missed ${isVideo ? 'video' : 'voice'} call',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            NotificationService.messageChannelId,
+            'Messages',
+            channelDescription: 'New chat messages',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: 'ic_notification',
+            largeIcon: DrawableResourceAndroidBitmap('ic_app_logo'),
+            category: AndroidNotificationCategory.message,
+            visibility: NotificationVisibility.private,
+          ),
+        ),
+        payload: chatId.isEmpty ? null : 'message:$chatId',
+      );
+    }
+  } catch (_) {}
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // v1.1.29 — Firebase first (local, fast): the background handler
+  // MUST be registered before runApp, or a push arriving while the
+  // app is closed is dropped instead of waking it.
+  try {
+    await Firebase.initializeApp();
+    FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+  } catch (_) {
+    // Firebase absent (no google-services.json / no Play services):
+    // the app still works — socket + local notifications as before.
+  }
   runApp(const _LoadingApp());
   final themeController = ThemeController();
   await Future.wait([
@@ -54,6 +145,23 @@ Future<void> main() async {
     AppLockService.instance.init(),
     themeController.load(),
   ]);
+  // v1.1.26 — connect + listen for calls/messages AT APP START,
+  // not when Home mounts: Home is not mounted while the app-lock
+  // screen shows, and ChatListPage.initState was the only place
+  // ensureListening() ran — a call arriving before Home mounted
+  // (or while the app was locked) was never heard. The socket is
+  // the shared singleton; Home/ChatScreen connect() calls are
+  // idempotent no-ops while it is live.
+  if (AuthService.instance.isLoggedIn && AuthService.instance.token != null) {
+    ChatService.instance.connect(
+      AuthService.instance.token!,
+      username: AuthService.instance.username ?? '',
+    );
+    CallService.instance.ensureListening();
+  }
+  // v1.1.29 — FCM listeners + first token registration (only sends
+  // the token when logged in; unawaited, never blocks startup).
+  unawaited(FcmService.instance.init(onNotificationTap: handleNotificationTap));
   runApp(SignalCloneApp(themeController: themeController));
   // Notifications initialise AFTER the real app is up — the plugin
   // call used to block the first real frame. A cold-start tap is
@@ -114,7 +222,7 @@ Future<void> handleNotificationTap(String payload) async {
 
 /// Resolve a notification chat id to a ChatItem, or null when it
 /// cannot be resolved (then the tap just opens Home). `chatId` is
-/// a username, or 'group-<id>' for groups.
+/// a username, or `group-<id>` for groups.
 Future<ChatItem?> _chatForNotification(String chatId) async {
   if (chatId.isEmpty) return null;
   if (chatId.startsWith('group-')) {
@@ -215,9 +323,15 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     themeController = widget.themeController;
     WidgetsBinding.instance.addObserver(this);
     // Permissions are asked once, after the first frame, and never
-    // awaited — startup never blocks on a dialog.
+    // awaited — startup never blocks on a dialog. v1.1.26: init()
+    // is awaited FIRST so the permission request cannot race ahead
+    // of it and silently skip the dialog (see requestPermissions).
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(NotificationService.instance.requestPermissions());
+      unawaited(
+        NotificationService.instance.init().then(
+          (_) => NotificationService.instance.requestPermissions(),
+        ),
+      );
       // A notification tap that launched the app cold was queued
       // while the loading screen was up — handle it now.
       final pending = _pendingNotificationPayload;
@@ -329,12 +443,27 @@ class _SignalCloneAppState extends State<SignalCloneApp>
                       )
               : WelcomeScreen(
                   themeController: themeController,
-                  onSignedIn: () => setState(() {
-                    _loggedIn = true;
-                    // Just signed in: the lock (if set) applies from
-                    // the next backgrounding, not immediately.
-                    _locked = false;
-                  }),
+                  onSignedIn: () {
+                    // Just signed in: connect + listen for calls at
+                    // once (v1.1.26) — do not wait for Home to mount.
+                    final auth = AuthService.instance;
+                    if (auth.token != null) {
+                      ChatService.instance.connect(
+                        auth.token!,
+                        username: auth.username ?? '',
+                      );
+                      CallService.instance.ensureListening();
+                      // v1.1.29 — register this device's FCM token
+                      // now that there is a session to attach it to.
+                      unawaited(FcmService.instance.registerToken());
+                    }
+                    setState(() {
+                      _loggedIn = true;
+                      // Just signed in: the lock (if set) applies from
+                      // the next backgrounding, not immediately.
+                      _locked = false;
+                    });
+                  },
                 ),
         );
       },

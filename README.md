@@ -68,11 +68,8 @@ straight away — just try again after a minute if it times out.
   with 24-hour delay, custom app lock, themes, performance tests
 
 > **Identity:** Display name: **Buraq** · Project name: **buraq** ·
-> Package: **com.example.signalclone** (still a placeholder — changing it
-> after release makes the phone treat it as a different app, so pick the
-> real name first, then rename the package everywhere
-> (`android/app/build.gradle.kts`, `AndroidManifest.xml`,
-> `MainActivity.kt`, `pubspec.yaml`).
+> Package: **com.buraq.app** (renamed from the placeholder in v1.1.28;
+> changing it again makes the phone treat it as a different app).
 
 ## How to run (on your PC)
 
@@ -96,7 +93,7 @@ Requirements: Flutter SDK 3.22+ (Dart 3.4+), Android SDK for the APK,
 Chrome for the web build. The live server is already deployed at
 https://buraq-server-mnj7.onrender.com — no server to run locally.
 For local testing, run the Axum server (`cargo run` in
-signal-axum-server) and point `lib/config/api_config.dart` at it.
+buraq-server) and point `lib/config/api_config.dart` at it.
 
 ## Screen map
 

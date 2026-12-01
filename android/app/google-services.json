@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "623967271525",
+    "project_id": "buraq-69",
+    "storage_bucket": "buraq-69.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:623967271525:android:ea5c0be2edf6acf4a9a48c",
+        "android_client_info": {
+          "package_name": "com.buraq.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDieUCrE0N95kikNHXcALrhJYWb5LFVjDE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

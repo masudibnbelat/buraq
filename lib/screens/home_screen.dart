@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,10 +7,12 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/app_lock_service.dart';
 import '../services/auth_service.dart';
+import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
 import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
+import '../services/local_db.dart';
 import '../services/app_updater.dart';
 import '../services/notification_service.dart';
 import '../services/share_service.dart';
@@ -223,12 +226,38 @@ class ChatListPage extends StatefulWidget {
   State<ChatListPage> createState() => _ChatListPageState();
 }
 
+/// Inbox filter pills under the search bar (v1.1.26).
+enum _InboxFilter { all, group, request }
+
 class _ChatListPageState extends State<ChatListPage> {
   final _searchCtrl = TextEditingController();
   Timer? _searchTimer;
   bool? _found;
   bool _searchBusy = false;
   String? _searchError;
+  // Live search result's avatar (cached profile, if they have one).
+  String? _searchAvatarUrl;
+  // Live search result's SAVED photo file (offline avatar, v1.1.27).
+  String? _searchAvatarPath;
+  // Which pill is selected under the search bar.
+  _InboxFilter _filter = _InboxFilter.all;
+
+  // Who is typing right now (username -> last typing frame time).
+  // ChatService.typingFrom only fires inside a chat before this —
+  // the inbox list never showed it. Expired after 4s by the timer.
+  final Map<String, DateTime> _typing = {};
+  StreamSubscription<String>? _typingSub;
+  Timer? _typingTimer;
+
+  // Cached public profiles (display name + has_avatar) for every
+  // contact, so avatars + names work offline. Refreshed from the
+  // server in the background when online.
+  Map<String, CachedProfile> _profiles = {};
+
+  // Saved photo files per username (v1.1.27, AvatarCache): the
+  // offline inbox avatar. Loaded from SQLite in _reloadFromStore
+  // and refreshed by _refreshProfiles when online.
+  Map<String, String> _avatarPaths = {};
 
   // Real chats only: accepted + outgoing-pending, from local state.
   List<ChatItem> _chats = <ChatItem>[];
@@ -263,12 +292,38 @@ class _ChatListPageState extends State<ChatListPage> {
   @override
   void initState() {
     super.initState();
+    // Owner for the SQLite contacts mirror (v1.1.26).
+    final me = AuthService.instance.username;
+    if (me != null && me.isNotEmpty) {
+      FriendRequestStore.instance.setOwner(me);
+    }
     _reloadFromStore();
     final auth = AuthService.instance;
     if (auth.isLoggedIn && auth.token != null) {
       ChatService.instance.connect(auth.token!, username: auth.username ?? '');
     }
     _incomingSub = ChatService.instance.incoming.listen(_onIncoming);
+    // Typing in the LIST (v1.1.26): a typing frame updates the
+    // tile subtitle to "typing…" and expires after 4s.
+    _typingSub = ChatService.instance.typingFrom.listen((username) {
+      if (!mounted || username.isEmpty) return;
+      setState(() => _typing[username] = DateTime.now());
+    });
+    _typingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final cutoff = DateTime.now().subtract(const Duration(seconds: 4));
+      final stale = _typing.entries
+          .where((e) => e.value.isBefore(cutoff))
+          .map((e) => e.key)
+          .toList();
+      if (stale.isNotEmpty) {
+        setState(() {
+          for (final k in stale) {
+            _typing.remove(k);
+          }
+        });
+      }
+    });
     // Incoming calls: show the call screen even from inside a chat.
     CallService.instance.ensureListening();
     CallService.instance.incoming.addListener(_onIncomingCall);
@@ -326,12 +381,47 @@ class _ChatListPageState extends State<ChatListPage> {
   @override
   void dispose() {
     _searchTimer?.cancel();
+    _typingTimer?.cancel();
     _searchCtrl.dispose();
     _incomingSub?.cancel();
+    _typingSub?.cancel();
     CallService.instance.incoming.removeListener(_onIncomingCall);
     super.dispose();
   }
 
+  String get _owner => AuthService.instance.username ?? '';
+
+  /// Avatar URL for a 1-1 contact from the cached profile (null
+  /// when they have no photo — UserAvatar shows the initial).
+  String? _avatarUrlFor(String username) {
+    if (username.isEmpty) return null;
+    final p = _profiles[username];
+    if (p == null || !p.hasAvatar) return null;
+    return ApiClient().avatarUrl(username);
+  }
+
+  /// Saved photo file for a 1-1 contact (null when no photo has
+  /// been saved yet — the offline avatar, v1.1.27).
+  String? _avatarPathFor(String username) {
+    if (username.isEmpty) return null;
+    return _avatarPaths[username];
+  }
+
+  /// The saved photo as a File for UserAvatar (null = no saved
+  /// photo — it falls back to the network URL, then the initial).
+  File? _avatarFileFor(String username) {
+    final path = _avatarPathFor(username);
+    return path == null ? null : File(path);
+  }
+
+  /// v1.1.26 — the inbox is built from the SQLite contacts table,
+  /// never from a live server call and never from prefs alone. The
+  /// contacts row carries the REAL last message + time + unread
+  /// count, so the list shows the last message, survives offline,
+  /// survives restart, and survives logout + login. The
+  /// FriendRequestStore lists are only the migration/fallback
+  /// source. Groups load in the background below and are merged
+  /// in when they arrive.
   Future<void> _reloadFromStore() async {
     final store = FriendRequestStore.instance;
     await store.load();
@@ -353,17 +443,127 @@ class _ChatListPageState extends State<ChatListPage> {
     // before building the list (first launch used to show raw
     // usernames until the second reload).
     _displayNames = names;
-    final chats = <ChatItem>[
-      for (final u in store.accepted) _chatFor(u, 'Tap to open chat'),
-      for (final u in store.outgoingPending)
-        if (!store.accepted.contains(u))
-          _chatFor(u, 'Request sent — waiting for a reply'),
-    ];
-    // Local chats on screen FIRST (v1.1.7) — the list must not wait
-    // on the network. Groups load in the background below and are
-    // merged in when they arrive.
+    Map<String, CachedProfile> profiles = {};
+    try {
+      profiles = await LocalDb.instance.getAllProfiles();
+    } catch (_) {}
+    _profiles = profiles;
+    // Saved photo files (v1.1.27): only paths whose file is
+    // actually on disk count — a stale DB row never shows a
+    // broken image.
+    final avatarPaths = <String, String>{};
+    for (final entry in profiles.entries) {
+      try {
+        final path = await AvatarCache.instance.localPath(entry.key);
+        if (path != null) avatarPaths[entry.key] = path;
+      } catch (_) {}
+    }
+    _avatarPaths = avatarPaths;
+    final owner = _owner;
+    List<ContactRow> rows = [];
+    try {
+      rows = await LocalDb.instance.getContacts(owner);
+    } catch (_) {}
+    final chats = <ChatItem>[];
+    if (rows.isNotEmpty) {
+      for (final r in rows) {
+        if (r.kind == 'group') {
+          if (deletedGroups.contains(r.chatId)) continue;
+          chats.add(
+            ChatItem(
+              id: r.chatId,
+              name: r.name.isNotEmpty ? r.name : 'Group',
+              username: '',
+              lastMessage: r.lastMessage.isEmpty
+                  ? '${r.members.length} member${r.members.length == 1 ? '' : 's'}'
+                  : r.lastMessage,
+              time: r.lastTimeMs > 0 ? r.lastTime : DateTime.now(),
+              unread: r.unread,
+              avatarColor: Colors.teal,
+              isGroup: true,
+              groupId: r.groupId,
+              members: r.members,
+            ),
+          );
+          continue;
+        }
+        // Incoming requests live in the Requests section (built
+        // from FriendRequestStore.incomingList), not as chat rows.
+        if (r.kind == 'request' && store.hasIncoming(r.username)) continue;
+        final isOutgoing =
+            store.outgoingPending.contains(r.username) &&
+            !store.accepted.contains(r.username);
+        final last = r.lastMessage.isNotEmpty
+            ? r.lastMessage
+            : isOutgoing
+            ? 'Request sent — waiting for a reply'
+            : 'Tap to open chat';
+        chats.add(
+          ChatItem(
+            id: r.chatId,
+            name: names[r.username] ?? r.name,
+            username: r.username,
+            lastMessage: last,
+            time: r.lastTimeMs > 0 ? r.lastTime : DateTime.now(),
+            unread: r.unread,
+            avatarColor: Colors.teal,
+            isRequest: isOutgoing,
+            avatarUrl: _avatarUrlFor(r.username),
+            avatarPath: _avatarPathFor(r.username),
+          ),
+        );
+      }
+      // Any accepted/outgoing contact the contacts table does not
+      // know yet (migration race) still shows — and is mirrored in.
+      for (final u in store.accepted) {
+        if (!chats.any((c) => c.username == u)) {
+          chats.add(_chatFor(u, 'Tap to open chat'));
+        }
+      }
+      for (final u in store.outgoingPending) {
+        if (!store.accepted.contains(u) && !chats.any((c) => c.username == u)) {
+          chats.add(_chatFor(u, 'Request sent — waiting for a reply'));
+        }
+      }
+    } else {
+      chats.addAll([
+        for (final u in store.accepted) _chatFor(u, 'Tap to open chat'),
+        for (final u in store.outgoingPending)
+          if (!store.accepted.contains(u))
+            _chatFor(u, 'Request sent — waiting for a reply'),
+      ]);
+    }
+    // Real last message (v1.1.26): a row that only has the
+    // placeholder gets its last message + time from the SQLite
+    // message history, so the list preview is the actual last
+    // message even for chats whose last message arrived while
+    // the app was closed.
+    for (var i = 0; i < chats.length; i++) {
+      final c = chats[i];
+      if (c.isGroup) continue;
+      if (c.lastMessage != 'Tap to open chat' &&
+          c.lastMessage != 'Request sent — waiting for a reply' &&
+          c.lastMessage.isNotEmpty) {
+        continue;
+      }
+      try {
+        final msgs = await ChatStore.instance.load(c.id);
+        if (msgs.isNotEmpty) {
+          final m = msgs.last;
+          chats[i] = _withLast(
+            c,
+            m.text.isNotEmpty ? m.text : m.kind.name,
+            m.time,
+          );
+        }
+      } catch (_) {}
+    }
+    // Newest first (pinned rows are lifted in build()).
+    chats.sort((a, b) => b.time.compareTo(a.time));
     if (!mounted) return;
     setState(() {
+      _profiles = profiles;
+      _avatarPaths = avatarPaths;
       _displayNames = names;
       _pinnedIds = pinned;
       _archivedIds = archived;
@@ -372,11 +572,110 @@ class _ChatListPageState extends State<ChatListPage> {
       _chats = chats;
     });
     await _loadGroupsInBackground();
+    unawaited(_refreshProfiles());
   }
 
-  /// Groups from the server (skipped offline — local chats still
-  /// show). Runs after the local list is already on screen, and
-  /// merges the fresh groups in, replacing any stale group rows.
+  /// Same chat, new last message + time (ChatItem fields are final).
+  ChatItem _withLast(ChatItem c, String text, DateTime time) => ChatItem(
+    id: c.id,
+    name: c.name,
+    username: c.username,
+    lastMessage: text,
+    time: time,
+    unread: c.unread,
+    avatarColor: c.avatarColor,
+    isGroup: c.isGroup,
+    groupId: c.groupId,
+    members: c.members,
+    isRequest: c.isRequest,
+    avatarUrl: c.avatarUrl,
+    avatarPath: c.avatarPath,
+  );
+
+  /// Background profile refresh (online only): has_avatar +
+  /// display name per 1-1 contact, cached into SQLite profiles —
+  /// and the photo itself downloaded + saved by AvatarCache
+  /// (v1.1.27), so the inbox photo survives going offline.
+  /// setState only when something actually changed, so the list
+  /// does not rebuild on every refresh.
+  Future<void> _refreshProfiles() async {
+    final usernames = _chats
+        .where((c) => !c.isGroup && c.username.isNotEmpty)
+        .map((c) => c.username)
+        .toSet();
+    if (usernames.isEmpty) return;
+    var changed = false;
+    for (final u in usernames) {
+      try {
+        final data = await ApiClient().getProfile(u);
+        final has = data['has_avatar'] as bool? ?? false;
+        final display = data['display_name'] as String?;
+        final old = _profiles[u];
+        if (old == null || old.hasAvatar != has || old.displayName != display) {
+          changed = true;
+          final p = CachedProfile(
+            username: u,
+            displayName: display,
+            hasAvatar: has,
+          );
+          _profiles[u] = p;
+          unawaited(LocalDb.instance.setProfile(p));
+        }
+        // Save the photo itself (no-op when a fresh file already
+        // exists; deletes the file when the photo is gone).
+        final path = await AvatarCache.instance.refresh(u, has);
+        if (path != _avatarPaths[u]) {
+          changed = true;
+          if (path == null) {
+            _avatarPaths.remove(u);
+          } else {
+            _avatarPaths[u] = path;
+          }
+        }
+      } catch (_) {
+        // Offline / unknown user: keep the cached profile + photo.
+      }
+    }
+    if (changed && mounted) {
+      setState(() {
+        _chats = _chats
+            .map(
+              (c) => c.isGroup
+                  ? c
+                  : _withAvatar(
+                      c,
+                      _avatarUrlFor(c.username),
+                      _avatarPathFor(c.username),
+                    ),
+            )
+            .toList();
+      });
+    }
+  }
+
+  ChatItem _withAvatar(ChatItem c, String? avatarUrl, [String? avatarPath]) =>
+      ChatItem(
+        id: c.id,
+        name: c.name,
+        username: c.username,
+        lastMessage: c.lastMessage,
+        time: c.time,
+        unread: c.unread,
+        avatarColor: c.avatarColor,
+        isGroup: c.isGroup,
+        groupId: c.groupId,
+        members: c.members,
+        isRequest: c.isRequest,
+        avatarUrl: avatarUrl,
+        avatarPath: avatarPath ?? c.avatarPath,
+      );
+
+  /// Groups from the server. Runs after the local list is already
+  /// on screen, and merges the fresh groups in, replacing any
+  /// stale group rows. v1.1.26: every group is also upserted into
+  /// the SQLite contacts table, so groups survive offline — a
+  /// failed fetch (offline) now keeps the cached groups instead
+  /// of silently dropping them from the list.
   Future<void> _loadGroupsInBackground() async {
     final token = AuthService.instance.token;
     if (token == null) return;
@@ -407,6 +706,8 @@ class _ChatListPageState extends State<ChatListPage> {
             when = m.time;
           }
         } catch (_) {}
+        final existing = _chats.where((c) => c.id == 'group-$id').toList();
+        final existingUnread = existing.isEmpty ? 0 : existing.first.unread;
         groupChats.add(
           ChatItem(
             id: 'group-$id',
@@ -414,14 +715,29 @@ class _ChatListPageState extends State<ChatListPage> {
             username: '',
             lastMessage: last,
             time: when,
+            unread: existingUnread,
             avatarColor: Colors.teal,
             isGroup: true,
             groupId: id,
             members: members,
           ),
         );
+        // Cache the group in SQLite so it shows offline too.
+        unawaited(
+          LocalDb.instance.updateLastMessage(
+            _owner,
+            'group-$id',
+            text: last,
+            time: when,
+            name: map['name'] as String? ?? 'Group',
+            kind: 'group',
+            groupId: id,
+            members: members,
+          ),
+        );
       }
     } catch (_) {
+      // Offline: cached groups (from the contacts table) stay.
       return;
     }
     if (!mounted) return;
@@ -437,6 +753,8 @@ class _ChatListPageState extends State<ChatListPage> {
     lastMessage: lastMessage,
     time: DateTime.now(),
     avatarColor: Colors.teal,
+    avatarUrl: _avatarUrlFor(username),
+    avatarPath: _avatarPathFor(username),
   );
 
   void _onIncoming(LiveMessage msg) {
@@ -542,26 +860,80 @@ class _ChatListPageState extends State<ChatListPage> {
     }
   }
 
+  /// Write the inbox preview (last message + unread) into the
+  /// SQLite contacts table so it survives restart / offline /
+  /// logout. v1.1.26: the old code only updated the in-memory list
+  /// — after a restart _reloadFromStore rebuilt the preview from
+  /// the placeholder, so a message that arrived while the app was
+  /// closed never showed in the list.
+  void _touchContact(
+    String chatId,
+    String text,
+    DateTime time, {
+    int unreadDelta = 0,
+    String? username,
+    String? name,
+    String? kind,
+    String? groupId,
+    List<String>? members,
+  }) {
+    if (_owner.isEmpty) return;
+    unawaited(
+      LocalDb.instance.updateLastMessage(
+        _owner,
+        chatId,
+        text: text,
+        time: time,
+        unreadDelta: unreadDelta,
+        username: username,
+        name: name,
+        kind: kind,
+        groupId: groupId,
+        members: members,
+      ),
+    );
+  }
+
   void _upsertChat(String username, String lastMessage, {int unread = 0}) {
+    _touchContact(
+      'live-$username',
+      lastMessage,
+      DateTime.now(),
+      unreadDelta: unread,
+      username: username,
+    );
     if (!mounted) return;
     setState(() {
       final i = _chats.indexWhere((c) => c.username == username);
       if (i >= 0) {
-        _chats[i].lastMessage = lastMessage;
-        _chats[i].unread += unread;
+        final c = _chats[i];
+        _chats[i] = _withLast(c, lastMessage, DateTime.now())
+          ..unread = c.unread + unread;
       } else {
         _chats.insert(0, _chatFor(username, lastMessage)..unread = unread);
       }
+      // Newest first.
+      _chats.sort((a, b) => b.time.compareTo(a.time));
     });
   }
 
   void _upsertGroup(String groupId, String lastMessage, {int unread = 1}) {
+    _touchContact(
+      'group-$groupId',
+      lastMessage,
+      DateTime.now(),
+      unreadDelta: unread,
+      kind: 'group',
+      groupId: groupId,
+    );
     if (!mounted) return;
     setState(() {
       final i = _chats.indexWhere((c) => c.groupId == groupId);
       if (i >= 0) {
-        _chats[i].lastMessage = lastMessage;
-        _chats[i].unread += unread;
+        final c = _chats[i];
+        _chats[i] = _withLast(c, lastMessage, DateTime.now())
+          ..unread = c.unread + unread;
+        _chats.sort((a, b) => b.time.compareTo(a.time));
       }
     });
   }
@@ -779,6 +1151,10 @@ class _ChatListPageState extends State<ChatListPage> {
     // 1. Local history: SQLite messages + queued outbox rows for
     // this chat (ChatStore.clear is the existing delete path).
     await ChatStore.instance.clear(chat.id);
+    // 1b. The SQLite contacts row too, or the inbox rebuilds it.
+    if (_owner.isNotEmpty) {
+      await LocalDb.instance.deleteContact(_owner, chat.id);
+    }
     final prefs = await SharedPreferences.getInstance();
     // 2. Drop pin / archive / hidden flags so nothing stale
     // survives for this chat id.
@@ -847,15 +1223,101 @@ class _ChatListPageState extends State<ChatListPage> {
       _found = null;
       _searchError = uErr;
       _searchBusy = uErr == null;
+      _searchAvatarUrl = null;
+      _searchAvatarPath = null;
     });
     if (uErr != null) return;
     try {
       final exists = await ApiClient().userExists(username);
-      if (mounted) setState(() => _found = exists);
+      if (!mounted) return;
+      setState(() => _found = exists);
+      if (exists) {
+        // Avatar for the search result (cached profile first).
+        final url = _avatarUrlFor(username);
+        if (url != null) {
+          setState(() {
+            _searchAvatarUrl = url;
+            _searchAvatarPath = _avatarPathFor(username);
+          });
+          // Save the photo for offline use (no-op if already
+          // saved fresh).
+          unawaited(
+            AvatarCache.instance.refresh(username, true).then((p) {
+              if (mounted && p != null && p != _searchAvatarPath) {
+                setState(() {
+                  _avatarPaths[username] = p;
+                  _searchAvatarPath = p;
+                });
+              }
+            }),
+          );
+        } else {
+          try {
+            final data = await ApiClient().getProfile(username);
+            final has = data['has_avatar'] as bool? ?? false;
+            if (has && mounted) {
+              setState(
+                () => _searchAvatarUrl = ApiClient().avatarUrl(username),
+              );
+            }
+            unawaited(
+              LocalDb.instance.setProfile(
+                CachedProfile(
+                  username: username,
+                  displayName: data['display_name'] as String?,
+                  hasAvatar: has,
+                ),
+              ),
+            );
+            if (has) {
+              unawaited(
+                AvatarCache.instance.refresh(username, true).then((p) {
+                  if (mounted && p != null) {
+                    setState(() {
+                      _avatarPaths[username] = p;
+                      _searchAvatarPath = p;
+                    });
+                  }
+                }),
+              );
+            }
+          } catch (_) {}
+        }
+      }
     } on ApiException catch (e) {
-      if (mounted) setState(() => _searchError = e.message);
+      // OFFLINE (v1.1.26): a known contact is findable without the
+      // server — the username works online AND offline. Only an
+      // unknown username shows the no-connection error.
+      final known = _chats.any((c) => c.username == username);
+      if (mounted) {
+        setState(() {
+          if (known) {
+            _found = true;
+            _searchError = null;
+            _searchAvatarUrl = _avatarUrlFor(username);
+            // Offline search result shows the SAVED photo too.
+            _searchAvatarPath = _avatarPathFor(username);
+          } else {
+            _searchError = e.kind == ApiErrorKind.network
+                ? 'No connection — only people already in your inbox can be found offline.'
+                : e.message;
+          }
+        });
+      }
     } catch (_) {
-      if (mounted) setState(() => _searchError = 'Could not reach the server.');
+      final known = _chats.any((c) => c.username == username);
+      if (mounted) {
+        setState(() {
+          if (known) {
+            _found = true;
+            _searchError = null;
+            _searchAvatarUrl = _avatarUrlFor(username);
+            _searchAvatarPath = _avatarPathFor(username);
+          } else {
+            _searchError = 'Could not reach the server.';
+          }
+        });
+      }
     } finally {
       if (mounted) setState(() => _searchBusy = false);
     }
@@ -868,10 +1330,22 @@ class _ChatListPageState extends State<ChatListPage> {
       _found = null;
       _searchError = null;
       _searchBusy = false;
+      _searchAvatarUrl = null;
+      _searchAvatarPath = null;
     });
   }
 
   Future<void> _openChat(ChatItem chat) async {
+    // Opening a chat marks it read in the SQLite inbox.
+    if (_owner.isNotEmpty && chat.id != 'note-to-self') {
+      unawaited(LocalDb.instance.markContactRead(_owner, chat.id));
+      if (mounted) {
+        setState(() {
+          final i = _chats.indexWhere((c) => c.id == chat.id);
+          if (i >= 0) _chats[i].unread = 0;
+        });
+      }
+    }
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
@@ -1010,16 +1484,25 @@ class _ChatListPageState extends State<ChatListPage> {
           (c) => !_archivedIds.contains(c.id) && !_hiddenIds.contains(c.id),
         )
         .toList();
-    final pinnedChats = visibleChats
+    // Filter pills (v1.1.26): All = everything; Group = groups
+    // only; Request = incoming requests + sent requests only.
+    final filteredChats = switch (_filter) {
+      _InboxFilter.group => visibleChats.where((c) => c.isGroup).toList(),
+      _InboxFilter.request => visibleChats.where((c) => c.isRequest).toList(),
+      _InboxFilter.all => visibleChats,
+    };
+    final pinnedChats = filteredChats
         .where((c) => _pinnedIds.contains(c.id))
         .toList();
-    final otherChats = visibleChats
+    final otherChats = filteredChats
         .where((c) => !_pinnedIds.contains(c.id))
         .toList();
-    final archivedChats = _chats
-        .where((c) => _archivedIds.contains(c.id))
-        .toList();
-    final hiddenChats = _chats.where((c) => _hiddenIds.contains(c.id)).toList();
+    final archivedChats = _filter == _InboxFilter.all
+        ? _chats.where((c) => _archivedIds.contains(c.id)).toList()
+        : <ChatItem>[];
+    final hiddenChats = _filter == _InboxFilter.all
+        ? _chats.where((c) => _hiddenIds.contains(c.id)).toList()
+        : <ChatItem>[];
     return Scaffold(
       floatingActionButton: FloatingActionButton(
         heroTag: 'new-chat',
@@ -1102,6 +1585,10 @@ class _ChatListPageState extends State<ChatListPage> {
                     ),
                     SizedBox(height: Responsive.hPct(context, 0.01)),
                     _signalSearchBar(scheme),
+                    // Filter pills (v1.1.26): All / Group / Request,
+                    // directly under the search bar.
+                    SizedBox(height: Responsive.hPct(context, 0.01)),
+                    _filterPills(scheme),
                   ],
                 ),
               ),
@@ -1131,6 +1618,10 @@ class _ChatListPageState extends State<ChatListPage> {
                   leading: UserAvatar(
                     name: _searchCtrl.text.trim(),
                     color: Colors.teal,
+                    imageUrl: _searchAvatarUrl,
+                    imageFile: _searchAvatarPath != null
+                        ? File(_searchAvatarPath!)
+                        : null,
                   ),
                   title: Text('@${_searchCtrl.text.trim()}'),
                   trailing: FilledButton(
@@ -1155,12 +1646,14 @@ class _ChatListPageState extends State<ChatListPage> {
                 duration: const Duration(milliseconds: 250),
                 child: ListView(
                   key: ValueKey(
-                    'list-${_chats.length}-${requests.length}-${_pinnedIds.length}-${_archivedIds.length}-${_hiddenIds.length}',
+                    'list-${_filter.name}-${_chats.length}-${requests.length}-${_pinnedIds.length}-${_archivedIds.length}-${_hiddenIds.length}',
                   ),
                   padding: const EdgeInsets.only(bottom: 16),
                   children: [
-                    // Requests — hidden when empty.
-                    if (requests.isNotEmpty) ...[
+                    // Requests — hidden when empty, and hidden by
+                    // the Group pill (requests are not groups).
+                    if (requests.isNotEmpty &&
+                        _filter != _InboxFilter.group) ...[
                       const SectionTitle('Requests'),
                       ...requests.map(
                         (r) => AnimatedSize(
@@ -1171,6 +1664,8 @@ class _ChatListPageState extends State<ChatListPage> {
                               leading: UserAvatar(
                                 name: r.username,
                                 color: Colors.teal,
+                                imageUrl: _avatarUrlFor(r.username),
+                                imageFile: _avatarFileFor(r.username),
                               ),
                               title: Text('@${r.username}'),
                               subtitle: Text(
@@ -1205,13 +1700,37 @@ class _ChatListPageState extends State<ChatListPage> {
                         ),
                       ),
                     ],
-                    // Pinned: Note to self + pinned chats.
-                    const SectionTitle('Pinned'),
-                    _chatTile(_noteToSelf),
-                    ...pinnedChats.map(_chatTile),
-                    if (otherChats.isNotEmpty) ...[
-                      const SectionTitle('Chats'),
-                      ...otherChats.map(_chatTile),
+                    // All: Pinned (Note to self + pinned) then
+                    // Chats. Group pill: only groups. Request pill:
+                    // incoming Requests above + sent requests here.
+                    if (_filter == _InboxFilter.all) ...[
+                      const SectionTitle('Pinned'),
+                      _chatTile(_noteToSelf),
+                      ...pinnedChats.map(_chatTile),
+                      if (otherChats.isNotEmpty) ...[
+                        const SectionTitle('Chats'),
+                        ...otherChats.map(_chatTile),
+                      ],
+                    ] else if (_filter == _InboxFilter.group) ...[
+                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
+                        const SectionTitle('Groups'),
+                        ...pinnedChats.map(_chatTile),
+                        ...otherChats.map(_chatTile),
+                      ] else
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                          child: Text('No groups yet — tap + to create one.'),
+                        ),
+                    ] else ...[
+                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
+                        const SectionTitle('Sent requests'),
+                        ...pinnedChats.map(_chatTile),
+                        ...otherChats.map(_chatTile),
+                      ] else if (requests.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                          child: Text('No requests.'),
+                        ),
                     ],
                     // Archived: tap to expand, long-press one to unarchive.
                     if (archivedChats.isNotEmpty) ...[
@@ -1256,6 +1775,55 @@ class _ChatListPageState extends State<ChatListPage> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// Filter pills under the search bar (v1.1.26): All / Group /
+  /// Request. Small pills; selected = filled primary, unselected
+  /// = grey surface. Tapping one filters the list (see build()).
+  Widget _filterPills(ColorScheme scheme) {
+    const labels = {
+      _InboxFilter.all: 'All',
+      _InboxFilter.group: 'Group',
+      _InboxFilter.request: 'Request',
+    };
+    return Row(
+      children: [
+        for (final f in _InboxFilter.values) ...[
+          if (f != _InboxFilter.all) const SizedBox(width: 8),
+          _filterPill(scheme, f, labels[f]!),
+        ],
+      ],
+    );
+  }
+
+  Widget _filterPill(ColorScheme scheme, _InboxFilter f, String label) {
+    final selected = _filter == f;
+    final count = f == _InboxFilter.group
+        ? _chats.where((c) => c.isGroup).length
+        : f == _InboxFilter.request
+        ? FriendRequestStore.instance.incomingList.length +
+              _chats.where((c) => c.isRequest).length
+        : 0;
+    return GestureDetector(
+      onTap: () => setState(() => _filter = f),
+      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        decoration: BoxDecoration(
+          color: selected ? scheme.primary : scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Text(
+          count > 0 ? '$label ($count)' : label,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
+          ),
         ),
       ),
     );
@@ -1326,6 +1894,20 @@ class _ChatListPageState extends State<ChatListPage> {
         ? null
         : TimeFormat.timeLabel(chat.time);
     final pinned = _pinnedIds.contains(chat.id);
+    // Typing in the list (v1.1.26): the tile subtitle becomes
+    // "typing…" in the primary colour while the other side types.
+    // For groups, any member typing shows "@username typing…".
+    String? typingLabel;
+    if (chat.isGroup) {
+      for (final m in chat.members) {
+        if (_typing.containsKey(m)) {
+          typingLabel = '@$m typing…';
+          break;
+        }
+      }
+    } else if (_typing.containsKey(chat.username)) {
+      typingLabel = 'typing…';
+    }
     return ListTile(
       leading: chat.isGroup
           ? CircleAvatar(
@@ -1333,7 +1915,18 @@ class _ChatListPageState extends State<ChatListPage> {
               backgroundColor: Colors.teal,
               child: const Icon(Icons.group_rounded, color: Colors.white),
             )
-          : UserAvatar(name: chat.name, color: chat.avatarColor),
+          // v1.1.26: the photo URL finally reaches the inbox tile —
+          // the old code never passed imageUrl here, so only the
+          // initial letter ever showed. v1.1.27: the SAVED file
+          // wins over the URL, so the photo shows offline too.
+          : UserAvatar(
+              name: chat.name,
+              color: chat.avatarColor,
+              imageUrl: chat.avatarUrl,
+              imageFile: chat.avatarPath != null
+                  ? File(chat.avatarPath!)
+                  : null,
+            ),
       title: Row(
         children: [
           Expanded(
@@ -1353,11 +1946,21 @@ class _ChatListPageState extends State<ChatListPage> {
           ],
         ],
       ),
-      subtitle: Text(
-        chat.lastMessage,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
+      subtitle: typingLabel != null
+          ? Text(
+              typingLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: scheme.primary,
+                fontWeight: FontWeight.w600,
+              ),
+            )
+          : Text(
+              chat.lastMessage,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
       trailing: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.end,

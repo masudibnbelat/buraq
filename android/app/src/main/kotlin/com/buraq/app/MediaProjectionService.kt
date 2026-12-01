@@ -1,5 +1,5 @@
-// Location: android/app/src/main/kotlin/com/example/signalclone/MediaProjectionService.kt
-package com.example.signalclone
+// Location: android/app/src/main/kotlin/com/buraq/app/MediaProjectionService.kt
+package com.buraq.app
 
 import android.app.Notification
 import android.app.NotificationChannel

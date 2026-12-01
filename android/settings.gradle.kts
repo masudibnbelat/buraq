@@ -24,6 +24,9 @@ plugins {
     // the app module that must NOT apply kotlin-android under AGP 9.
     id("com.android.application") version "9.3.1" apply false
     id("org.jetbrains.kotlin.android") version "2.4.0" apply false
+    // v1.1.29 — Firebase google-services plugin (apply false here;
+    // the app module applies it). No card, free FCM.
+    id("com.google.gms.google-services") version "4.4.2" apply false
 }
 
 include(":app")

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import 'responsive.dart';
@@ -7,28 +9,33 @@ import 'responsive.dart';
 ///
 /// Shared avatar: photo when it loads, initial letter otherwise.
 ///
-/// BUG FIX (v1.1.13): this used to be a StatelessWidget that dropped
-/// the initial-letter child whenever [imageUrl] was non-null — even
-/// when the photo 404'd (the normal case: most users have no photo).
-/// The result was a bare coloured disc with no letter — in a voice
-/// bubble, whose own colour IS the avatar colour, the disc vanished
-/// into the bubble and only the little mic badge was visible. Now
-/// the load failure is tracked in state and the letter comes back.
+/// Priority (v1.1.27): saved local file [imageFile] first — that
+/// is what makes inbox photos show OFFLINE — then the network
+/// [imageUrl], then the initial letter. A failed file falls back
+/// to the network URL; a failed network load falls back to the
+/// letter, exactly as before.
 class UserAvatar extends StatefulWidget {
-  const UserAvatar(
-      {super.key,
-      required this.name,
-      required this.color,
-      this.radius = 24,
-      this.online = false,
-      this.imageUrl});
+  const UserAvatar({
+    super.key,
+    required this.name,
+    required this.color,
+    this.radius = 24,
+    this.online = false,
+    this.imageUrl,
+    this.imageFile,
+  });
   final String name;
   final Color color;
   final double radius;
   final bool online;
+
   /// Server avatar image URL. When set and it loads, the photo is
   /// shown; when it fails (or is null) the initial letter shows.
   final String? imageUrl;
+
+  /// Photo file saved on this phone (AvatarCache). Wins over
+  /// [imageUrl] when set — the offline path.
+  final File? imageFile;
 
   @override
   State<UserAvatar> createState() => _UserAvatarState();
@@ -36,18 +43,23 @@ class UserAvatar extends StatefulWidget {
 
 class _UserAvatarState extends State<UserAvatar> {
   bool _imageFailed = false;
+  bool _fileFailed = false;
 
   @override
   void didUpdateWidget(UserAvatar old) {
     super.didUpdateWidget(old);
     // A different photo URL gets a fresh load attempt.
     if (old.imageUrl != widget.imageUrl) _imageFailed = false;
+    // A different saved file gets a fresh load attempt.
+    if (old.imageFile?.path != widget.imageFile?.path) _fileFailed = false;
   }
 
   @override
   Widget build(BuildContext context) {
     final initial = widget.name.isEmpty ? '?' : widget.name[0].toUpperCase();
-    final showImage = widget.imageUrl != null && !_imageFailed;
+    final showFile = widget.imageFile != null && !_fileFailed;
+    final showImage = !showFile && widget.imageUrl != null && !_imageFailed;
+    final showAnyImage = showFile || showImage;
     return Stack(
       children: [
         CircleAvatar(
@@ -55,20 +67,34 @@ class _UserAvatarState extends State<UserAvatar> {
           backgroundColor: widget.color,
           // Luminance-based letter colour: white on dark avatars,
           // black on light ones — never washed out either way.
-          backgroundImage:
-              showImage ? NetworkImage(widget.imageUrl!) : null,
-          onBackgroundImageError: showImage
+          backgroundImage: showFile
+              ? FileImage(widget.imageFile!)
+              : showImage
+              ? NetworkImage(widget.imageUrl!)
+              : null,
+          onBackgroundImageError: showAnyImage
               ? (_, __) {
-                  if (mounted) setState(() => _imageFailed = true);
+                  if (mounted) {
+                    setState(() {
+                      if (showFile) {
+                        _fileFailed = true;
+                      } else {
+                        _imageFailed = true;
+                      }
+                    });
+                  }
                 }
               : null,
-          child: showImage
+          child: showAnyImage
               ? null
-              : Text(initial,
+              : Text(
+                  initial,
                   style: TextStyle(
-                      color: ThemeController.onColor(widget.color),
-                      fontWeight: FontWeight.bold,
-                      fontSize: widget.radius * 0.8)),
+                    color: ThemeController.onColor(widget.color),
+                    fontWeight: FontWeight.bold,
+                    fontSize: widget.radius * 0.8,
+                  ),
+                ),
         ),
         if (widget.online)
           Positioned(
@@ -80,7 +106,10 @@ class _UserAvatarState extends State<UserAvatar> {
               decoration: BoxDecoration(
                 color: Colors.green,
                 shape: BoxShape.circle,
-                border: Border.all(color: Theme.of(context).scaffoldBackgroundColor, width: 2),
+                border: Border.all(
+                  color: Theme.of(context).scaffoldBackgroundColor,
+                  width: 2,
+                ),
               ),
             ),
           ),
@@ -90,7 +119,12 @@ class _UserAvatarState extends State<UserAvatar> {
 }
 
 class EmptyState extends StatelessWidget {
-  const EmptyState({super.key, required this.icon, required this.title, required this.subtitle});
+  const EmptyState({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+  });
   final IconData icon;
   final String title;
   final String subtitle;
@@ -108,11 +142,23 @@ class EmptyState extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 56, color: Theme.of(context).colorScheme.primary),
+              Icon(
+                icon,
+                size: 56,
+                color: Theme.of(context).colorScheme.primary,
+              ),
               const SizedBox(height: 16),
-              Text(title, style: Theme.of(context).textTheme.titleMedium, textAlign: TextAlign.center),
+              Text(
+                title,
+                style: Theme.of(context).textTheme.titleMedium,
+                textAlign: TextAlign.center,
+              ),
               const SizedBox(height: 8),
-              Text(subtitle, style: Theme.of(context).textTheme.bodyMedium, textAlign: TextAlign.center),
+              Text(
+                subtitle,
+                style: Theme.of(context).textTheme.bodyMedium,
+                textAlign: TextAlign.center,
+              ),
             ],
           ),
         ),
@@ -128,13 +174,21 @@ class SectionTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
-      child: Text(text, style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.bold)),
+      child: Text(
+        text,
+        style: TextStyle(
+          color: Theme.of(context).colorScheme.primary,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
     );
   }
 }
 
 void showInfoSnack(BuildContext context, String message) {
-  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message), duration: const Duration(seconds: 2)));
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+  );
 }
 
 Future<void> showInfoDialog(BuildContext context, String title, String body) {
@@ -143,7 +197,12 @@ Future<void> showInfoDialog(BuildContext context, String title, String body) {
     builder: (ctx) => AlertDialog(
       title: Text(title),
       content: Text(body),
-      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('OK'),
+        ),
+      ],
     ),
   );
 }

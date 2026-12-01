@@ -1,6 +1,15 @@
 import 'package:flutter/material.dart';
 
-enum MessageKind { text, image, video, voice, drawing, document, system, sticker }
+enum MessageKind {
+  text,
+  image,
+  video,
+  voice,
+  drawing,
+  document,
+  system,
+  sticker,
+}
 
 /// Delivery status of MY OWN messages. Driven ONLY by real server /
 /// recipient events — never by a UI timer:
@@ -167,7 +176,8 @@ class ChatMessage {
       mediaKind: j['mediaKind'] as String?,
       viewOnce: j['viewOnce'] as bool? ?? false,
       viewOnceOpened: j['viewOnceOpened'] as bool? ?? false,
-      waveform: (j['waveform'] as List?)
+      waveform:
+          (j['waveform'] as List?)
               ?.map((e) => (e as num).toDouble())
               .toList() ??
           const [],
@@ -206,6 +216,8 @@ class ChatItem {
     this.members = const [],
     this.online = false,
     this.isRequest = false,
+    this.avatarUrl,
+    this.avatarPath,
   });
 
   final String id;
@@ -227,6 +239,16 @@ class ChatItem {
   final List<String> members;
   final bool online;
   final bool isRequest;
+
+  /// Server avatar image URL for this contact (null = no photo
+  /// known / group / note-to-self — UserAvatar then shows the
+  /// initial letter). v1.1.26: Home fills this from the cached
+  /// profile, so the inbox list finally shows real photos.
+  final String? avatarUrl;
+
+  /// Saved photo file on this phone (AvatarCache, v1.1.27) — the
+  /// offline avatar. UserAvatar prefers this over [avatarUrl].
+  final String? avatarPath;
 }
 
 /// Username rules: 4-32 chars (user asked for min 4, was 5),

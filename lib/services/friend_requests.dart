@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'local_db.dart';
+
 /// Friend-request state, stored locally only (shared_preferences).
 /// No server endpoint exists for requests — the existing WebSocket
 /// relay carries them (see ChatService: kind 'request' / 'accept').
@@ -42,10 +44,71 @@ class FriendRequestStore {
   static const _acceptedKey = 'fr_accepted_v1';
   static const _outgoingKey = 'fr_outgoing_v1';
   static const _incomingKey = 'fr_incoming_v1';
+  static const _ownerKey = 'fr_owner_v1';
 
   final Set<String> accepted = <String>{};
   final Set<String> outgoingPending = <String>{};
   final Map<String, IncomingRequest> incoming = <String, IncomingRequest>{};
+
+  /// My username — the owner of these contacts in the SQLite
+  /// contacts table. AuthService sets it on login; load() falls
+  /// back to the stored owner when it was not set yet.
+  String _owner = '';
+  String get owner => _owner;
+
+  /// A different account logging in on this phone must never see
+  /// the previous account's inbox: when the owner changes, the
+  /// old lists are cleared (the SQLite rows stay under the old
+  /// owner and come back if that account logs in again). The
+  /// same account logging in again keeps everything.
+  Future<void> ensureOwner(String username) async {
+    final prefs = await SharedPreferences.getInstance();
+    final stored = prefs.getString(_ownerKey);
+    if (stored == username) {
+      _owner = username;
+      return;
+    }
+    if (stored != null && stored.isNotEmpty) {
+      accepted.clear();
+      outgoingPending.clear();
+      incoming.clear();
+      await prefs.remove(_acceptedKey);
+      await prefs.remove(_outgoingKey);
+      await prefs.remove(_incomingKey);
+    }
+    _owner = username;
+    await prefs.setString(_ownerKey, username);
+  }
+
+  void setOwner(String username) {
+    _owner = username;
+  }
+
+  /// Mirror one contact into the SQLite contacts table (the real
+  /// inbox store — see LocalDb). Fire-and-forget: a mirror failure
+  /// must never break the in-memory request flow.
+  void _mirror(String username, String kind, String lastMessage) {
+    if (_owner.isEmpty || username.isEmpty) return;
+    final owner = _owner;
+    LocalDb.instance
+        .upsertContact(
+          ContactRow(
+            owner: owner,
+            chatId: 'live-$username',
+            username: username,
+            name: username,
+            kind: kind,
+            lastMessage: lastMessage,
+            lastTimeMs: DateTime.now().millisecondsSinceEpoch,
+          ),
+        )
+        .catchError((_) {});
+  }
+
+  void _unmirror(String username) {
+    if (_owner.isEmpty || username.isEmpty) return;
+    LocalDb.instance.deleteContact(_owner, 'live-$username').catchError((_) {});
+  }
 
   bool _loaded = false;
 
@@ -53,6 +116,7 @@ class FriendRequestStore {
     if (_loaded) return;
     _loaded = true;
     final prefs = await SharedPreferences.getInstance();
+    _owner = prefs.getString(_ownerKey) ?? _owner;
     accepted.addAll(prefs.getStringList(_acceptedKey) ?? <String>[]);
     outgoingPending.addAll(prefs.getStringList(_outgoingKey) ?? <String>[]);
     final raw = prefs.getString(_incomingKey);
@@ -62,6 +126,28 @@ class FriendRequestStore {
         for (final e in list) {
           final r = IncomingRequest.fromJson(e as Map<String, dynamic>);
           if (r.username.isNotEmpty) incoming[r.username] = r;
+        }
+      } catch (_) {}
+    }
+    // One-time migration (v1.1.26): the old prefs lists are the
+    // only record of contacts on phones that never had the
+    // SQLite contacts table — copy them there so the inbox can
+    // be rebuilt from SQLite afterwards.
+    if (_owner.isNotEmpty) {
+      try {
+        final existing = await LocalDb.instance.getContacts(_owner);
+        if (existing.isEmpty) {
+          for (final u in accepted) {
+            _mirror(u, 'chat', 'Tap to open chat');
+          }
+          for (final u in outgoingPending) {
+            if (!accepted.contains(u)) {
+              _mirror(u, 'request', 'Request sent — waiting for a reply');
+            }
+          }
+          for (final r in incoming.values) {
+            _mirror(r.username, 'request', r.text);
+          }
         }
       } catch (_) {}
     }
@@ -89,6 +175,7 @@ class FriendRequestStore {
     if (!isAccepted(username)) {
       outgoingPending.add(username);
       await _save();
+      _mirror(username, 'request', 'Request sent — waiting for a reply');
     }
   }
 
@@ -97,6 +184,7 @@ class FriendRequestStore {
     incoming.remove(username);
     accepted.add(username);
     await _save();
+    _mirror(username, 'chat', 'Tap to open chat');
   }
 
   /// Accept an incoming request: unlocks the chat.
@@ -106,6 +194,7 @@ class FriendRequestStore {
   Future<void> decline(String username) async {
     incoming.remove(username);
     await _save();
+    _unmirror(username);
   }
 
   Future<void> addIncoming(String username, String text, DateTime time) async {
@@ -116,6 +205,7 @@ class FriendRequestStore {
       time: time,
     );
     await _save();
+    _mirror(username, 'request', text.isEmpty ? 'Wants to chat' : text);
   }
 
   /// Delete a chat: forget the contact entirely (accepted /
@@ -126,6 +216,7 @@ class FriendRequestStore {
     outgoingPending.remove(username);
     incoming.remove(username);
     await _save();
+    _unmirror(username);
   }
 
   /// Wipe all request state (used on logout so the next account

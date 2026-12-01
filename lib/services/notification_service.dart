@@ -22,19 +22,30 @@ import '../config/api_config.dart';
 ///
 /// HONEST LIMIT — CLOSED APP: when the app is fully closed (swiped
 /// away / killed), no Dart code runs, so no local notification can
-/// fire. True closed-app push needs Firebase Cloud Messaging:
-///   1. The user creates a free Firebase project, adds the Android
-///      app, and puts google-services.json in android/app/.
-///   2. The coordinator adds `firebase_core` + `firebase_messaging`
-///      to pubspec.yaml and initialises Firebase in main.dart.
-///   3. main.dart passes the FCM token to [registerFcmToken] below.
-///   4. The server stores it (POST /users/me/fcm-token, delivery.rs)
-///      and sends via FCM — see [FcmSend] in delivery.rs: it is a
-///      STUB that does nothing until FCM credentials env vars are
-///      set on the server. Until all four steps are done, a message
-///      or call to a fully-closed app will NOT notify — it will be
-///      delivered the next time the app opens. That is stated here
-///      so nobody ships this believing push "just works".
+/// fire. True closed-app push needs Firebase Cloud Messaging, wired
+/// in v1.1.29 (client side):
+///   1. DONE — free Firebase project buraq-69, Android app
+///      com.buraq.app, google-services.json in android/app/.
+///   2. DONE — `firebase_core` + `firebase_messaging` in pubspec,
+///      Firebase initialised in main.dart, background handler
+///      registered before runApp.
+///   3. DONE — main.dart passes the FCM token to [registerFcmToken]
+///      below (via FcmService, after login + on token refresh).
+///   4. SERVER SIDE (separate work) — the server stores the token
+///      (POST /users/me/fcm-token) and sends via FCM when a
+///      message/call finds the peer offline. It needs
+///      FCM_PROJECT_ID=buraq-69 + FCM_SERVICE_ACCOUNT_JSON set as
+///      Render env vars; until then try_send_fcm_push only logs
+///      "FCM not configured" and a message/call to a fully-closed
+///      app will NOT notify — it is delivered the next time the
+///      app opens. That is stated here so nobody ships this
+///      believing push "just works" before the server env vars
+///      are set.
+///
+/// HONEST LIMIT — LIVE CALL TO A FULLY-CLOSED APP (even with FCM):
+/// the WebRTC offer needs a live socket, so the caller sees the
+/// peer offline and the closed phone gets a missed-call
+/// notification instead of a ringing call.
 ///
 /// What DOES work now: app in foreground or background (not killed)
 /// — incoming messages notify fast, and an incoming call shows a
@@ -47,6 +58,12 @@ class NotificationService {
 
   static const _messagesChannelId = 'buraq_messages';
   static const _callsChannelId = 'buraq_calls';
+
+  /// Channel ids, public so the FCM background handler in main.dart
+  /// (a separate isolate with no access to the singleton) shows on
+  /// the exact same channels as the foreground path.
+  static const messageChannelId = _messagesChannelId;
+  static const callChannelId = _callsChannelId;
   static const _messageNotificationId = 1001;
   static const _callNotificationId = 1002;
 
@@ -113,11 +130,15 @@ class NotificationService {
   }
 
   /// Ask for notification + full-screen-intent permission once.
-  /// Fire-and-forget: never awaited before the first frame. If the
-  /// user says no, notifications simply never appear — messaging
-  /// still works in-app.
+  /// Fire-and-forget: never awaited before the first frame. v1.1.26:
+  /// this used to return silently when init() had not finished
+  /// yet (`if (!_ready) return`) — main() calls init() unawaited
+  /// and this post-frame, so the race skipped the permission
+  /// dialog entirely on Android 13+ and no notification ever
+  /// appeared. Now it waits for init (up to ~2s) first.
   Future<void> requestPermissions() async {
-    if (!_ready || kIsWeb) return;
+    if (kIsWeb) return;
+    if (!await _ensureReady()) return;
     // Android 13+: ask once.
     try {
       await _plugin

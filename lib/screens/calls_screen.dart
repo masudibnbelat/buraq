@@ -1,13 +1,27 @@
+// Location: lib/screens/calls_screen.dart
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import '../services/api_client.dart';
 import '../services/call_service.dart';
+import '../services/local_db.dart';
 import '../widgets/common.dart';
 
 /// Real 1-1 WebRTC call screen. Everything lives in CallService —
 /// this widget only renders its state. Opened from a chat's call
 /// buttons, a visitor profile, or by Home when an offer arrives.
 /// Back button mid-call hangs up (or declines an incoming call).
+///
+/// v1.1.26 redesign (Buraq style): off-black #1B1B1B gradient, never
+/// pure black; big avatar WITH the peer's real photo; a status pill
+/// (Ringing… / Calling… / Connecting… / timer) so the caller can
+/// always tell whether the call went out; a pulsing ring around the
+/// avatar while it rings; big LABELLED green Receive / red Decline
+/// buttons; and — the user asked for it plainly — an OUTGOING video
+/// call shows MY OWN CAMERA FULL SCREEN until the other side
+/// answers, then remote full-screen + self as PiP.
 class CallScreen extends StatefulWidget {
   const CallScreen({super.key});
 
@@ -15,16 +29,62 @@ class CallScreen extends StatefulWidget {
   State<CallScreen> createState() => _CallScreenState();
 }
 
-class _CallScreenState extends State<CallScreen> {
+class _CallScreenState extends State<CallScreen>
+    with SingleTickerProviderStateMixin {
   final _svc = CallService.instance;
+  late final AnimationController _pulse;
+  String? _peerAvatarUrl;
+  bool _peerHasAvatar = false;
 
   @override
   void initState() {
     super.initState();
     _svc.status.addListener(_onStatus);
+    _pulse = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1600),
+    )..repeat();
     if (_svc.status.value == CallStatus.ended) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _leave());
     }
+    _loadPeerAvatar();
+  }
+
+  /// The peer's photo: SQLite profile cache first (works offline),
+  /// then a live getProfile when online. Never blocks the screen.
+  Future<void> _loadPeerAvatar() async {
+    final username = _svc.peerUsername;
+    if (username.isEmpty) return;
+    try {
+      final cached = await LocalDb.instance.getProfileCached(username);
+      if (cached != null && cached.hasAvatar && mounted) {
+        setState(() {
+          _peerHasAvatar = true;
+          _peerAvatarUrl = ApiClient().avatarUrl(username);
+        });
+        return;
+      }
+    } catch (_) {}
+    try {
+      final data = await ApiClient().getProfile(username);
+      final has = data['has_avatar'] as bool? ?? false;
+      final display = data['display_name'] as String?;
+      unawaited(
+        LocalDb.instance.setProfile(
+          CachedProfile(
+            username: username,
+            displayName: display,
+            hasAvatar: has,
+          ),
+        ),
+      );
+      if (has && mounted) {
+        setState(() {
+          _peerHasAvatar = true;
+          _peerAvatarUrl = ApiClient().avatarUrl(username);
+        });
+      }
+    } catch (_) {}
   }
 
   void _onStatus() {
@@ -81,6 +141,30 @@ class _CallScreenState extends State<CallScreen> {
     );
   }
 
+  /// A round call button with a label underneath it, so the action
+  /// is readable at a glance (Receive / Decline / End).
+  Widget _labelledButton({
+    required IconData icon,
+    required String label,
+    required Color background,
+    required VoidCallback? onPressed,
+    bool busy = false,
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _roundButton(
+          icon: busy ? Icons.hourglass_top_rounded : icon,
+          background: background,
+          onPressed: onPressed,
+          size: 68,
+        ),
+        const SizedBox(height: 8),
+        Text(label, style: const TextStyle(color: Colors.white, fontSize: 13)),
+      ],
+    );
+  }
+
   Widget _avatar(double radius) {
     final scheme = Theme.of(context).colorScheme;
     return UserAvatar(
@@ -89,11 +173,69 @@ class _CallScreenState extends State<CallScreen> {
           : _svc.peerDisplayName,
       color: scheme.primary,
       radius: radius,
+      imageUrl: _peerHasAvatar ? _peerAvatarUrl : null,
     );
   }
 
+  /// Pulsing rings around the avatar while the call rings.
+  Widget _pulsingAvatar(double radius) {
+    return AnimatedBuilder(
+      animation: _pulse,
+      builder: (context, child) {
+        final t = _pulse.value;
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            for (var i = 0; i < 2; i++)
+              Container(
+                width: radius * 2 + 28 * (((t + i * 0.5) % 1.0)),
+                height: radius * 2 + 28 * (((t + i * 0.5) % 1.0)),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: Colors.white.withValues(
+                      alpha: 0.35 * (1 - ((t + i * 0.5) % 1.0)),
+                    ),
+                    width: 2,
+                  ),
+                ),
+              ),
+            child!,
+          ],
+        );
+      },
+      child: _avatar(radius),
+    );
+  }
+
+  /// Small status pill: "Ringing…", "Calling…", "Connecting…".
+  Widget _statusPill(String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          color: Colors.white.withValues(alpha: 0.9),
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+    );
+  }
+
+  static const _bgGradient = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [Color(0xFF1B1B1B), Color(0xFF101012)],
+  );
+
   @override
   void dispose() {
+    _pulse.dispose();
     _svc.status.removeListener(_onStatus);
     super.dispose();
   }
@@ -107,7 +249,7 @@ class _CallScreenState extends State<CallScreen> {
         if (didPop) _onPopped();
       },
       child: Scaffold(
-        backgroundColor: Colors.black,
+        backgroundColor: const Color(0xFF1B1B1B),
         body: ValueListenableBuilder<CallStatus>(
           valueListenable: _svc.status,
           builder: (context, status, _) {
@@ -125,23 +267,63 @@ class _CallScreenState extends State<CallScreen> {
                   accept: true,
                 );
               case CallStatus.calling:
+                // "Calling…" for an outgoing call, "Connecting…"
+                // once the other side answered and ICE is working.
                 return _ringingBody(
                   scheme: scheme,
                   name: name,
-                  subtitle: 'Calling…',
+                  subtitle: _svc.wasAnswered ? 'Connecting…' : 'Calling…',
                   accept: false,
                 );
               case CallStatus.connected:
                 return _connectedBody(scheme: scheme, name: name);
               case CallStatus.ended:
-                return Center(
-                  child: Text(
-                    _svc.endReason.isEmpty ? 'Call ended' : _svc.endReason,
-                    style: const TextStyle(color: Colors.white, fontSize: 17),
+                return Container(
+                  decoration: const BoxDecoration(gradient: _bgGradient),
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _svc.endReason.isEmpty
+                              ? 'Call ended'
+                              : _svc.endReason,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (_svc.lastError.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 32),
+                            child: Text(
+                              _svc.lastError,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.7),
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                 );
               case CallStatus.idle:
-                return const SizedBox.shrink();
+                // Never a blank black screen: idle here means the
+                // call is gone, so say so instead of showing nothing.
+                return Container(
+                  decoration: const BoxDecoration(gradient: _bgGradient),
+                  child: const Center(
+                    child: Text(
+                      'Call ended',
+                      style: TextStyle(color: Colors.white, fontSize: 17),
+                    ),
+                  ),
+                );
             }
           },
         ),
@@ -155,77 +337,119 @@ class _CallScreenState extends State<CallScreen> {
     required String subtitle,
     required bool accept,
   }) {
-    // Outgoing video call: show the self camera preview (same
-    // 108x144 rounded PiP as the connected screen) once the local
-    // stream exists — the caller should see themself while it
-    // rings, not a black screen.
-    final showSelfPreview =
+    // OUTGOING VIDEO: my own camera FULL SCREEN while it rings —
+    // the caller sees themself until the other side answers, not
+    // a black screen and not a tiny preview. After connect, the
+    // remote video takes full screen and self becomes the PiP.
+    final showSelfFullScreen =
         !accept && _svc.isVideo && _svc.renderersReady && _svc.hasLocalVideo;
-    return SafeArea(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
+    return Container(
+      decoration: const BoxDecoration(gradient: _bgGradient),
+      child: Stack(
         children: [
-          if (showSelfPreview) ...[
-            ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: SizedBox(
-                width: 108,
-                height: 144,
-                child: RTCVideoView(
-                  _svc.localRenderer,
-                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                  mirror: true,
+          if (showSelfFullScreen)
+            Positioned.fill(
+              child: RTCVideoView(
+                _svc.localRenderer,
+                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                mirror: true,
+              ),
+            ),
+          if (showSelfFullScreen)
+            Positioned.fill(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.45),
+                      Colors.transparent,
+                      Colors.black.withValues(alpha: 0.65),
+                    ],
+                  ),
                 ),
               ),
             ),
-            const SizedBox(height: 20),
-          ] else
-            _avatar(56),
-          const SizedBox(height: 20),
-          Text(
-            name,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 24,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            subtitle,
-            style: TextStyle(color: Colors.white.withValues(alpha: 0.7)),
-          ),
-          const SizedBox(height: 64),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              if (accept) ...[
-                _roundButton(
-                  icon: Icons.call_rounded,
-                  background: Colors.green,
-                  onPressed: () async {
-                    final ok = await _svc.acceptIncoming();
-                    if (!ok && mounted) {
-                      showInfoSnack(
-                        context,
-                        _svc.lastError.isEmpty
-                            ? 'Could not answer the call.'
-                            : _svc.lastError,
-                      );
-                    }
-                  },
-                  size: 64,
+          SafeArea(
+            child: Column(
+              children: [
+                const Spacer(),
+                if (!showSelfFullScreen) _pulsingAvatar(56),
+                const SizedBox(height: 20),
+                Text(
+                  name,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 26,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-                const SizedBox(width: 48),
+                const SizedBox(height: 4),
+                Text(
+                  '@${_svc.peerUsername}',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.65),
+                    fontSize: 14,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                _statusPill(subtitle),
+                if (accept && _svc.lastError.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 32),
+                    child: Text(
+                      _svc.lastError,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.8),
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ],
+                const Spacer(),
+                ValueListenableBuilder<bool>(
+                  valueListenable: _svc.accepting,
+                  builder: (_, accepting, _) => Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (accept) ...[
+                        _labelledButton(
+                          icon: Icons.call_rounded,
+                          label: accepting ? 'Connecting…' : 'Receive',
+                          background: Colors.green,
+                          busy: accepting,
+                          onPressed: accepting
+                              ? null
+                              : () async {
+                                  final ok = await _svc.acceptIncoming();
+                                  if (!ok && mounted) {
+                                    showInfoSnack(
+                                      context,
+                                      _svc.lastError.isEmpty
+                                          ? 'Could not answer the call.'
+                                          : _svc.lastError,
+                                    );
+                                  }
+                                },
+                        ),
+                        const SizedBox(width: 56),
+                      ],
+                      _labelledButton(
+                        icon: Icons.call_end_rounded,
+                        label: accept ? 'Decline' : 'End',
+                        background: Colors.red,
+                        onPressed: () =>
+                            accept ? _svc.declineIncoming() : _svc.hangup(),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 36),
               ],
-              _roundButton(
-                icon: Icons.call_end_rounded,
-                background: Colors.red,
-                onPressed: () =>
-                    accept ? _svc.declineIncoming() : _svc.hangup(),
-                size: 64,
-              ),
-            ],
+            ),
           ),
         ],
       ),
@@ -247,13 +471,7 @@ class _CallScreenState extends State<CallScreen> {
         else
           Positioned.fill(
             child: Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0xFF1B1B1B), Color(0xFF141416)],
-                ),
-              ),
+              decoration: const BoxDecoration(gradient: _bgGradient),
               child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -266,6 +484,14 @@ class _CallScreenState extends State<CallScreen> {
                         color: Colors.white,
                         fontSize: 24,
                         fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '@${_svc.peerUsername}',
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.65),
+                        fontSize: 14,
                       ),
                     ),
                   ],
