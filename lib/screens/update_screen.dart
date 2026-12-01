@@ -9,11 +9,14 @@ import '../widgets/responsive.dart';
 /// both open this sheet, and the check + download happen right
 /// inside it.
 ///
-/// Design (v1.1.22): slim on purpose — NO icon, NO title, NO
-/// descriptions. Just one short status line, the Installed /
-/// Latest version cards, and the action (Download / Install when
-/// an update exists, "Check again" otherwise). The sheet is small
-/// and content-sized.
+/// Design (v1.1.23): even smaller and cleaner — ONLY the version
+/// check. One status pill (Latest version / Update available /
+/// Checking… / Couldn't check), one compact Installed-vs-Latest
+/// comparison row, and the action. No icon, no title, no
+/// descriptions, no extra text. While downloading, the action
+/// becomes a ROUND progress ring with the % inside it; while
+/// installing, an indeterminate ring. The sheet is small and
+/// content-sized.
 ///
 /// States (kept honest, never a lie):
 /// * an update exists → version cards + Download / Install.
@@ -111,6 +114,7 @@ class _UpdateSheetState extends State<_UpdateSheet> {
   bool _downloading = false;
   double _progress = 0;
   String? _downloadedPath;
+  bool _installing = false;
   String? _error;
   bool _noRelease = false;
 
@@ -188,8 +192,11 @@ class _UpdateSheetState extends State<_UpdateSheet> {
   Future<void> _install() async {
     final path = _downloadedPath;
     if (path == null) return;
+    setState(() => _installing = true);
     final ok = await AppUpdater.instance.installApk(path);
-    if (!ok && mounted) {
+    if (!mounted) return;
+    setState(() => _installing = false);
+    if (!ok) {
       showInfoSnack(context, 'Could not open the installer. Try again.');
     }
   }
@@ -203,29 +210,63 @@ class _UpdateSheetState extends State<_UpdateSheet> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final latest = _latest;
-    final muted = TextStyle(color: scheme.onSurfaceVariant, fontSize: 13);
     final upToDate = _upToDate;
 
-    // One short status line for the current state.
-    final String status;
+    // Status pill: one short label for the current state — the only
+    // text in the sheet besides the versions themselves. Green for
+    // latest (same green as the Settings About card), red when an
+    // update is available.
+    final IconData pillIcon;
+    final String pillLabel;
+    final Color pillBg;
+    final Color pillFg;
     if (_checking) {
-      status = 'Checking for updates…';
+      pillIcon = Icons.refresh_rounded;
+      pillLabel = 'Checking…';
+      pillBg = scheme.surfaceContainerHighest;
+      pillFg = scheme.onSurfaceVariant;
     } else if (latest != null) {
-      status = 'A new version is available.';
+      pillIcon = Icons.system_update_rounded;
+      pillLabel = 'Update available';
+      pillBg = scheme.errorContainer;
+      pillFg = scheme.onErrorContainer;
     } else if (upToDate) {
-      status = 'You are up to date.';
+      pillIcon = Icons.check_circle_rounded;
+      pillLabel = 'Latest version';
+      pillBg = Colors.green.withValues(alpha: 0.14);
+      pillFg = Colors.green;
     } else if (_noRelease) {
-      status = 'No update published yet';
+      pillIcon = Icons.info_outline_rounded;
+      pillLabel = 'No update published yet';
+      pillBg = scheme.surfaceContainerHighest;
+      pillFg = scheme.onSurfaceVariant;
     } else if (_error != null) {
-      status = "Couldn't check for updates.";
+      pillIcon = Icons.error_outline_rounded;
+      pillLabel = "Couldn't check for updates";
+      pillBg = scheme.errorContainer;
+      pillFg = scheme.onErrorContainer;
     } else {
-      status = '';
+      pillIcon = Icons.info_outline_rounded;
+      pillLabel = '';
+      pillBg = scheme.surfaceContainerHighest;
+      pillFg = scheme.onSurfaceVariant;
     }
+
+    // Latest shows the version the check actually saw; "—" only
+    // while it is genuinely unknown — and then the pill above never
+    // claims up-to-date (see _upToDate).
+    final latestVersion =
+        latest?.version ?? _latestKnown ?? (_checking ? '…' : '—');
 
     return ResponsiveCenter(
       maxWidth: 600,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+        padding: EdgeInsets.fromLTRB(
+          Responsive.horizontalPadding(context),
+          8,
+          Responsive.horizontalPadding(context),
+          20,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -241,7 +282,6 @@ class _UpdateSheetState extends State<_UpdateSheet> {
                 ),
               ),
             ),
-            const SizedBox(height: 8),
             // Close button, top-right.
             Align(
               alignment: Alignment.centerRight,
@@ -251,120 +291,127 @@ class _UpdateSheetState extends State<_UpdateSheet> {
                 visualDensity: VisualDensity.compact,
               ),
             ),
-            // One short status line for the current state — nothing
-            // else. No icon, no title, no descriptions.
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_checking)
-                  const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                if (_checking) const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    status,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: upToDate
-                          ? Colors.green
-                          : _error != null && latest == null
-                          ? scheme.error
-                          : scheme.onSurfaceVariant,
-                    ),
-                  ),
+            // Status pill, centred.
+            Center(
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 8,
                 ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            // Version cards: Installed / Latest, side by side.
-            // Latest shows the version the check actually saw; "—"
-            // only while it is genuinely unknown (check failed or
-            // no release) — and then the status above never claims
-            // up-to-date (see _upToDate).
-            Row(
-              children: [
-                Expanded(
-                  child: _VersionCard(
-                    label: 'Installed',
-                    version: _current ?? '…',
-                    scheme: scheme,
-                  ),
+                decoration: BoxDecoration(
+                  color: pillBg,
+                  borderRadius: BorderRadius.circular(20),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _VersionCard(
-                    label: 'Latest',
-                    version:
-                        latest?.version ??
-                        _latestKnown ??
-                        (_checking ? '…' : '—'),
-                    scheme: scheme,
-                    highlight: latest != null,
-                  ),
-                ),
-              ],
-            ),
-            // Update available: Download / Install, nothing else.
-            if (latest != null) ...[
-              const SizedBox(height: 16),
-              _downloadedPath == null
-                  ? (_downloading
-                        ? Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(4),
-                                child: LinearProgressIndicator(
-                                  value: _progress,
-                                  minHeight: 6,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                'Downloading… ${(_progress * 100).toStringAsFixed(0)}%',
-                                textAlign: TextAlign.center,
-                                style: muted,
-                              ),
-                            ],
-                          )
-                        : SizedBox(
-                            width: double.infinity,
-                            child: FilledButton.icon(
-                              onPressed: _download,
-                              icon: const Icon(Icons.download_rounded),
-                              label: Text(
-                                'Download ${latest.version}${_sizeLabel(latest.sizeBytes)}',
-                              ),
-                            ),
-                          ))
-                  : SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: _install,
-                        icon: const Icon(Icons.install_mobile_rounded),
-                        label: const Text('Install update'),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_checking)
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: pillFg,
+                        ),
+                      )
+                    else
+                      Icon(pillIcon, size: 16, color: pillFg),
+                    const SizedBox(width: 6),
+                    Text(
+                      pillLabel,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: pillFg,
                       ),
                     ),
+                  ],
+                ),
+              ),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.018)),
+            // Installed vs Latest — one compact comparison row.
+            _VersionCompare(
+              installed: _current ?? '…',
+              latest: latestVersion,
+              latestHighlight: latest != null,
+              scheme: scheme,
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.018)),
+            // The only action. While downloading, the button
+            // becomes a ROUND progress ring with the % inside it;
+            // while installing, an indeterminate ring.
+            if (latest != null && _downloadedPath == null) ...[
+              if (_downloading)
+                Center(
+                  child: SizedBox(
+                    width: 64,
+                    height: 64,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        SizedBox.expand(
+                          child: CircularProgressIndicator(
+                            value: _progress,
+                            strokeWidth: 5,
+                          ),
+                        ),
+                        Text(
+                          '${(_progress * 100).round()}%',
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _download,
+                    icon: const Icon(Icons.download_rounded),
+                    label: Text(
+                      'Download ${latest.version}${_sizeLabel(latest.sizeBytes)}',
+                    ),
+                  ),
+                ),
+            ] else if (latest != null) ...[
+              if (_installing)
+                const Center(
+                  child: SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: CircularProgressIndicator(strokeWidth: 4),
+                  ),
+                )
+              else
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _install,
+                    icon: const Icon(Icons.install_mobile_rounded),
+                    label: const Text('Install update'),
+                  ),
+                ),
             ],
-            // Check / download errors.
+            // Check errors: the plain reason, one short line.
             if (_error != null) ...[
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
               Text(
                 _error!,
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, color: scheme.error),
               ),
             ],
-            const SizedBox(height: 8),
+            const SizedBox(height: 4),
             Center(
               child: TextButton.icon(
-                onPressed: _checking ? null : _check,
+                onPressed: (_checking || _downloading || _installing)
+                    ? null
+                    : _check,
                 icon: const Icon(Icons.refresh_rounded, size: 18),
                 label: const Text('Check again'),
               ),
@@ -376,21 +423,21 @@ class _UpdateSheetState extends State<_UpdateSheet> {
   }
 }
 
-/// One version card: small label on top, big version below.
-/// The Latest card tints its version in the theme blue when an
-/// update is actually available.
-class _VersionCard extends StatelessWidget {
-  const _VersionCard({
-    required this.label,
-    required this.version,
+/// Installed vs Latest in ONE compact row: two version cells with
+/// a small arrow between them. The Latest version tints in the
+/// theme blue when an update is actually available.
+class _VersionCompare extends StatelessWidget {
+  const _VersionCompare({
+    required this.installed,
+    required this.latest,
     required this.scheme,
-    this.highlight = false,
+    this.latestHighlight = false,
   });
 
-  final String label;
-  final String version;
+  final String installed;
+  final String latest;
   final ColorScheme scheme;
-  final bool highlight;
+  final bool latestHighlight;
 
   @override
   Widget build(BuildContext context) {
@@ -400,20 +447,56 @@ class _VersionCard extends StatelessWidget {
         color: scheme.surfaceContainerHighest,
         borderRadius: BorderRadius.circular(16),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
         children: [
-          Text(
-            label,
-            style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Installed',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  installed,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 4),
-          Text(
-            version,
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w700,
-              color: highlight ? scheme.primary : null,
+          Icon(
+            Icons.arrow_forward_rounded,
+            size: 18,
+            color: scheme.onSurfaceVariant,
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  'Latest',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  latest,
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                    color: latestHighlight ? scheme.primary : null,
+                  ),
+                ),
+              ],
             ),
           ),
         ],

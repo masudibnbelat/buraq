@@ -9,15 +9,15 @@ import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
-import 'profile_screen.dart';
-import 'qr_page.dart';
+import 'invite_sheet.dart';
 import 'update_screen.dart';
 
 /// Settings, redesigned: big profile header on top (photo, name,
 /// username), then the necessary settings only, each in a card.
 /// No descriptions under the rows — titles only. All sizes are %
-/// of the screen so the layout never breaks. No Appearance section:
-/// the theme sun/moon toggle lives in the top corner.
+/// of the screen so the layout never breaks. The QR code button
+/// lives in the top corner; the theme is a "Dark mode" card below
+/// the profile header (v1.1.23).
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -46,6 +46,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _displayName = '';
   bool _hasAvatar = false;
   bool _uploadingAvatar = false;
+
+  /// About / bio — local-only, SAME storage as the Profile screen
+  /// (v1.1.23): prefs key 'profile_bio_v1'. The server profile has
+  /// no bio field, so there is no API call for this.
+  static const _bioKey = 'profile_bio_v1';
+  String _bio = '';
 
   String get _me => AuthService.instance.username ?? '';
 
@@ -110,6 +116,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (local != null && local.isNotEmpty && mounted) {
       setState(() => _displayName = local);
     }
+    final savedBio = prefs.getString(_bioKey);
+    if (savedBio != null && mounted) setState(() => _bio = savedBio);
     try {
       final profile = await ApiClient().getProfile(_me);
       if (!mounted) return;
@@ -334,6 +342,79 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  /// Bio is local-only: the server profile has no bio field.
+  /// Same dialog + same prefs key as the Profile screen's
+  /// _editBio — do not invent a new About field or API.
+  Future<void> _editBio() async {
+    final result = await _askEdit(
+      context,
+      title: 'About',
+      initial: _bio,
+      hint: 'Write something about yourself',
+      maxLength: 140,
+      maxLines: 3,
+    );
+    if (result == null || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_bioKey, result);
+    if (mounted) setState(() => _bio = result);
+    if (mounted) showInfoSnack(context, 'Bio updated.');
+  }
+
+  /// Edit dialog input — the same light outline border the
+  /// outlined buttons have, primary ring on focus. Mirrors the
+  /// Profile screen's _askEdit exactly.
+  InputDecoration _editDecoration(BuildContext context, String hint) {
+    final scheme = Theme.of(context).colorScheme;
+    OutlineInputBorder border(Color color, [double width = 1]) =>
+        OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: color, width: width),
+        );
+    return InputDecoration(
+      hintText: hint,
+      border: border(scheme.outlineVariant),
+      enabledBorder: border(scheme.outlineVariant),
+      focusedBorder: border(scheme.primary, 1.5),
+    );
+  }
+
+  Future<String?> _askEdit(
+    BuildContext context, {
+    required String title,
+    required String initial,
+    required String hint,
+    int maxLength = 32,
+    int maxLines = 1,
+  }) async {
+    final ctrl = TextEditingController(text: initial);
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: maxLength,
+          maxLines: maxLines,
+          decoration: _editDecoration(ctx, hint),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    return result;
+  }
+
   /// App-lock delay: how long after leaving the app before it locks.
   Future<void> _pickLockDelay() async {
     final picked = await showDialog<int>(
@@ -515,21 +596,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       appBar: AppBar(
         title: const Text('Settings'),
         actions: [
-          // Theme toggle in the top corner — no Appearance section.
-          ValueListenableBuilder<ThemeSettings>(
-            valueListenable: widget.themeController,
-            builder: (context, settings, _) {
-              final isDark = Theme.of(context).brightness == Brightness.dark;
-              return IconButton(
-                icon: Icon(
-                  isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
-                ),
-                tooltip: isDark ? 'Light mode' : 'Dark mode',
-                onPressed: () => widget.themeController.setMode(
-                  isDark ? AppThemeMode.light : AppThemeMode.dark,
-                ),
-              );
-            },
+          // QR code in the top corner (v1.1.23) — opens the small
+          // QR modal (QR + Copy link / Share). The theme toggle
+          // used to live here; it is a "Dark mode" card now.
+          IconButton(
+            icon: const Icon(Icons.qr_code_rounded),
+            tooltip: 'QR code',
+            onPressed: () => showQrModal(context),
           ),
         ],
       ),
@@ -542,14 +615,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // username. The photo and name live on the server — every
             // Profile header, WhatsApp/Telegram-style (v1.1.22):
             // LARGE avatar left, display name (bold) + @username
-            // middle, circular QR button right. This IS the Profile
-            // entry now — tapping the header opens the full Profile
-            // screen (the old separate Profile row is gone). The
-            // avatar still changes the photo (existing flow, camera
-            // badge), the pen still edits the display name, and the
-            // QR button opens the full-screen QR page (Code /
-            // Scan). No
-            // phone-number line: Buraq accounts have no number.
+            // middle. The avatar still changes the photo (existing
+            // flow, camera badge), the pen still edits the display
+            // name — both inline, right here in Settings. The
+            // header does NOT navigate anywhere any more (v1.1.23):
+            // ProfileScreen is reached from chat header avatars.
+            // The QR button used to live here; it is in the top
+            // corner now. No phone-number line: Buraq accounts have
+            // no number.
             Padding(
               padding: EdgeInsets.fromLTRB(
                 Responsive.horizontalPadding(context),
@@ -559,11 +632,114 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               child: Card(
                 clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const ProfileScreen()),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: Responsive.wPct(context, 0.04),
+                    vertical: Responsive.hPct(context, 0.016),
                   ),
+                  child: Row(
+                    children: [
+                      Stack(
+                        alignment: Alignment.bottomRight,
+                        children: [
+                          GestureDetector(
+                            onTap: _uploadingAvatar ? null : _changeAvatar,
+                            child: _uploadingAvatar
+                                ? CircleAvatar(
+                                    radius: avatarRadius,
+                                    child: const CircularProgressIndicator(),
+                                  )
+                                : UserAvatar(
+                                    name: _displayName.isEmpty
+                                        ? _me
+                                        : _displayName,
+                                    color: scheme.primary,
+                                    radius: avatarRadius,
+                                    imageUrl: avatarUrl,
+                                  ),
+                          ),
+                          Container(
+                            decoration: BoxDecoration(
+                              color: scheme.primary,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: scheme.surface,
+                                width: 2,
+                              ),
+                            ),
+                            padding: const EdgeInsets.all(5),
+                            child: Icon(
+                              Icons.camera_alt_rounded,
+                              size: 14,
+                              color: scheme.onPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      SizedBox(width: Responsive.wPct(context, 0.035)),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _displayName.isEmpty ? _me : _displayName,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleLarge
+                                        ?.copyWith(fontWeight: FontWeight.bold),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.edit_rounded,
+                                    size: 18,
+                                  ),
+                                  tooltip: 'Change display name',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 36,
+                                    minHeight: 36,
+                                  ),
+                                  onPressed: _editDisplayName,
+                                ),
+                              ],
+                            ),
+                            Text(
+                              '@$_me',
+                              style: TextStyle(
+                                color: scheme.onSurfaceVariant,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            // About (bio) row (v1.1.23): shows the bio — or
+            // 'Add a bio' when empty — with a pen. Tapping edits
+            // it right here in Settings (same dialog + storage as
+            // the Profile screen).
+            _Entrance(
+              index: 0,
+              child: Card(
+                margin: EdgeInsets.fromLTRB(
+                  Responsive.horizontalPadding(context),
+                  0,
+                  Responsive.horizontalPadding(context),
+                  Responsive.hPct(context, 0.012),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: _editBio,
                   child: Padding(
                     padding: EdgeInsets.symmetric(
                       horizontal: Responsive.wPct(context, 0.04),
@@ -571,106 +747,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: Row(
                       children: [
-                        Stack(
-                          alignment: Alignment.bottomRight,
-                          children: [
-                            GestureDetector(
-                              onTap: _uploadingAvatar ? null : _changeAvatar,
-                              child: _uploadingAvatar
-                                  ? CircleAvatar(
-                                      radius: avatarRadius,
-                                      child: const CircularProgressIndicator(),
-                                    )
-                                  : UserAvatar(
-                                      name: _displayName.isEmpty
-                                          ? _me
-                                          : _displayName,
-                                      color: scheme.primary,
-                                      radius: avatarRadius,
-                                      imageUrl: avatarUrl,
-                                    ),
-                            ),
-                            Container(
-                              decoration: BoxDecoration(
-                                color: scheme.primary,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: scheme.surface,
-                                  width: 2,
-                                ),
-                              ),
-                              padding: const EdgeInsets.all(5),
-                              child: Icon(
-                                Icons.camera_alt_rounded,
-                                size: 14,
-                                color: scheme.onPrimary,
-                              ),
-                            ),
-                          ],
-                        ),
-                        SizedBox(width: Responsive.wPct(context, 0.035)),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      _displayName.isEmpty ? _me : _displayName,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleLarge
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  IconButton(
-                                    icon: const Icon(
-                                      Icons.edit_rounded,
-                                      size: 18,
-                                    ),
-                                    tooltip: 'Change display name',
-                                    padding: EdgeInsets.zero,
-                                    constraints: const BoxConstraints(
-                                      minWidth: 36,
-                                      minHeight: 36,
-                                    ),
-                                    onPressed: _editDisplayName,
-                                  ),
-                                ],
-                              ),
                               Text(
-                                '@$_me',
+                                'About',
                                 style: TextStyle(
+                                  fontSize: 12,
                                   color: scheme.onSurfaceVariant,
-                                  fontSize: 13,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                _bio.isEmpty ? 'Add a bio' : _bio,
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  color: _bio.isEmpty
+                                      ? scheme.onSurfaceVariant
+                                      : scheme.onSurface,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        SizedBox(width: Responsive.wPct(context, 0.02)),
-                        // Circular QR button: opens the full-screen
-                        // QR page (Code / Scan) — not the old sheet.
-                        Material(
-                          color: scheme.surfaceContainerHighest,
-                          shape: const CircleBorder(),
-                          clipBehavior: Clip.antiAlias,
-                          child: InkWell(
-                            onTap: () => showQrPage(context),
-                            child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Icon(
-                                Icons.qr_code_rounded,
-                                size: 24,
-                                color: scheme.primary,
-                              ),
-                            ),
-                          ),
+                        Icon(
+                          Icons.edit_outlined,
+                          size: 18,
+                          color: scheme.onSurfaceVariant,
                         ),
                       ],
                     ),
@@ -678,9 +783,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ),
+            // Dark mode card (v1.1.23): the theme toggle moved out
+            // of the top corner into a card, first in the list.
+            // Same code path as the old AppBar button —
+            // themeController.setMode — the Switch (and tapping the
+            // row) just flips it.
+            _row(
+              index: 1,
+              icon: Icons.dark_mode_rounded,
+              title: 'Dark mode',
+              trailing: ValueListenableBuilder<ThemeSettings>(
+                valueListenable: widget.themeController,
+                builder: (context, settings, _) {
+                  final isDark =
+                      Theme.of(context).brightness == Brightness.dark;
+                  return Switch(
+                    value: isDark,
+                    onChanged: (v) => widget.themeController.setMode(
+                      v ? AppThemeMode.dark : AppThemeMode.light,
+                    ),
+                  );
+                },
+              ),
+              onTap: () {
+                final isDark = Theme.of(context).brightness == Brightness.dark;
+                widget.themeController.setMode(
+                  isDark ? AppThemeMode.light : AppThemeMode.dark,
+                );
+              },
+            ),
             _sectionLabel('Account'),
             _row(
-              index: 0,
+              index: 2,
               icon: Icons.logout_rounded,
               title: 'Log out',
               titleColor: scheme.error,
@@ -688,14 +822,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             _sectionLabel('Chat'),
             _row(
-              index: 1,
+              index: 3,
               icon: Icons.lock_rounded,
               title: 'App lock',
               trailing: Switch(value: _appLock, onChanged: _onAppLockToggle),
             ),
             if (_appLock)
               _row(
-                index: 2,
+                index: 4,
                 icon: Icons.timer_rounded,
                 title: 'Lock after',
                 trailing: Text(
@@ -707,7 +841,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             if (_appLock)
               _row(
-                index: 3,
+                index: 5,
                 icon: Icons.password_rounded,
                 title: 'Change app-lock password',
                 trailing: const Icon(Icons.chevron_right_rounded),
@@ -723,7 +857,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // when Settings opens; tapping re-checks and opens the
             // update sheet with the fresh result.
             _Entrance(
-              index: 4,
+              index: 6,
               child: Card(
                 margin: EdgeInsets.fromLTRB(
                   Responsive.horizontalPadding(context),

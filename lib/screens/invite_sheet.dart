@@ -1,12 +1,130 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../config/api_config.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../widgets/responsive.dart';
 import 'chat_screen.dart';
+
+/// Small QR modal (v1.1.23): just the QR code of your invite
+/// link (app logo in the centre) + Copy link / Share. No tabs, no
+/// Scan, no colour picker, no safety note — the full-screen QR
+/// page (qr_page.dart) is gone. Opened from the Settings top-right
+/// QR button. Same invite-link content + copy/share actions as the
+/// invite sheet below.
+Future<void> showQrModal(BuildContext context) {
+  return showModalBottomSheet<void>(
+    context: context,
+    useSafeArea: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (_) => const _QrModal(),
+  );
+}
+
+class _QrModal extends StatelessWidget {
+  const _QrModal();
+
+  String get _inviteLink {
+    final me = AuthService.instance.username ?? 'you';
+    return '${ApiConfig.baseUrl}/invite/$me';
+  }
+
+  Future<void> _copyLink(BuildContext context) async {
+    await Clipboard.setData(ClipboardData(text: _inviteLink));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Invite link copied')));
+  }
+
+  void _shareLink() {
+    SharePlus.instance.share(
+      ShareParams(text: 'Chat with me on Buraq: $_inviteLink'),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ResponsiveCenter(
+      maxWidth: 600,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Drag handle.
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.outlineVariant,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            // Close button, top-right.
+            Align(
+              alignment: Alignment.centerRight,
+              child: IconButton(
+                onPressed: () => Navigator.pop(context),
+                icon: const Icon(Icons.close_rounded),
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
+            // The QR code, on a white tile so it scans cleanly.
+            Center(
+              child: Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: QrImageView(
+                  data: _inviteLink,
+                  version: QrVersions.auto,
+                  size: 210,
+                  backgroundColor: Colors.white,
+                  embeddedImage: const AssetImage('assets/app_logo.png'),
+                  embeddedImageStyle: const QrEmbeddedImageStyle(
+                    size: Size(48, 48),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => _copyLink(context),
+                    icon: const Icon(Icons.copy_rounded, size: 18),
+                    label: const Text('Copy link'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _shareLink,
+                    icon: const Icon(Icons.share_rounded, size: 18),
+                    label: const Text('Share'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// Invite sheet (opened from the "+" FAB).
 /// NOTE: the web invite page does not exist yet — the link below
@@ -67,7 +185,10 @@ class _InviteSheetState extends State<InviteSheet> {
         time: DateTime.now(),
         avatarColor: Colors.teal,
       );
-      Navigator.push(context, MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)));
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+      );
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {
@@ -99,14 +220,19 @@ class _InviteSheetState extends State<InviteSheet> {
             Row(
               children: [
                 Expanded(
-                  child: Text(_inviteLink, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  child: Text(
+                    _inviteLink,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 const SizedBox(width: 8),
                 FilledButton.icon(
                   onPressed: () {
                     Clipboard.setData(ClipboardData(text: _inviteLink));
                     ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Invite link copied')));
+                      const SnackBar(content: Text('Invite link copied')),
+                    );
                   },
                   icon: const Icon(Icons.copy, size: 16),
                   label: const Text('Copy'),
@@ -125,7 +251,10 @@ class _InviteSheetState extends State<InviteSheet> {
             ),
             if (_error != null) ...[
               const SizedBox(height: 8),
-              Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              Text(
+                _error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
             ],
             const SizedBox(height: 12),
             SizedBox(
@@ -134,7 +263,10 @@ class _InviteSheetState extends State<InviteSheet> {
                 onPressed: _busy ? null : _inviteByUsername,
                 child: _busy
                     ? const SizedBox(
-                        width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
                     : const Text('Send request'),
               ),
             ),
