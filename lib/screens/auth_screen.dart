@@ -25,7 +25,11 @@ import 'recovery_screen.dart';
 /// the user asked for the recovery word only, and forgetting the
 /// password is fixed with that word (see RecoveryScreen).
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key, required this.themeController, required this.onSignedIn});
+  const AuthScreen({
+    super.key,
+    required this.themeController,
+    required this.onSignedIn,
+  });
   final ThemeController themeController;
   final VoidCallback onSignedIn;
 
@@ -49,6 +53,21 @@ class _AuthScreenState extends State<AuthScreen> {
 
   /// 0 = username + password, 1 = set recovery secret (new account).
   int _step = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    // DATA-LOSS FIX (v1.1.15): after a dead token the user has to log
+    // in again — prefill the username they used last on this phone,
+    // so re-login is just the password. Never creates anything; the
+    // server still decides login vs. new account.
+    AuthService.lastUsername().then((name) {
+      if (!mounted || name == null || name.isEmpty) return;
+      if (_userCtrl.text.isNotEmpty) return;
+      _userCtrl.text = name;
+      _onUsernameChanged(name);
+    });
+  }
 
   @override
   void dispose() {
@@ -123,7 +142,8 @@ class _AuthScreenState extends State<AuthScreen> {
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {
-      if (mounted) setState(() => _error = 'Could not reach the server. Try again.');
+      if (mounted)
+        setState(() => _error = 'Could not reach the server. Try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -148,7 +168,8 @@ class _AuthScreenState extends State<AuthScreen> {
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {
-      if (mounted) setState(() => _error = 'Could not reach the server. Try again.');
+      if (mounted)
+        setState(() => _error = 'Could not reach the server. Try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -174,10 +195,7 @@ class _AuthScreenState extends State<AuthScreen> {
       prefixIcon: Icon(icon),
       suffixIcon: suffix,
       filled: true,
-      contentPadding: const EdgeInsets.symmetric(
-        horizontal: 16,
-        vertical: 16,
-      ),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
       border: border,
       enabledBorder: border,
       focusedBorder: border,
@@ -319,14 +337,19 @@ class _AuthScreenState extends State<AuthScreen> {
                     height: 20,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Text('Continue', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                : const Text(
+                    'Continue',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                  ),
           ),
         ),
         const SizedBox(height: 8),
         TextButton(
           onPressed: () => Navigator.push(
             context,
-            MaterialPageRoute(builder: (_) => const RecoveryScreen(isRecovery: true)),
+            MaterialPageRoute(
+              builder: (_) => const RecoveryScreen(isRecovery: true),
+            ),
           ),
           child: const Text('Forgot password?'),
         ),
@@ -387,7 +410,10 @@ class _AuthScreenState extends State<AuthScreen> {
                     height: 20,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Text('Save & continue', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                : const Text(
+                    'Save & continue',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                  ),
           ),
         ),
       ],

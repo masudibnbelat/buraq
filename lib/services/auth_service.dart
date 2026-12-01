@@ -35,6 +35,7 @@ class UserFormResult {
   final String? recoveryPhrase;
   final bool recoveryPending;
 }
+
 /// shared_preferences so a restart keeps you logged in until the
 /// token expires (30 days, server-side).
 ///
@@ -71,7 +72,49 @@ class AuthService {
     userId = prefs.getString('auth_user_id');
     username = prefs.getString('auth_username');
     expiresAt = prefs.getInt('auth_expires_at');
-    if (!isLoggedIn && token != null) await logout();
+    // DATA-LOSS FIX (v1.1.15): an expired / dead token (e.g. the server
+    // restarted without TOKEN_SECRET, or the server DB was wiped on a
+    // Render redeploy) must NEVER wipe the phone's local data. The old
+    // code called logout() here, and logout() clears FriendRequestStore
+    // (contacts) + notes + display names — so one dead token emptied
+    // the whole inbox list even though the messages were still in
+    // SQLite. Now only the dead session is cleared; contacts, notes,
+    // display names and message history all stay, and the saved
+    // username is kept so the login screen can prefill it.
+    if (!isLoggedIn && token != null) await clearSessionOnly();
+  }
+
+  /// Clear ONLY the dead session: token + user id + expiry. Keeps
+  /// `auth_username` stored and also saves it as `auth_last_username`
+  /// for the login-screen prefill. NEVER touches FriendRequestStore,
+  /// notes, display names, or ChatStore / LocalDb messages. Use this
+  /// for an expired / invalid token. Explicit log-out still uses
+  /// [logout], which wipes local account data on purpose.
+  Future<void> clearSessionOnly() async {
+    ChatService.instance.disconnectSocketOnly();
+    final savedUsername = username;
+    token = null;
+    userId = null;
+    expiresAt = null;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('auth_token');
+    await prefs.remove('auth_user_id');
+    await prefs.remove('auth_expires_at');
+    if (savedUsername != null && savedUsername.isNotEmpty) {
+      await prefs.setString('auth_last_username', savedUsername);
+    }
+  }
+
+  /// Last username used on this phone (for the login-screen prefill
+  /// after a dead token / explicit log-out). Falls back to the saved
+  /// `auth_username` when present.
+  static Future<String?> lastUsername() async {
+    final prefs = await SharedPreferences.getInstance();
+    final last = prefs.getString('auth_last_username');
+    if (last != null && last.isNotEmpty) return last;
+    final saved = prefs.getString('auth_username');
+    if (saved != null && saved.isNotEmpty) return saved;
+    return null;
   }
 
   Future<String> register({
@@ -208,6 +251,9 @@ class AuthService {
     // singleton's controllers, so never call that here).
     ChatService.instance.disconnectSocketOnly();
     await FriendRequestStore.instance.clear();
+    // Keep the username for the login prefill even on an explicit
+    // log-out — the next sign-in is the same person, same phone.
+    final savedUsername = username;
     token = null;
     userId = null;
     username = null;
@@ -219,6 +265,9 @@ class AuthService {
     await prefs.remove('auth_expires_at');
     await prefs.remove('note_to_self_v1');
     await prefs.remove('display_name_v1');
+    if (savedUsername != null && savedUsername.isNotEmpty) {
+      await prefs.setString('auth_last_username', savedUsername);
+    }
   }
 
   Future<void> _save(
@@ -235,6 +284,7 @@ class AuthService {
     await prefs.setString('auth_token', newToken);
     await prefs.setString('auth_user_id', newUserId);
     await prefs.setString('auth_username', newUsername);
+    await prefs.setString('auth_last_username', newUsername);
     await prefs.setInt('auth_expires_at', newExpiresAt);
   }
 
