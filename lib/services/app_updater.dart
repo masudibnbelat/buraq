@@ -22,9 +22,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///      newer tag) for the real asset list, and this phone's ABI
 ///      asset is picked from it. If that one API call fails
 ///      (rate limit), the URL is built by the release convention
-///      instead (flutterrelease names assets
-///      signal-flutter-frontend-<tag>-<abi>.apk), so the download
-///      still works with no API at all.
+///      instead (assets are named buraq-<tag>-<abi>.apk since
+///      v1.2.8 — the old signal-flutter-frontend-<tag>-<abi>.apk
+///      name was renamed then), so the download still works with
+///      no API at all.
 ///   3. Download it with a progress bar, then open it in the
 ///      system installer. Android asks once to allow "Install
 ///      unknown apps" for Buraq (system rule for sideloaded apps);
@@ -71,7 +72,7 @@ class UpdateInfo {
   /// Direct download link of the APK asset for this phone.
   final String downloadUrl;
 
-  /// Asset file name, e.g. signal-flutter-frontend-v1.1.5-arm64-v8a.apk.
+  /// Asset file name, e.g. buraq-v1.3.0-arm64-v8a.apk.
   final String fileName;
 
   /// Asset size in bytes (0 when GitHub does not report it).
@@ -86,7 +87,8 @@ class AppUpdater {
   /// (with a K) — that repo does not exist, GitHub answers 404 for
   /// it, so the updater could never find anything. The real repo is
   /// 'masudibnbelat/buraq' (with a Q): public, latest release
-  /// v1.1.5, assets named signal-flutter-frontend-<tag>-<abi>.apk.
+  /// v1.3.0, assets named buraq-<tag>-<abi>.apk (renamed from
+  /// signal-flutter-frontend-<tag>-<abi>.apk in v1.2.8).
   static const githubRepo = 'masudibnbelat/buraq';
 
   static const _apkName = 'buraq-update.apk';
@@ -246,14 +248,17 @@ class AppUpdater {
     return _updateInfoForTag(tag, version);
   }
 
-  /// APK download URL by the release convention: flutterrelease
-  /// publishes assets named signal-flutter-frontend-<tag>-<abi>.apk
-  /// (tag keeps its leading v, e.g.
-  /// signal-flutter-frontend-v1.1.5-arm64-v8a.apk). No API needed.
+  /// APK download URL by the release convention: releases publish
+  /// assets named buraq-<tag>-<abi>.apk (tag keeps its leading v,
+  /// e.g. buraq-v1.3.0-arm64-v8a.apk). No API needed.
+  /// BUG (v1.3.0): this used the old signal-flutter-frontend-
+  /// name, renamed in v1.2.8 — when the API call was rate-limited
+  /// the fallback URL 404'd and the update showed "Download
+  /// failed" even though the connection was fine.
   Future<UpdateInfo> _updateInfoForTag(String tag, String version) async {
     final abis = await _supportedAbis();
     final abi = abis.isNotEmpty ? abis.first : 'arm64-v8a';
-    final fileName = 'signal-flutter-frontend-$tag-$abi.apk';
+    final fileName = 'buraq-$tag-$abi.apk';
     return UpdateInfo(
       tag: tag,
       version: version,
