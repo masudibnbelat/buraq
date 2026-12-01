@@ -151,8 +151,9 @@ Future<ChatItem?> _chatForNotification(String chatId) async {
 
 /// The very first frame: dark and branded, not a white void. No init
 /// has run yet, so this must not read AuthService, the theme
-/// controller, or prefs. White circle with a dark 'b' (same mark as
-/// the launcher icon) + the app's dark-theme blue spinner.
+/// controller, or prefs. The real app icon in a circle (same
+/// launcher icon as the welcome page) + the app's dark-theme blue
+/// spinner.
 class _LoadingApp extends StatelessWidget {
   const _LoadingApp();
 
@@ -167,27 +168,16 @@ class _LoadingApp extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 96,
-                height: 96,
-                alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                  color: Colors.white,
-                  shape: BoxShape.circle,
-                ),
-                child: const Text(
-                  'b',
-                  style: TextStyle(
-                    color: Color(0xFF1B1B1B),
-                    fontSize: 56,
-                    fontWeight: FontWeight.bold,
-                  ),
+              ClipOval(
+                child: Image.asset(
+                  'assets/app_logo.png',
+                  width: 96,
+                  height: 96,
+                  fit: BoxFit.cover,
                 ),
               ),
               const SizedBox(height: 28),
-              const CircularProgressIndicator(
-                color: Color(0xFF6191F3),
-              ),
+              const CircularProgressIndicator(color: Color(0xFF6191F3)),
             ],
           ),
         ),
@@ -214,8 +204,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   // user with the lock turned on. The Welcome/Login screen is never
   // locked. The lock screen is always up BEFORE the first frame
   // after returning, so the chat content never flashes.
-  late bool _locked =
-      _loggedIn && AppLockService.instance.enabled;
+  late bool _locked = _loggedIn && AppLockService.instance.enabled;
 
   /// When the app was last backgrounded (null = never / in use).
   DateTime? _backgroundedAt;
@@ -245,8 +234,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    NotificationService.isAppInForeground =
-        state == AppLifecycleState.resumed;
+    NotificationService.isAppInForeground = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) {
       // The socket may have died while backgrounded (Render sleep,
       // network switch, Doze) — reconnect at once instead of
@@ -293,10 +281,11 @@ class _SignalCloneAppState extends State<SignalCloneApp>
 
   Future<void> _logout() async {
     await AuthService.instance.logout();
-    if (mounted) setState(() {
-      _loggedIn = false;
-      _locked = false;
-    });
+    if (mounted)
+      setState(() {
+        _loggedIn = false;
+        _locked = false;
+      });
   }
 
   @override
@@ -313,12 +302,14 @@ class _SignalCloneAppState extends State<SignalCloneApp>
           themeMode: themeController.themeMode,
           home: _loggedIn
               ? _locked
-                  ? AppLockScreen(
-                      mode: AppLockMode.unlock,
-                      onSuccess: () => setState(() => _locked = false),
-                    )
-                  : HomeScreen(
-                      themeController: themeController, onLogout: _logout)
+                    ? AppLockScreen(
+                        mode: AppLockMode.unlock,
+                        onSuccess: () => setState(() => _locked = false),
+                      )
+                    : HomeScreen(
+                        themeController: themeController,
+                        onLogout: _logout,
+                      )
               : WelcomeScreen(
                   themeController: themeController,
                   onSignedIn: () => setState(() {

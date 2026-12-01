@@ -138,8 +138,21 @@ class ApiClient {
   }
 
   /// Direct avatar image URL for a username (404 when they have none).
-  String avatarUrl(String username) =>
-      '${ApiConfig.baseUrl}/users/${Uri.encodeComponent(username)}/avatar';
+  ///
+  /// Cache-busting (v1.1.18): `?v=<version>_<hour>`. Flutter's
+  /// image cache is keyed by URL, so a bare URL kept showing the
+  /// OLD photo (or a stuck failed load) for the rest of the
+  /// session after a photo changed. The version bumps whenever I
+  /// upload a new photo, so my new photo shows everywhere at once;
+  /// the hour bucket forces a fresh load at least hourly, so a
+  /// photo someone ELSE re-uploaded also appears without waiting
+  /// for an app restart.
+  static int _avatarVersion = 0;
+
+  String avatarUrl(String username) {
+    final hour = DateTime.now().millisecondsSinceEpoch ~/ 3600000;
+    return '${ApiConfig.baseUrl}/users/${Uri.encodeComponent(username)}/avatar?v=${_avatarVersion}_$hour';
+  }
 
   /// Set my display name (1-32 chars, server-enforced). Returns the
   /// saved name. Everyone sees it.
@@ -184,6 +197,10 @@ class ApiClient {
           )
           .timeout(ApiConfig.longTimeout);
       _decode(res);
+      // Upload worked — bump the avatar version so avatarUrl()
+      // changes everywhere and the new photo loads at once instead
+      // of showing the cached old one (v1.1.18).
+      _avatarVersion++;
     } on TimeoutException {
       throw ApiException(
         'Server is waking up. Please try again in a moment.',
@@ -281,60 +298,76 @@ class ApiClient {
     required String username,
     required String password,
     required String publicKey,
-  }) async =>
-      _post('/auth/user-form', {
-        'username': username,
-        'password': password,
-        'public_key': publicKey,
-      }, timeout: ApiConfig.longTimeout);
+  }) async => _post('/auth/user-form', {
+    'username': username,
+    'password': password,
+    'public_key': publicKey,
+  }, timeout: ApiConfig.longTimeout);
 
-  Future<void> setRecoverySecret(String token, String secret) async =>
-      _post('/recovery/secret/set', {'secret': secret},
-          token: token, timeout: ApiConfig.longTimeout);
+  Future<void> setRecoverySecret(String token, String secret) async => _post(
+    '/recovery/secret/set',
+    {'secret': secret},
+    token: token,
+    timeout: ApiConfig.longTimeout,
+  );
 
   Future<Map<String, dynamic>> recoverWithSecret({
     required String username,
     required String secret,
     required String newPassword,
-  }) async =>
-      _post('/recovery/secret/confirm', {
-        'username': username,
-        'secret': secret,
-        'new_password': newPassword,
-      }, timeout: ApiConfig.longTimeout);
+  }) async => _post('/recovery/secret/confirm', {
+    'username': username,
+    'secret': secret,
+    'new_password': newPassword,
+  }, timeout: ApiConfig.longTimeout);
 
   Future<Map<String, dynamic>> createShare(
     String token,
     String viewerUsername,
     String kind,
-  ) async =>
-      _post('/share/create', {'viewer_username': viewerUsername, 'kind': kind},
-          token: token, timeout: ApiConfig.longTimeout);
+  ) async => _post(
+    '/share/create',
+    {'viewer_username': viewerUsername, 'kind': kind},
+    token: token,
+    timeout: ApiConfig.longTimeout,
+  );
 
   Future<Map<String, dynamic>> joinShare(
     String token,
     String roomId,
     String password,
-  ) async =>
-      _post('/share/join', {'room_id': roomId, 'password': password},
-          token: token, timeout: ApiConfig.longTimeout);
+  ) async => _post(
+    '/share/join',
+    {'room_id': roomId, 'password': password},
+    token: token,
+    timeout: ApiConfig.longTimeout,
+  );
 
-  Future<void> revokeShare(String token, String roomId) async =>
-      _post('/share/revoke', {'room_id': roomId},
-          token: token, timeout: ApiConfig.longTimeout);
+  Future<void> revokeShare(String token, String roomId) async => _post(
+    '/share/revoke',
+    {'room_id': roomId},
+    token: token,
+    timeout: ApiConfig.longTimeout,
+  );
 
-  Future<void> setFcmToken(String token, String fcmToken) async =>
-      _post('/users/me/fcm-token', {'fcm_token': fcmToken},
-          token: token, timeout: ApiConfig.longTimeout);
+  Future<void> setFcmToken(String token, String fcmToken) async => _post(
+    '/users/me/fcm-token',
+    {'fcm_token': fcmToken},
+    token: token,
+    timeout: ApiConfig.longTimeout,
+  );
 
   Future<void> postReceipt(
     String token,
     String id,
     String kind,
     String to,
-  ) async =>
-      _post('/receipts', {'id': id, 'kind': kind, 'to': to},
-          token: token, timeout: ApiConfig.longTimeout);
+  ) async => _post(
+    '/receipts',
+    {'id': id, 'kind': kind, 'to': to},
+    token: token,
+    timeout: ApiConfig.longTimeout,
+  );
 
   /// Chunked media upload (server POST /media/upload, raw bytes per
   /// chunk, max 10 MB per chunk). Returns (mediaId, url).

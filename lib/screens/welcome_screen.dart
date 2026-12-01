@@ -7,7 +7,11 @@ import 'auth_screen.dart';
 /// description and a Lets Go button. No feature cards any more
 /// (removed v1.0.3, user order).
 class WelcomeScreen extends StatelessWidget {
-  const WelcomeScreen({super.key, required this.themeController, required this.onSignedIn});
+  const WelcomeScreen({
+    super.key,
+    required this.themeController,
+    required this.onSignedIn,
+  });
   final ThemeController themeController;
   final VoidCallback onSignedIn;
 
@@ -23,25 +27,14 @@ class WelcomeScreen extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              Container(
-                width: logoSize,
-                height: logoSize,
-                decoration: const BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [Color(0xFF6191F3), Color(0xFF2C6BED)],
-                  ),
-                ),
-                alignment: Alignment.center,
-                child: Text(
-                  'b',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: logoSize * 0.52,
-                    fontWeight: FontWeight.w800,
-                  ),
+              // Real app icon as the logo (assets/app_logo.png is the
+              // black-'b' launcher icon) — no drawn 'b' text any more.
+              ClipOval(
+                child: Image.asset(
+                  'assets/app_logo.png',
+                  width: logoSize,
+                  height: logoSize,
+                  fit: BoxFit.cover,
                 ),
               ),
               SizedBox(height: Responsive.hPct(context, 0.03)),
@@ -54,10 +47,7 @@ class WelcomeScreen extends StatelessWidget {
               Text(
                 'Chat, call and share stories with your friends — fast, private and free.',
                 textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 15,
-                  color: scheme.onSurfaceVariant,
-                ),
+                style: TextStyle(fontSize: 15, color: scheme.onSurfaceVariant),
               ),
               SizedBox(height: Responsive.hPct(context, 0.05)),
               SizedBox(
@@ -80,7 +70,10 @@ class WelcomeScreen extends StatelessWidget {
                       ),
                     );
                   },
-                  child: const Text('Lets Go', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                  child: const Text(
+                    'Lets Go',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                  ),
                 ),
               ),
             ],

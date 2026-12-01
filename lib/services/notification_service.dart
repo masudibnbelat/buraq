@@ -145,6 +145,13 @@ class NotificationService {
   static int messageIdForChat(String chatId) =>
       2000 + (chatId.hashCode % 10000).abs();
 
+  // Notification icons (like WhatsApp/Messenger): the status-bar
+  // small icon is the white 'b' mark on transparency
+  // (res/drawable-*/ic_notification.png — Android renders small
+  // icons from the alpha channel, so a white-on-transparent mark
+  // is correct and a black-on-white square would be wrong), and
+  // the notification row shows the full app icon as the large icon
+  // (res/drawable-xxxhdpi/ic_app_logo.png).
   AndroidNotificationDetails get _messageDetails =>
       const AndroidNotificationDetails(
         _messagesChannelId,
@@ -152,6 +159,8 @@ class NotificationService {
         channelDescription: 'New chat messages',
         importance: Importance.high,
         priority: Priority.high,
+        icon: 'ic_notification',
+        largeIcon: DrawableResourceAndroidBitmap('ic_app_logo'),
         // No custom sound / vibration pattern: the system default
         // applies, so Silent / Vibration / DND are respected.
         category: AndroidNotificationCategory.message,
@@ -165,6 +174,8 @@ class NotificationService {
         channelDescription: 'Incoming voice and video calls',
         importance: Importance.max,
         priority: Priority.max,
+        icon: 'ic_notification',
+        largeIcon: DrawableResourceAndroidBitmap('ic_app_logo'),
         // Ongoing + full-screen: cannot be swiped away, opens the
         // incoming-call UI even from the lock screen / background.
         // Sound still follows the system (no custom sound set).

@@ -106,8 +106,8 @@ class StoryEntry {
 }
 
 /// One author in the feed, with their (unexpired, visible-to-me)
-/// stories newest-first. The bubble row shows one bubble per author,
-/// Messenger-style; tapping it watches that author's stories in order.
+/// stories newest-first. The Story tab shows one card per author;
+/// tapping it watches that author's stories in order.
 class _FeedAuthor {
   _FeedAuthor({
     required this.username,
@@ -121,11 +121,410 @@ class _FeedAuthor {
   final List<ServerStory> stories; // newest first
 }
 
-/// Messenger-style stories row for the Home tab: round bubbles in a
-/// horizontal row. First is always "Add to story" — my profile photo
-/// with a round ring and a + badge. Then one bubble per author with a
-/// live story (my own included), with a coloured ring (tap to watch).
-/// No separate Stories tab any more.
+/// Shared feed loading (one copy for StoryRow and StoryTabScreen):
+/// groups server stories by author, feed order, newest first in
+/// each group. Throws when the server is unreachable.
+Future<List<_FeedAuthor>> fetchFeedAuthors(String token) async {
+  final feed = await StoryService().fetchFeed(token);
+  final grouped = <String, _FeedAuthor>{};
+  final order = <String>[];
+  for (final s in feed) {
+    final a = grouped[s.authorUsername];
+    if (a == null) {
+      grouped[s.authorUsername] = _FeedAuthor(
+        username: s.authorUsername,
+        displayName: s.authorDisplayName,
+        hasAvatar: s.authorHasAvatar,
+        stories: [s],
+      );
+      order.add(s.authorUsername);
+    } else {
+      a.stories.add(s);
+    }
+  }
+  return order.map((u) => grouped[u]!).toList();
+}
+
+/// Shared local-story loading: reads `stories_v1`, drops expired
+/// stories (deleting their files) and saves the pruned list back.
+Future<List<StoryEntry>> loadLocalStories() async {
+  final prefs = await SharedPreferences.getInstance();
+  final raw = prefs.getString(_StoryRowState._key);
+  var list = <StoryEntry>[];
+  if (raw != null && raw.isNotEmpty) {
+    try {
+      list = (jsonDecode(raw) as List)
+          .map((e) => StoryEntry.fromJson(e as Map<String, dynamic>))
+          .toList();
+    } catch (_) {}
+  }
+  final alive = <StoryEntry>[];
+  for (final s in list) {
+    if (s.isExpired) {
+      try {
+        if (s.filePath.isNotEmpty) await File(s.filePath).delete();
+      } catch (_) {}
+    } else {
+      alive.add(s);
+    }
+  }
+  await prefs.setString(
+    _StoryRowState._key,
+    jsonEncode(alive.map((s) => s.toJson()).toList()),
+  );
+  return alive;
+}
+
+/// Add-a-story flow, shared by StoryRow and StoryTabScreen (one
+/// copy): pick type -> pick visibility -> (specific contacts) ->
+/// create on the server first, local-only fallback when unreachable.
+/// Calls [onChanged] after any successful post so the caller reloads.
+class StoryComposer {
+  StoryComposer._();
+
+  static String? get _token => AuthService.instance.token;
+
+  static Future<void> showAddSheet(
+    BuildContext context, {
+    required VoidCallback onChanged,
+  }) async {
+    final choice = await showModalBottomSheet<_AddChoice>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.text_fields_rounded),
+              title: const Text('Text story'),
+              onTap: () => Navigator.pop(ctx, _AddChoice.text),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_rounded),
+              title: const Text('Photo story'),
+              onTap: () => Navigator.pop(ctx, _AddChoice.photo),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam_rounded),
+              title: const Text('Video story'),
+              onTap: () => Navigator.pop(ctx, _AddChoice.video),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !context.mounted) return;
+    final visibility = await _pickVisibility(context);
+    if (visibility == null || !context.mounted) return;
+    List<String> visibleTo = [];
+    if (visibility == StoryVisibility.specific) {
+      final picked = await _pickSpecificContacts(context);
+      if (picked == null || !context.mounted) return;
+      if (picked.isEmpty) {
+        showInfoSnack(context, 'No contacts chosen — story not added.');
+        return;
+      }
+      visibleTo = picked;
+    }
+    switch (choice) {
+      case _AddChoice.text:
+        await _addTextStory(context, visibility, visibleTo, onChanged);
+      case _AddChoice.photo:
+        await _addMediaStory(
+          context,
+          ImageSource.gallery,
+          StoryKind.photo,
+          visibility,
+          visibleTo,
+          onChanged,
+        );
+      case _AddChoice.video:
+        await _addMediaStory(
+          context,
+          ImageSource.gallery,
+          StoryKind.video,
+          visibility,
+          visibleTo,
+          onChanged,
+        );
+    }
+  }
+
+  static Future<StoryVisibility?> _pickVisibility(BuildContext context) {
+    return showDialog<StoryVisibility>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Who can see it?'),
+        children: StoryVisibility.values
+            .map(
+              (v) => SimpleDialogOption(
+                onPressed: () => Navigator.pop(ctx, v),
+                child: Text(switch (v) {
+                  StoryVisibility.public => 'Public',
+                  StoryVisibility.friends => 'Friends',
+                  StoryVisibility.specific => 'Specific contacts',
+                }),
+              ),
+            )
+            .toList(),
+      ),
+    );
+  }
+
+  /// Pick specific contacts by username (checked live, like groups).
+  static Future<List<String>?> _pickSpecificContacts(
+    BuildContext context,
+  ) async {
+    final ctrl = TextEditingController();
+    final chosen = <String>[];
+    final result = await showDialog<List<String>>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Specific contacts'),
+        content: StatefulBuilder(
+          builder: (ctx, setDialogState) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: ctrl,
+                      decoration: const InputDecoration(
+                        hintText: 'Username',
+                        prefixText: '@',
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.add_rounded),
+                    onPressed: () async {
+                      final u = ctrl.text.trim().toLowerCase();
+                      if (u.isEmpty || chosen.contains(u)) return;
+                      var exists = false;
+                      try {
+                        exists = await ApiClient().userExists(u);
+                      } catch (_) {}
+                      if (!exists) {
+                        if (context.mounted) {
+                          showInfoSnack(context, 'No user named @$u.');
+                        }
+                        return;
+                      }
+                      setDialogState(() {
+                        chosen.add(u);
+                        ctrl.clear();
+                      });
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              if (chosen.isNotEmpty)
+                Wrap(
+                  spacing: 8,
+                  children: chosen
+                      .map(
+                        (u) => Chip(
+                          label: Text('@$u'),
+                          onDeleted: () =>
+                              setDialogState(() => chosen.remove(u)),
+                        ),
+                      )
+                      .toList(),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, chosen),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
+    return result;
+  }
+
+  static Future<void> _addTextStory(
+    BuildContext context,
+    StoryVisibility visibility,
+    List<String> visibleTo,
+    VoidCallback onChanged,
+  ) async {
+    final ctrl = TextEditingController();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Text story'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 200,
+          maxLines: 4,
+          decoration: const InputDecoration(hintText: 'Write something…'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Post'),
+          ),
+        ],
+      ),
+    );
+    if (text == null || text.isEmpty || !context.mounted) return;
+    // Server first; local-only fallback when it is unreachable.
+    final token = _token;
+    if (token != null) {
+      try {
+        final audience = await _audienceFor(visibility, visibleTo);
+        await StoryService().createStory(
+          token: token,
+          kind: 'text',
+          text: text,
+          visibility: _serverVisibility(visibility),
+          visibleTo: audience,
+        );
+        onChanged();
+        return;
+      } catch (_) {}
+    }
+    final entry = StoryEntry(
+      id: 's${DateTime.now().millisecondsSinceEpoch}',
+      filePath: '',
+      createdAt: DateTime.now(),
+      kind: StoryKind.text,
+      text: text,
+      visibility: visibility,
+      visibleTo: visibleTo,
+    );
+    await _saveLocalStory(entry);
+    onChanged();
+    if (context.mounted) {
+      showInfoSnack(
+        context,
+        'Server unreachable — story saved on this phone only.',
+      );
+    }
+  }
+
+  static Future<void> _addMediaStory(
+    BuildContext context,
+    ImageSource source,
+    StoryKind kind,
+    StoryVisibility visibility,
+    List<String> visibleTo,
+    VoidCallback onChanged,
+  ) async {
+    final picked = kind == StoryKind.video
+        ? await ImagePicker().pickVideo(source: source)
+        : await ImagePicker().pickImage(source: source);
+    if (picked == null || !context.mounted) return;
+    final bytes = await File(picked.path).readAsBytes();
+    // Server first: chunked upload, then the story claims it.
+    final token = _token;
+    if (token != null) {
+      try {
+        final mediaKind = kind == StoryKind.video ? 'video' : 'image';
+        final uploaded = await ApiClient().uploadMedia(
+          token: token,
+          kind: mediaKind,
+          bytes: bytes,
+        );
+        final audience = await _audienceFor(visibility, visibleTo);
+        await StoryService().createStory(
+          token: token,
+          kind: _serverKind(kind),
+          visibility: _serverVisibility(visibility),
+          visibleTo: audience,
+          mediaId: uploaded.$1,
+        );
+        onChanged();
+        return;
+      } catch (_) {}
+    }
+    // Local-only fallback (old behaviour).
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final storiesDir = Directory('${dir.path}/stories');
+      await storiesDir.create(recursive: true);
+      final ext = picked.path.split('.').last;
+      final path =
+          '${storiesDir.path}/story_${DateTime.now().millisecondsSinceEpoch}.$ext';
+      await File(picked.path).copy(path);
+      final entry = StoryEntry(
+        id: 's${DateTime.now().millisecondsSinceEpoch}',
+        filePath: path,
+        createdAt: DateTime.now(),
+        kind: kind,
+        visibility: visibility,
+        visibleTo: visibleTo,
+      );
+      await _saveLocalStory(entry);
+      onChanged();
+      if (context.mounted) {
+        showInfoSnack(
+          context,
+          'Server unreachable — story saved on this phone only.',
+        );
+      }
+    } catch (_) {
+      if (context.mounted) {
+        showInfoSnack(context, 'Could not add story.');
+      }
+    }
+  }
+
+  static Future<void> _saveLocalStory(StoryEntry entry) async {
+    final current = await loadLocalStories();
+    final updated = [entry, ...current];
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _StoryRowState._key,
+      jsonEncode(updated.map((s) => s.toJson()).toList()),
+    );
+  }
+
+  /// Audience list the server enforces for this post. Friends =
+  /// my accepted chats right now (snapshot); Specific = the chosen
+  /// usernames; Public = empty (server ignores it).
+  static Future<List<String>> _audienceFor(
+    StoryVisibility visibility,
+    List<String> specific,
+  ) async {
+    if (visibility == StoryVisibility.specific) return specific;
+    if (visibility == StoryVisibility.friends) {
+      await FriendRequestStore.instance.load();
+      return FriendRequestStore.instance.accepted.toList();
+    }
+    return [];
+  }
+
+  static String _serverVisibility(StoryVisibility v) => switch (v) {
+    StoryVisibility.friends => 'friends',
+    StoryVisibility.specific => 'specific',
+    StoryVisibility.public => 'public',
+  };
+
+  static String _serverKind(StoryKind k) => switch (k) {
+    StoryKind.photo => 'photo',
+    StoryKind.video => 'video',
+    StoryKind.text => 'text',
+  };
+}
+
+/// Legacy bubble row — no longer shown anywhere since v1.1.17
+/// (stories live on the Story tab). Kept for now; its feed and
+/// add logic now live in the shared helpers / StoryComposer above.
 class StoryRow extends StatefulWidget {
   const StoryRow({super.key});
 
@@ -153,27 +552,8 @@ class _StoryRowState extends State<StoryRow> {
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
     _viewed = (prefs.getStringList(_viewedKey) ?? []).toSet();
-    final raw = prefs.getString(_key);
-    var list = <StoryEntry>[];
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        list = (jsonDecode(raw) as List)
-            .map((e) => StoryEntry.fromJson(e as Map<String, dynamic>))
-            .toList();
-      } catch (_) {}
-    }
-    final alive = <StoryEntry>[];
-    for (final s in list) {
-      if (s.isExpired) {
-        try {
-          if (s.filePath.isNotEmpty) await File(s.filePath).delete();
-        } catch (_) {}
-      } else {
-        alive.add(s);
-      }
-    }
+    final alive = await loadLocalStories();
     if (mounted) setState(() => _stories = alive);
-    await _save(alive);
     if (_me.isNotEmpty) {
       try {
         final profile = await ApiClient().getProfile(_me);
@@ -192,26 +572,8 @@ class _StoryRowState extends State<StoryRow> {
     final token = _token;
     if (token == null || token.isEmpty) return;
     try {
-      final feed = await StoryService().fetchFeed(token);
-      final grouped = <String, _FeedAuthor>{};
-      final order = <String>[];
-      for (final s in feed) {
-        final a = grouped[s.authorUsername];
-        if (a == null) {
-          grouped[s.authorUsername] = _FeedAuthor(
-            username: s.authorUsername,
-            displayName: s.authorDisplayName,
-            hasAvatar: s.authorHasAvatar,
-            stories: [s],
-          );
-          order.add(s.authorUsername);
-        } else {
-          a.stories.add(s);
-        }
-      }
-      if (mounted) {
-        setState(() => _authors = order.map((u) => grouped[u]!).toList());
-      }
+      final authors = await fetchFeedAuthors(token);
+      if (mounted) setState(() => _authors = authors);
     } catch (_) {
       // Server unreachable / routes not deployed yet: local stories
       // are the fallback; posting says so honestly at post time.
@@ -257,33 +619,6 @@ class _StoryRowState extends State<StoryRow> {
     await _loadFeed();
   }
 
-  /// Audience list the server enforces for this post. Friends =
-  /// my accepted chats right now (snapshot); Specific = the chosen
-  /// usernames; Public = empty (server ignores it).
-  Future<List<String>> _audienceFor(
-    StoryVisibility visibility,
-    List<String> specific,
-  ) async {
-    if (visibility == StoryVisibility.specific) return specific;
-    if (visibility == StoryVisibility.friends) {
-      await FriendRequestStore.instance.load();
-      return FriendRequestStore.instance.accepted.toList();
-    }
-    return [];
-  }
-
-  String _serverVisibility(StoryVisibility v) => switch (v) {
-    StoryVisibility.friends => 'friends',
-    StoryVisibility.specific => 'specific',
-    StoryVisibility.public => 'public',
-  };
-
-  String _serverKind(StoryKind k) => switch (k) {
-    StoryKind.photo => 'photo',
-    StoryKind.video => 'video',
-    StoryKind.text => 'text',
-  };
-
   void _openViewer(StoryEntry s) {
     _markViewed(s.id);
     Navigator.push(
@@ -312,293 +647,10 @@ class _StoryRowState extends State<StoryRow> {
     );
   }
 
-  /// Add-story sheet: pick the type, then the visibility.
-  Future<void> _showAddSheet() async {
-    final choice = await showModalBottomSheet<_AddChoice>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.text_fields_rounded),
-              title: const Text('Text story'),
-              onTap: () => Navigator.pop(ctx, _AddChoice.text),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_rounded),
-              title: const Text('Photo story'),
-              onTap: () => Navigator.pop(ctx, _AddChoice.photo),
-            ),
-            ListTile(
-              leading: const Icon(Icons.videocam_rounded),
-              title: const Text('Video story'),
-              onTap: () => Navigator.pop(ctx, _AddChoice.video),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (choice == null || !mounted) return;
-    final visibility = await _pickVisibility();
-    if (visibility == null || !mounted) return;
-    List<String> visibleTo = [];
-    if (visibility == StoryVisibility.specific) {
-      final picked = await _pickSpecificContacts();
-      if (picked == null || !mounted) return;
-      if (picked.isEmpty) {
-        showInfoSnack(context, 'No contacts chosen — story not added.');
-        return;
-      }
-      visibleTo = picked;
-    }
-    switch (choice) {
-      case _AddChoice.text:
-        await _addTextStory(visibility, visibleTo);
-      case _AddChoice.photo:
-        await _addMediaStory(
-          ImageSource.gallery,
-          StoryKind.photo,
-          visibility,
-          visibleTo,
-        );
-      case _AddChoice.video:
-        await _addMediaStory(
-          ImageSource.gallery,
-          StoryKind.video,
-          visibility,
-          visibleTo,
-        );
-    }
-  }
-
-  Future<StoryVisibility?> _pickVisibility() {
-    return showDialog<StoryVisibility>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('Who can see it?'),
-        children: StoryVisibility.values
-            .map(
-              (v) => SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx, v),
-                child: Text(switch (v) {
-                  StoryVisibility.public => 'Public',
-                  StoryVisibility.friends => 'Friends',
-                  StoryVisibility.specific => 'Specific contacts',
-                }),
-              ),
-            )
-            .toList(),
-      ),
-    );
-  }
-
-  /// Pick specific contacts by username (checked live, like groups).
-  Future<List<String>?> _pickSpecificContacts() async {
-    final ctrl = TextEditingController();
-    final chosen = <String>[];
-    final result = await showDialog<List<String>>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Specific contacts'),
-        content: StatefulBuilder(
-          builder: (ctx, setDialogState) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: ctrl,
-                      decoration: const InputDecoration(
-                        hintText: 'Username',
-                        prefixText: '@',
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.add_rounded),
-                    onPressed: () async {
-                      final u = ctrl.text.trim().toLowerCase();
-                      if (u.isEmpty || chosen.contains(u)) return;
-                      var exists = false;
-                      try {
-                        exists = await ApiClient().userExists(u);
-                      } catch (_) {}
-                      if (!exists) {
-                        showInfoSnack(context, 'No user named @$u.');
-                        return;
-                      }
-                      setDialogState(() {
-                        chosen.add(u);
-                        ctrl.clear();
-                      });
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              if (chosen.isNotEmpty)
-                Wrap(
-                  spacing: 8,
-                  children: chosen
-                      .map(
-                        (u) => Chip(
-                          label: Text('@$u'),
-                          onDeleted: () =>
-                              setDialogState(() => chosen.remove(u)),
-                        ),
-                      )
-                      .toList(),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, chosen),
-            child: const Text('Done'),
-          ),
-        ],
-      ),
-    );
-    return result;
-  }
-
-  Future<void> _addTextStory(
-    StoryVisibility visibility,
-    List<String> visibleTo,
-  ) async {
-    final ctrl = TextEditingController();
-    final text = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Text story'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 200,
-          maxLines: 4,
-          decoration: const InputDecoration(hintText: 'Write something…'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Post'),
-          ),
-        ],
-      ),
-    );
-    if (text == null || text.isEmpty || !mounted) return;
-    // Server first; local-only fallback when it is unreachable.
-    final token = _token;
-    if (token != null) {
-      try {
-        final audience = await _audienceFor(visibility, visibleTo);
-        await StoryService().createStory(
-          token: token,
-          kind: 'text',
-          text: text,
-          visibility: _serverVisibility(visibility),
-          visibleTo: audience,
-        );
-        await _loadFeed();
-        return;
-      } catch (_) {}
-    }
-    final entry = StoryEntry(
-      id: 's${DateTime.now().millisecondsSinceEpoch}',
-      filePath: '',
-      createdAt: DateTime.now(),
-      kind: StoryKind.text,
-      text: text,
-      visibility: visibility,
-      visibleTo: visibleTo,
-    );
-    final updated = [entry, ..._stories];
-    setState(() => _stories = updated);
-    await _save(updated);
-    if (mounted) {
-      showInfoSnack(
-        context,
-        'Server unreachable — story saved on this phone only.',
-      );
-    }
-  }
-
-  Future<void> _addMediaStory(
-    ImageSource source,
-    StoryKind kind,
-    StoryVisibility visibility,
-    List<String> visibleTo,
-  ) async {
-    final picked = kind == StoryKind.video
-        ? await ImagePicker().pickVideo(source: source)
-        : await ImagePicker().pickImage(source: source);
-    if (picked == null || !mounted) return;
-    final bytes = await File(picked.path).readAsBytes();
-    // Server first: chunked upload, then the story claims it.
-    final token = _token;
-    if (token != null) {
-      try {
-        final mediaKind = kind == StoryKind.video ? 'video' : 'image';
-        final uploaded = await ApiClient().uploadMedia(
-          token: token,
-          kind: mediaKind,
-          bytes: bytes,
-        );
-        final audience = await _audienceFor(visibility, visibleTo);
-        await StoryService().createStory(
-          token: token,
-          kind: _serverKind(kind),
-          visibility: _serverVisibility(visibility),
-          visibleTo: audience,
-          mediaId: uploaded.$1,
-        );
-        await _loadFeed();
-        return;
-      } catch (_) {}
-    }
-    // Local-only fallback (old behaviour).
-    try {
-      final dir = await getApplicationDocumentsDirectory();
-      final storiesDir = Directory('${dir.path}/stories');
-      await storiesDir.create(recursive: true);
-      final ext = picked.path.split('.').last;
-      final path =
-          '${storiesDir.path}/story_${DateTime.now().millisecondsSinceEpoch}.$ext';
-      await File(picked.path).copy(path);
-      final entry = StoryEntry(
-        id: 's${DateTime.now().millisecondsSinceEpoch}',
-        filePath: path,
-        createdAt: DateTime.now(),
-        kind: kind,
-        visibility: visibility,
-        visibleTo: visibleTo,
-      );
-      final updated = [entry, ..._stories];
-      setState(() => _stories = updated);
-      await _save(updated);
-      if (mounted) {
-        showInfoSnack(
-          context,
-          'Server unreachable — story saved on this phone only.',
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        showInfoSnack(context, 'Could not add story.');
-      }
-    }
-  }
+  /// Add-story sheet — the shared composer does the work (see
+  /// StoryComposer); this just reloads the row afterwards.
+  Future<void> _showAddSheet() =>
+      StoryComposer.showAddSheet(context, onChanged: _load);
 
   @override
   Widget build(BuildContext context) {
@@ -809,6 +861,606 @@ class _StoryRowState extends State<StoryRow> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Rectangular photo thumb for a server story in the Story tab grid:
+/// fetches the bytes once with the Bearer token (Image.network
+/// cannot send auth headers). Fills its parent, cover fit.
+class _ServerPhotoCardThumb extends StatefulWidget {
+  const _ServerPhotoCardThumb({required this.story});
+  final ServerStory story;
+
+  @override
+  State<_ServerPhotoCardThumb> createState() => _ServerPhotoCardThumbState();
+}
+
+class _ServerPhotoCardThumbState extends State<_ServerPhotoCardThumb> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    final token = AuthService.instance.token;
+    if (token != null) {
+      StoryService()
+          .storyMediaBytes(token, widget.story)
+          .then((b) {
+            if (mounted) setState(() => _bytes = Uint8List.fromList(b));
+          })
+          .catchError((_) {});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_bytes == null) {
+      return Container(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        child: const Center(child: Icon(Icons.photo_rounded)),
+      );
+    }
+    return Image.memory(_bytes!, fit: BoxFit.cover);
+  }
+}
+
+/// The Story tab: everyone's stories as cards in a 2-column grid.
+/// First card is always "Add to story" (same composer as the old
+/// bubble row). Tapping a card opens the existing full-screen
+/// server/local viewer for that author's stories, with the view
+/// count visible. Pull to refresh.
+class StoryTabScreen extends StatefulWidget {
+  const StoryTabScreen({super.key});
+
+  @override
+  State<StoryTabScreen> createState() => _StoryTabScreenState();
+}
+
+class _StoryTabScreenState extends State<StoryTabScreen> {
+  List<_FeedAuthor> _authors = [];
+  List<StoryEntry> _localStories = [];
+  Set<String> _viewed = {};
+  bool _hasAvatar = false;
+  bool _loading = true;
+  bool _feedFailed = false;
+
+  String get _me => AuthService.instance.username ?? '';
+  String? get _token => AuthService.instance.token;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final prefs = await SharedPreferences.getInstance();
+    _viewed = (prefs.getStringList(_StoryRowState._viewedKey) ?? []).toSet();
+    final local = await loadLocalStories();
+    var authors = <_FeedAuthor>[];
+    var failed = false;
+    final token = _token;
+    if (token == null || token.isEmpty) {
+      failed = true;
+    } else {
+      try {
+        authors = await fetchFeedAuthors(token);
+      } catch (_) {
+        failed = true;
+      }
+    }
+    var hasAvatar = false;
+    if (_me.isNotEmpty) {
+      try {
+        final profile = await ApiClient().getProfile(_me);
+        hasAvatar = profile['has_avatar'] as bool? ?? false;
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {
+      _authors = authors;
+      _localStories = local;
+      _hasAvatar = hasAvatar;
+      _feedFailed = failed;
+      _loading = false;
+    });
+  }
+
+  Future<void> _markViewed(String id) async {
+    if (_viewed.contains(id)) return;
+    _viewed.add(id);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_StoryRowState._viewedKey, _viewed.toList());
+    if (mounted) setState(() {});
+  }
+
+  void _openAuthorViewer(_FeedAuthor author) {
+    for (final s in author.stories) {
+      _markViewed(s.id);
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => _ServerStoryViewer(
+          author: author,
+          isMine: author.username == _me,
+          onDelete: _deleteServerStory,
+          onChanged: _load,
+        ),
+      ),
+    );
+  }
+
+  void _openLocalViewer(StoryEntry s) {
+    _markViewed(s.id);
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) =>
+            _StoryViewer(entry: s, onDelete: () => _deleteLocalStory(s)),
+      ),
+    );
+  }
+
+  Future<void> _deleteLocalStory(StoryEntry s) async {
+    try {
+      if (s.filePath.isNotEmpty) await File(s.filePath).delete();
+    } catch (_) {}
+    final current = await loadLocalStories();
+    final updated = current.where((e) => e.id != s.id).toList();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _StoryRowState._key,
+      jsonEncode(updated.map((e) => e.toJson()).toList()),
+    );
+    await _load();
+  }
+
+  Future<void> _deleteServerStory(ServerStory s) async {
+    final token = _token;
+    if (token == null) return;
+    try {
+      await StoryService().deleteStory(token, s.id);
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not delete the story on the server.');
+      }
+      return;
+    }
+    await _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Story')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: _authors.isEmpty && _localStories.isEmpty
+                  ? ListView(
+                      padding: const EdgeInsets.all(24),
+                      children: [
+                        const SizedBox(height: 64),
+                        Icon(
+                          Icons.auto_stories_outlined,
+                          size: 64,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'No stories yet',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          _feedFailed
+                              ? 'No stories to show right now — and the server could not be reached. Tap Add to story to post the first one.'
+                              : 'Tap Add to story to post the first one.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: scheme.onSurfaceVariant),
+                        ),
+                        const SizedBox(height: 24),
+                        Center(
+                          child: FilledButton.icon(
+                            onPressed: () => StoryComposer.showAddSheet(
+                              context,
+                              onChanged: _load,
+                            ),
+                            icon: const Icon(Icons.add_rounded),
+                            label: const Text('Add to story'),
+                          ),
+                        ),
+                      ],
+                    )
+                  : CustomScrollView(
+                      slivers: [
+                        SliverPadding(
+                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                          sliver: SliverGrid(
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: 2,
+                                  mainAxisSpacing: 12,
+                                  crossAxisSpacing: 12,
+                                  childAspectRatio: 0.72,
+                                ),
+                            delegate: SliverChildBuilderDelegate(
+                              (ctx, i) {
+                                if (i == 0) return _addCard(scheme);
+                                final a = i - 1;
+                                if (a < _authors.length) {
+                                  return _authorCard(_authors[a], scheme);
+                                }
+                                return _localCard(
+                                  _localStories[a - _authors.length],
+                                  scheme,
+                                );
+                              },
+                              childCount:
+                                  1 + _authors.length + _localStories.length,
+                            ),
+                          ),
+                        ),
+                        if (_feedFailed)
+                          SliverToBoxAdapter(
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                              child: Text(
+                                'Server unreachable — showing stories saved on this phone.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+            ),
+    );
+  }
+
+  /// First card, always there: my photo with a + badge.
+  Widget _addCard(ColorScheme scheme) {
+    return _cardShell(
+      scheme: scheme,
+      ringColor: scheme.outlineVariant,
+      onTap: () => StoryComposer.showAddSheet(context, onChanged: _load),
+      child: Container(
+        color: scheme.surfaceContainerHighest,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Stack(
+              alignment: Alignment.bottomRight,
+              children: [
+                UserAvatar(
+                  name: _me,
+                  color: scheme.primary,
+                  radius: 30,
+                  imageUrl: _hasAvatar ? ApiClient().avatarUrl(_me) : null,
+                ),
+                Container(
+                  decoration: BoxDecoration(
+                    color: scheme.primary,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: scheme.surface, width: 2),
+                  ),
+                  padding: const EdgeInsets.all(3),
+                  child: Icon(
+                    Icons.add_rounded,
+                    size: 14,
+                    color: scheme.onPrimary,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Add to story',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// One author with live stories: newest story as the visual, name
+  /// + time under a scrim, view-count pill top right, story-count
+  /// pill top left when they have more than one. Unviewed = primary
+  /// ring, all viewed = grey ring. My own card says "You".
+  Widget _authorCard(_FeedAuthor author, ColorScheme scheme) {
+    final newest = author.stories.first;
+    final allViewed = author.stories.every(
+      (s) => s.viewedByMe || _viewed.contains(s.id),
+    );
+    final label = author.username == _me
+        ? 'You'
+        : (author.displayName.isEmpty ? author.username : author.displayName);
+    final totalViews = author.stories.fold<int>(
+      0,
+      (sum, s) => sum + s.viewCount,
+    );
+    return _cardShell(
+      scheme: scheme,
+      ringColor: allViewed ? scheme.outlineVariant : scheme.primary,
+      onTap: () => _openAuthorViewer(author),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          _serverVisual(newest, scheme),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(10, 20, 10, 10),
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Colors.transparent, Colors.black87],
+                ),
+              ),
+              child: Row(
+                children: [
+                  UserAvatar(
+                    name: label,
+                    color: scheme.primary,
+                    radius: 14,
+                    imageUrl: author.hasAvatar
+                        ? ApiClient().avatarUrl(author.username)
+                        : null,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
+                          ),
+                        ),
+                        Text(
+                          newest.timeLeft,
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            top: 8,
+            right: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.visibility_rounded,
+                    size: 12,
+                    color: Colors.white,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '$totalViews',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (author.stories.length > 1)
+            Positioned(
+              top: 8,
+              left: 8,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  '${author.stories.length}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// One posted LOCAL story (server unreachable when posted): its
+  /// own thumbnail, no view count (views only exist on the server).
+  Widget _localCard(StoryEntry s, ColorScheme scheme) {
+    final viewed = _viewed.contains(s.id);
+    return _cardShell(
+      scheme: scheme,
+      ringColor: viewed ? scheme.outlineVariant : scheme.primary,
+      onTap: () => _openLocalViewer(s),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          _localVisual(s, scheme),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(10, 20, 10, 10),
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Colors.transparent, Colors.black87],
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'On this phone',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 13,
+                    ),
+                  ),
+                  Text(
+                    s.timeLeft,
+                    style: const TextStyle(color: Colors.white70, fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _serverVisual(ServerStory s, ColorScheme scheme) {
+    switch (s.kind) {
+      case 'photo':
+        return _ServerPhotoCardThumb(story: s);
+      case 'video':
+        return Container(
+          color: scheme.surfaceContainerHighest,
+          child: Center(
+            child: Icon(
+              Icons.play_circle_filled_rounded,
+              size: 56,
+              color: scheme.primary,
+            ),
+          ),
+        );
+      default:
+        return Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              colors: [Color(0xFF2C6BED), Color(0xFF00897B)],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+          ),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.all(16),
+          child: Text(
+            s.text,
+            textAlign: TextAlign.center,
+            maxLines: 4,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        );
+    }
+  }
+
+  Widget _localVisual(StoryEntry s, ColorScheme scheme) {
+    switch (s.kind) {
+      case StoryKind.photo:
+        return Image.file(
+          File(s.filePath),
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => Container(
+            color: scheme.surfaceContainerHighest,
+            child: const Center(child: Icon(Icons.broken_image_rounded)),
+          ),
+        );
+      case StoryKind.video:
+        return Container(
+          color: scheme.surfaceContainerHighest,
+          child: Center(
+            child: Icon(
+              Icons.play_circle_filled_rounded,
+              size: 56,
+              color: scheme.primary,
+            ),
+          ),
+        );
+      case StoryKind.text:
+        return Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              colors: [Color(0xFF2C6BED), Color(0xFF00897B)],
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+          ),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.all(16),
+          child: Text(
+            s.text,
+            textAlign: TextAlign.center,
+            maxLines: 4,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        );
+    }
+  }
+
+  Widget _cardShell({
+    required ColorScheme scheme,
+    required Color ringColor,
+    required VoidCallback onTap,
+    required Widget child,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: ringColor, width: 2.5),
+        ),
+        child: ClipRRect(borderRadius: BorderRadius.circular(18), child: child),
       ),
     );
   }
@@ -1237,17 +1889,19 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
               )
             : const CircularProgressIndicator(color: Colors.white),
       ),
-      bottomNavigationBar: widget.isMine
-          ? Container(
-              color: Colors.black,
-              padding: const EdgeInsets.all(12),
-              child: Text(
-                '${s.viewCount} view${s.viewCount == 1 ? '' : 's'} — tap the eye icon to see who viewed',
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
-                textAlign: TextAlign.center,
-              ),
-            )
-          : null,
+      // View count is always visible full-screen: own stories
+      // also get the eye icon (viewers list) in the AppBar above.
+      bottomNavigationBar: Container(
+        color: Colors.black,
+        padding: const EdgeInsets.all(12),
+        child: Text(
+          widget.isMine
+              ? '${s.viewCount} view${s.viewCount == 1 ? '' : 's'} — tap the eye icon to see who viewed'
+              : '${s.viewCount} view${s.viewCount == 1 ? '' : 's'}',
+          style: const TextStyle(color: Colors.white70, fontSize: 12),
+          textAlign: TextAlign.center,
+        ),
+      ),
     );
   }
 }

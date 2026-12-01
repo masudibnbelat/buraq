@@ -26,8 +26,11 @@ import 'invite_sheet.dart';
 import 'settings_screen.dart';
 import 'stories_screen.dart';
 
-/// Home: Chats, Calls, Settings. Stories live as a bubble row on
-/// the Chats tab now (Messenger-style) — there is no Stories tab.
+/// Home: Chats, Story, Settings. Stories live on their own Story
+/// tab (cards, tap to watch full-screen) — the bubble row on the
+/// Chats tab is gone. Calls have no tab any more: calls are still
+/// started from a chat or a profile, and the active-call screen
+/// (CallScreen) is untouched.
 /// Chat list starts EMPTY except one built-in chat, "Note to self"
 /// (local only). No demo chats, no "Live" card — the search icon in
 /// the header IS the username search.
@@ -64,7 +67,7 @@ class _HomeScreenState extends State<HomeScreen> {
     // Messenger-style bubble (blue + white bolt when selected —
     // custom _MessengerIcon below, not the plain bubble).
     (Icons.chat_bubble_outline_rounded, Icons.chat_bubble_rounded, 'Chats'),
-    (Icons.call_outlined, Icons.call_rounded, 'Calls'),
+    (Icons.auto_stories_outlined, Icons.auto_stories_rounded, 'Story'),
     (Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
   ];
 
@@ -76,7 +79,7 @@ class _HomeScreenState extends State<HomeScreen> {
         onLogout: widget.onLogout,
         themeController: widget.themeController,
       ),
-      const CallsScreen(),
+      const StoryTabScreen(),
       SettingsScreen(
         themeController: widget.themeController,
         onLogout: widget.onLogout,
@@ -1014,9 +1017,6 @@ class _ChatListPageState extends State<ChatListPage> {
                   style: TextStyle(fontSize: 12),
                 ),
               ),
-            // Stories row (Messenger-style bubbles), right under the
-            // header. No separate Stories tab any more.
-            const StoryRow(),
             SizedBox(height: Responsive.hPct(context, 0.008)),
             Expanded(
               child: AnimatedSwitcher(

@@ -352,11 +352,41 @@ class CallService {
     };
     _localStream = await navigator.mediaDevices.getUserMedia({
       'audio': true,
-      'video': isVideo ? {'facingMode': 'user'} : false,
+      // VIDEO CAP (v1.1.18): uncapped video is why calls stuttered
+      // and lagged on mobile data — the camera sent full resolution
+      // at full frame rate. 640x480 @ 24 fps + a ~600 kbps sender
+      // cap (below) cuts bandwidth ~3-4x, so the same network stays
+      // smooth. The `ideal` maps are parsed by the plugin's native
+      // getUserMedia (GetUserMediaImpl.java). Audio is untouched.
+      'video': isVideo
+          ? {
+              'facingMode': 'user',
+              'width': {'ideal': 640},
+              'height': {'ideal': 480},
+              'frameRate': {'ideal': 24},
+            }
+          : false,
     });
     localRenderer.srcObject = _localStream;
     for (final track in _localStream!.getTracks()) {
-      await _pc!.addTrack(track, _localStream!);
+      final sender = await _pc!.addTrack(track, _localStream!);
+      if (track.kind == 'video') {
+        // Bitrate cap on the video sender: max ~600 kbps, 24 fps,
+        // prefer keeping the frame rate over the resolution when
+        // the network squeezes (smooth motion beats sharp stills).
+        // Best-effort — a failure here must never break the call.
+        try {
+          final params = sender.parameters;
+          final encodings = params.encodings;
+          if (encodings != null && encodings.isNotEmpty) {
+            encodings.first.maxBitrate = 600000;
+            encodings.first.maxFramerate = 24;
+            params.degradationPreference =
+                RTCDegradationPreference.MAINTAIN_FRAMERATE;
+            await sender.setParameters(params);
+          }
+        } catch (_) {}
+      }
     }
     isMuted.value = false;
     isSpeakerOn.value = isVideo;

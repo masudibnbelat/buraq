@@ -13,8 +13,10 @@ import '../widgets/responsive.dart';
 /// Design: iPhone / Cloud-AI style — aurora gradient on off-black
 /// (never pure black), glass lock medallion, iPhone-style PIN digit
 /// boxes with a hidden input field, gradient button with a soft glow.
-/// The PIN has no max length: the box row starts at 4 boxes and grows
-/// as more digits are typed (up to 8 shown at once).
+/// The PIN is EXACTLY 4 digits (v1.1.18): four boxes, no more.
+/// Legacy safety: a PIN set before this version with MORE than 4
+/// digits still unlocks with its old length (its box count matches
+/// the stored length) until it is changed — a new PIN is always 4.
 enum AppLockMode {
   /// Full-screen gate shown over Home on launch / return from background.
   unlock,
@@ -92,23 +94,24 @@ class _AppLockScreenState extends State<AppLockScreen> {
     _scheduleAutoSubmit();
   }
 
-  /// Auto-verify: no Enter / Unlock button needed. The PIN has no
-  /// fixed length, so "complete" means: at least 4 digits typed and
-  /// no new digit for 1.2s. (Slow typing can submit a partial PIN
-  /// early — the field stays editable and the user just keeps
-  /// typing; the next pause re-submits the full PIN. The Unlock
-  /// button is gone; see _submit.)
+  /// Auto-verify: no Done press, no button. The PIN length is known
+  /// (stored by AppLockService when the PIN was set), so the moment
+  /// the typed length equals it, the PIN is complete and is checked
+  /// at once. The 1.2s pause is only a fallback for old PINs whose
+  /// length was never stored — and with a known length a slow typer
+  /// can never submit a partial PIN early. Setup: the confirm field
+  /// submits the moment its length equals the first PIN's length;
+  /// the pause is only used to move from the first field to confirm.
   void _scheduleAutoSubmit() {
     _autoTimer?.cancel();
     if (_lockoutLeft > 0 || _busy) return;
     final passLen = _passCtrl.text.length;
     if (widget.mode == AppLockMode.setup) {
       final confirmLen = _confirmCtrl.text.length;
-      if (confirmLen >= 4) {
-        _autoTimer = Timer(const Duration(milliseconds: 1200), () {
-          if (mounted) _submit();
-        });
-      } else if (passLen >= 4 && confirmLen == 0) {
+      if (confirmLen >= 4 && confirmLen == passLen) {
+        // Confirmation complete — check it at once.
+        _submit();
+      } else if (confirmLen == 0 && passLen >= 4) {
         // First PIN looks done — move on to the confirm field.
         _autoTimer = Timer(const Duration(milliseconds: 1200), () {
           if (mounted) _showKeyboard(_confirmFocus);
@@ -116,6 +119,16 @@ class _AppLockScreenState extends State<AppLockScreen> {
       }
       return;
     }
+    final knownLen = AppLockService.instance.pinLength;
+    if (knownLen >= 4) {
+      if (passLen == knownLen) {
+        // Last digit typed — check it at once, no pause, no Done.
+        _submit();
+      }
+      return;
+    }
+    // Fallback for PINs set before the length was stored: "complete"
+    // means at least 4 digits typed and no new digit for 1.2s.
     if (passLen >= 4) {
       _autoTimer = Timer(const Duration(milliseconds: 1200), () {
         if (mounted) _submit();
@@ -159,18 +172,50 @@ class _AppLockScreenState extends State<AppLockScreen> {
     }
   }
 
+  /// How many digits the PIN may have here. Setup: exactly 4.
+  /// Unlock/verify: the stored length when known (4, or a legacy
+  /// longer PIN — it must still unlock), 8 when the length was
+  /// never stored (old PINs were 4-8 digits; the 1.2s-pause
+  /// fallback still decides "complete" there).
+  int get _maxPinLen {
+    if (widget.mode == AppLockMode.setup) return 4;
+    final known = AppLockService.instance.pinLength;
+    if (known > 0) return known;
+    return 8;
+  }
+
+  /// How many boxes to draw. Known length (or setup): exactly that
+  /// many. Unknown legacy length: the old growing row (4 to 8).
+  int _boxCount(String shown) {
+    if (widget.mode == AppLockMode.setup) return 4;
+    final known = AppLockService.instance.pinLength;
+    if (known > 0) return known;
+    return math.max(4, shown.length).clamp(4, 8);
+  }
+
   Future<void> _submit() async {
     if (_lockoutLeft > 0) return;
     _autoTimer?.cancel();
     final pass = _passCtrl.text;
     // Digits only (the fields also filter input + show a numeric
     // keyboard, but validate here too — never trust the keyboard).
-    if (pass.length < 4 || !RegExp(r'^[0-9]+$').hasMatch(pass)) {
+    // Setup takes EXACTLY 4 digits; unlock takes the stored length
+    // (a legacy longer PIN still has to pass here).
+    if (widget.mode == AppLockMode.setup) {
+      if (pass.length != 4 || !RegExp(r'^[0-9]+$').hasMatch(pass)) {
+        setState(() => _error = 'PIN must be exactly 4 digits (numbers only).');
+        _showKeyboard(_passFocus);
+        return;
+      }
+    } else if (pass.length < 4 || !RegExp(r'^[0-9]+$').hasMatch(pass)) {
       setState(() => _error = 'PIN must be at least 4 digits (numbers only).');
       _showKeyboard(_passFocus);
       return;
     }
     if (widget.mode == AppLockMode.setup && pass != _confirmCtrl.text) {
+      // Clear the confirmation first (its listener clears a stale
+      // error), then show the error — he can retype it at once.
+      _confirmCtrl.clear();
       setState(() => _error = 'Passwords do not match.');
       _showKeyboard(_confirmFocus);
       return;
@@ -187,7 +232,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
           widget.onSuccess();
         } else {
           setState(
-            () => _error = 'PIN must be at least 4 digits (numbers only).',
+            () => _error = 'PIN must be exactly 4 digits (numbers only).',
           );
         }
         return;
@@ -197,6 +242,10 @@ class _AppLockScreenState extends State<AppLockScreen> {
       if (ok) {
         widget.onSuccess();
       } else {
+        // Wrong PIN: clear the field FIRST (its listener clears a
+        // stale error, so the error must be set after the clear),
+        // then show the error — he can retype at once.
+        _passCtrl.clear();
         _refreshLockout();
         final left = AppLockService.instance.lockoutSecondsLeft;
         setState(
@@ -234,7 +283,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
   }) {
     final lockedOut = _lockoutLeft > 0;
     final shown = _shownDigits(controller);
-    final count = math.max(4, shown.length);
+    final count = _boxCount(shown);
     final hasError = _error != null;
     final isActive = focusNode.hasFocus && !lockedOut;
     return Column(
@@ -279,13 +328,31 @@ class _AppLockScreenState extends State<AppLockScreen> {
                         ),
                       ),
                       alignment: Alignment.center,
+                      // Filled box: a BIG bullet (v1.1.18, was 22)
+                      // that pops in with a scale animation each
+                      // time a digit lands.
                       child: i < shown.length
-                          ? Text(
-                              _obscure ? '•' : shown[i],
-                              style: TextStyle(
-                                fontSize: _obscure ? 22 : 17,
-                                fontWeight: FontWeight.w600,
-                                color: scheme.onSurface,
+                          ? AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 180),
+                              transitionBuilder: (child, animation) =>
+                                  ScaleTransition(
+                                    scale: Tween<double>(begin: 0.4, end: 1.0)
+                                        .animate(
+                                          CurvedAnimation(
+                                            parent: animation,
+                                            curve: Curves.easeOutBack,
+                                          ),
+                                        ),
+                                    child: child,
+                                  ),
+                              child: Text(
+                                _obscure ? '•' : shown[i],
+                                key: ValueKey('filled$i'),
+                                style: TextStyle(
+                                  fontSize: _obscure ? 30 : 17,
+                                  fontWeight: FontWeight.w600,
+                                  color: scheme.onSurface,
+                                ),
                               ),
                             )
                           : null,
@@ -312,10 +379,18 @@ class _AppLockScreenState extends State<AppLockScreen> {
               autocorrect: false,
               enableSuggestions: false,
               keyboardType: TextInputType.number,
+              // 'Go', not 'Done': the PIN is checked the moment it
+              // is complete, so no keyboard press is ever needed.
+              // onSubmitted stays as a harmless fallback.
               textInputAction: widget.mode == AppLockMode.setup && !isConfirm
                   ? TextInputAction.next
-                  : TextInputAction.done,
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  : TextInputAction.go,
+              inputFormatters: [
+                FilteringTextInputFormatter.digitsOnly,
+                // Exactly 4 digits on setup; the stored (or legacy)
+                // length on unlock — typing past it is impossible.
+                LengthLimitingTextInputFormatter(_maxPinLen),
+              ],
               onSubmitted: (_) {
                 if (widget.mode == AppLockMode.setup && !isConfirm) {
                   _showKeyboard(_confirmFocus);
@@ -466,7 +541,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
                             const SizedBox(height: 10),
                             Text(
                               widget.mode == AppLockMode.setup
-                                  ? 'Numbers only — at least 4 digits. This PIN only locks this app. It is not your login password and not your phone lock.'
+                                  ? 'Numbers only — exactly 4 digits. This PIN only locks this app. It is not your login password and not your phone lock.'
                                   : 'Enter your numeric app-lock PIN.',
                               style: TextStyle(
                                 fontSize: 14,
@@ -570,8 +645,9 @@ class _AppLockScreenState extends State<AppLockScreen> {
                               ),
                             ],
                             SizedBox(height: Responsive.hPct(context, 0.03)),
-                            // No Unlock button: the PIN auto-verifies once
-                            // it is complete (see _scheduleAutoSubmit).
+                            // No Unlock button, no Done press: the PIN is
+                            // checked the moment it is complete
+                            // (see _scheduleAutoSubmit).
                             if (_busy)
                               Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
@@ -597,8 +673,8 @@ class _AppLockScreenState extends State<AppLockScreen> {
                             else
                               Text(
                                 widget.mode == AppLockMode.setup
-                                    ? 'Type your PIN, then confirm it — each step continues on its own.'
-                                    : 'Unlocks automatically when your PIN is complete.',
+                                    ? 'Type your PIN, then confirm it — it saves as soon as the confirmation matches.'
+                                    : 'Unlocks as soon as your PIN is complete — no Done needed.',
                                 style: TextStyle(
                                   fontSize: 13,
                                   color: scheme.onSurfaceVariant.withValues(

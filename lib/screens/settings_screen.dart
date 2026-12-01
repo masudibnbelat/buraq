@@ -38,7 +38,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // My profile (server): display name everyone sees + avatar.
   String _displayName = '';
   bool _hasAvatar = false;
-  int _avatarVersion = 0;
   bool _uploadingAvatar = false;
 
   String get _me => AuthService.instance.username ?? '';
@@ -129,16 +128,59 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       await ApiClient().uploadAvatar(token, bytes, contentType);
       if (!mounted) return;
-      setState(() {
-        _hasAvatar = true;
-        _avatarVersion++;
-      });
+      // ApiClient bumps its avatar version on a successful upload,
+      // so avatarUrl() changes and the new photo loads everywhere
+      // at once (v1.1.18) — no local version needed here any more.
+      setState(() => _hasAvatar = true);
       showInfoSnack(context, 'Profile photo updated.');
     } on ApiException catch (e) {
       if (mounted) showInfoSnack(context, e.message);
     } finally {
       if (mounted) setState(() => _uploadingAvatar = false);
     }
+  }
+
+  /// Log out only after asking: a centered "Are you sure?" modal
+  /// (v1.1.18) with a scale + fade entrance — Yes (red) logs out
+  /// exactly as before, No just closes the modal.
+  Future<void> _confirmLogout() async {
+    final confirmed = await showGeneralDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Cancel',
+      barrierColor: Colors.black54,
+      transitionDuration: const Duration(milliseconds: 280),
+      pageBuilder: (ctx, _, __) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Are you sure?'),
+        content: const Text('You will be logged out of Buraq.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('No'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Yes'),
+          ),
+        ],
+      ),
+      transitionBuilder: (ctx, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutBack,
+        );
+        return ScaleTransition(
+          scale: Tween<double>(begin: 0.85, end: 1.0).animate(curved),
+          child: FadeTransition(opacity: animation, child: child),
+        );
+      },
+    );
+    if (confirmed == true) widget.onLogout();
   }
 
   /// Edit my display name (server — everyone sees it).
@@ -355,9 +397,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       context,
       0.13,
     ).clamp(48.0, 64.0).toDouble();
-    final avatarUrl = _hasAvatar
-        ? '${ApiClient().avatarUrl(_me)}?v=$_avatarVersion'
-        : null;
+    final avatarUrl = _hasAvatar ? ApiClient().avatarUrl(_me) : null;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Settings'),
@@ -491,7 +531,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               icon: Icons.logout_rounded,
               title: 'Log out',
               titleColor: scheme.error,
-              onTap: widget.onLogout,
+              onTap: _confirmLogout,
             ),
             _sectionLabel('Chat'),
             _row(
