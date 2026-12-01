@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Keep notification icons (v1.1.33): they are referenced by STRING
+     name from Dart (flutter_local_notifications `icon` /
+     `largeIcon`), so the release resource shrinker cannot see the
+     use and strips them from the APK — every notification then
+     throws PlatformException(invalid_icon) and no banner ever
+     appears. That is exactly what the v1.1.32 logcat proved:
+     "showMessage failed: invalid_icon, The resource ic_notification
+     could not be found", while the files exist in res/drawable-*.
+     Debug builds do not shrink, which is why this was never caught
+     before release testing. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/ic_notification,@drawable/ic_app_logo" />
