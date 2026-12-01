@@ -67,12 +67,12 @@ straight away — just try again after a minute if it times out.
   linked device (QR, Android is primary), username change, recovery
   with 24-hour delay, custom app lock, themes, performance tests
 
-> **Placeholder identity — finalise in Phase 0 before release:**
-> Display name: **Signal Clone** · Package: **com.example.signalclone** ·
-> Project name: **signal_clone**. The package name is almost impossible to
-> change after release, so pick the real name first, then rename the
-> package everywhere (`android/app/build.gradle.kts`,
-> `AndroidManifest.xml`, `MainActivity.kt`, `pubspec.yaml`).
+> **Identity:** Display name: **Buraq** · Project name: **buraq** ·
+> Package: **com.example.signalclone** (still a placeholder — changing it
+> after release makes the phone treat it as a different app, so pick the
+> real name first, then rename the package everywhere
+> (`android/app/build.gradle.kts`, `AndroidManifest.xml`,
+> `MainActivity.kt`, `pubspec.yaml`).
 
 ## How to run (on your PC)
 

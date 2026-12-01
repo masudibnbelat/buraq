@@ -299,7 +299,7 @@ class _ChatListPageState extends State<ChatListPage> {
           FilledButton(
             onPressed: () {
               Navigator.pop(ctx);
-              showUpdateSheet(context, knownUpdate: info);
+              showUpdateDialog(context, knownUpdate: info);
             },
             child: const Text('Update'),
           ),

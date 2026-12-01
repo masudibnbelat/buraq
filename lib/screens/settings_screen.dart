@@ -99,14 +99,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
-  /// Tap the About card: re-check, then open the sheet with the
-  /// fresh result so it does not check twice when an update is
-  /// known. (When up to date the sheet checks once more on open —
-  /// one quota-free redirect call, same as "Check again".)
+  /// Tap the About card: re-check, then open the update dialog
+  /// ONLY when an update is actually available (v1.1.25). When up
+  /// to date — or the check failed — no dialog opens; the card
+  /// itself already shows "Latest version" / "Couldn't check".
   Future<void> _openUpdateSheet() async {
     await _checkUpdateForCard();
     if (!mounted) return;
-    showUpdateSheet(context, knownUpdate: _updateInfo);
+    if (_updateInfo == null) return;
+    showUpdateDialog(context, knownUpdate: _updateInfo);
   }
 
   Future<void> _loadProfile() async {
@@ -892,14 +893,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onTap: _changeAppLockPassword,
               ),
             _sectionLabel('About'),
-            // Live update-status card (v1.1.22): round update-arrow
-            // icon left, app name + small "Check for updates" +
-            // version in the middle, live status on the right —
+            // Live update-status card (v1.1.22, v1.1.25): round
+            // update-arrow icon left, app name + version in the
+            // middle, live status on the right — "Checking
+            // update…" + spinner only while a check is running,
             // GREEN "Latest version" + tick when up to date, RED
-            // new version when an update exists, spinner while
-            // checking, chevron when unknown. Checks automatically
-            // when Settings opens; tapping re-checks and opens the
-            // update sheet with the fresh result.
+            // new version when an update exists, chevron when
+            // unknown. Checks automatically when Settings opens;
+            // tapping re-checks and opens the update dialog ONLY
+            // when an update is available — never when up to date.
             _Entrance(
               index: 6,
               child: Card(
@@ -947,14 +949,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                'Check for updates',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
                                 'Version $_appVersion',
                                 style: TextStyle(
                                   fontSize: 12,
@@ -966,10 +960,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.02)),
                         if (_checkingUpdate)
-                          const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Checking update…',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
                           )
                         else if (_updateInfo != null)
                           Text(

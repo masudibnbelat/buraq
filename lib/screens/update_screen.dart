@@ -2,12 +2,15 @@ import 'package:flutter/material.dart';
 
 import '../services/app_updater.dart';
 import '../widgets/common.dart';
-import '../widgets/responsive.dart';
 
-/// In-app update as a SMALL MODAL, not a full page: the About
-/// card in Settings and the "Update available" dialog on Home
-/// both open this sheet, and the check + download happen right
-/// inside it.
+/// In-app update as a SMALL CENTERED DIALOG, not a full page and
+/// not a bottom sheet (v1.1.25): the About card in Settings and the
+/// "Update available" dialog on Home both open this dialog, and the
+/// check + download happen right inside it.
+///
+/// The dialog opens ONLY when an update is actually available —
+/// never when up to date (the Settings card just shows "Latest
+/// version" then) and never when the check failed.
 ///
 /// Design (v1.1.23): even smaller and cleaner — ONLY the version
 /// check. One status pill (Latest version / Update available /
@@ -15,7 +18,7 @@ import '../widgets/responsive.dart';
 /// comparison row, and the action. No icon, no title, no
 /// descriptions, no extra text. While downloading, the action
 /// becomes a ROUND progress ring with the % inside it; while
-/// installing, an indeterminate ring. The sheet is small and
+/// installing, an indeterminate ring. The dialog is small and
 /// content-sized.
 ///
 /// States (kept honest, never a lie):
@@ -30,17 +33,17 @@ import '../widgets/responsive.dart';
 ///   simply nothing to download, and no code can invent one.
 /// * rate-limited / offline → the plain reason, in the error colour.
 ///
-/// Dismissing the sheet mid-download is safe: every setState is
+/// Dismissing the dialog mid-download is safe: every setState is
 /// guarded by [mounted], and the download future simply finishes
 /// unseen.
-Future<void> showUpdateSheet(BuildContext context, {UpdateInfo? knownUpdate}) {
-  return showModalBottomSheet<void>(
+Future<void> showUpdateDialog(BuildContext context, {UpdateInfo? knownUpdate}) {
+  return showDialog<void>(
     context: context,
-    useSafeArea: true,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    builder: (_) => Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      child: _UpdateDialog(knownUpdate: knownUpdate),
     ),
-    builder: (_) => _UpdateSheet(knownUpdate: knownUpdate),
   );
 }
 
@@ -93,16 +96,15 @@ class UpdateArrowPainter extends CustomPainter {
   bool shouldRepaint(covariant UpdateArrowPainter old) => old.color != color;
 }
 
-class _UpdateSheet extends StatefulWidget {
-  const _UpdateSheet({this.knownUpdate});
+class _UpdateDialog extends StatefulWidget {
+  const _UpdateDialog({this.knownUpdate});
   final UpdateInfo? knownUpdate;
 
   @override
-  State<_UpdateSheet> createState() => _UpdateSheetState();
+  State<_UpdateDialog> createState() => _UpdateDialogState();
 }
 
-class _UpdateSheetState extends State<_UpdateSheet> {
-  String? _current;
+class _UpdateDialogState extends State<_UpdateDialog> {
   UpdateInfo? _latest;
 
   /// Latest version the last check actually SAW (v1.1.22) — the
@@ -127,7 +129,6 @@ class _UpdateSheetState extends State<_UpdateSheet> {
       _latest == null &&
       _error == null &&
       !_noRelease &&
-      _current != null &&
       _latestKnown != null;
 
   @override
@@ -139,9 +140,6 @@ class _UpdateSheetState extends State<_UpdateSheet> {
   }
 
   Future<void> _load() async {
-    final current = await AppUpdater.instance.currentVersion();
-    if (!mounted) return;
-    setState(() => _current = current);
     if (_latest == null) await _check();
   }
 
@@ -252,36 +250,14 @@ class _UpdateSheetState extends State<_UpdateSheet> {
       pillFg = scheme.onSurfaceVariant;
     }
 
-    // Latest shows the version the check actually saw; "—" only
-    // while it is genuinely unknown — and then the pill above never
-    // claims up-to-date (see _upToDate).
-    final latestVersion =
-        latest?.version ?? _latestKnown ?? (_checking ? '…' : '—');
-
-    return ResponsiveCenter(
-      maxWidth: 600,
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 340),
       child: SingleChildScrollView(
-        padding: EdgeInsets.fromLTRB(
-          Responsive.horizontalPadding(context),
-          8,
-          Responsive.horizontalPadding(context),
-          20,
-        ),
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Drag handle.
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: scheme.outlineVariant,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
             // Close button, top-right.
             Align(
               alignment: Alignment.centerRight,
@@ -329,15 +305,19 @@ class _UpdateSheetState extends State<_UpdateSheet> {
                 ),
               ),
             ),
-            SizedBox(height: Responsive.hPct(context, 0.018)),
-            // Installed vs Latest — one compact comparison row.
-            _VersionCompare(
-              installed: _current ?? '…',
-              latest: latestVersion,
-              latestHighlight: latest != null,
-              scheme: scheme,
-            ),
-            SizedBox(height: Responsive.hPct(context, 0.018)),
+            const SizedBox(height: 14),
+            // Just the new version, big and centred — no
+            // Installed-vs-Latest comparison (v1.1.25).
+            if (latest != null)
+              Text(
+                'v${latest.version}',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            const SizedBox(height: 16),
             // The only action. While downloading, the button
             // becomes a ROUND progress ring with the % inside it;
             // while installing, an indeterminate ring.
@@ -406,100 +386,8 @@ class _UpdateSheetState extends State<_UpdateSheet> {
                 style: TextStyle(fontSize: 13, color: scheme.error),
               ),
             ],
-            const SizedBox(height: 4),
-            Center(
-              child: TextButton.icon(
-                onPressed: (_checking || _downloading || _installing)
-                    ? null
-                    : _check,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('Check again'),
-              ),
-            ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-/// Installed vs Latest in ONE compact row: two version cells with
-/// a small arrow between them. The Latest version tints in the
-/// theme blue when an update is actually available.
-class _VersionCompare extends StatelessWidget {
-  const _VersionCompare({
-    required this.installed,
-    required this.latest,
-    required this.scheme,
-    this.latestHighlight = false,
-  });
-
-  final String installed;
-  final String latest;
-  final ColorScheme scheme;
-  final bool latestHighlight;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Installed',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  installed,
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Icon(
-            Icons.arrow_forward_rounded,
-            size: 18,
-            color: scheme.onSurfaceVariant,
-          ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(
-                  'Latest',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  latest,
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    color: latestHighlight ? scheme.primary : null,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
       ),
     );
   }
