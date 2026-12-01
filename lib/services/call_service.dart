@@ -148,7 +148,12 @@ class CallService {
   Timer? _noAnswerTimer;
   Timer? _elapsedTimer;
   Timer? _autoResetTimer;
-  bool _renderersReady = false;
+  /// Renderers initialised — a ValueNotifier (v1.1.34) so
+  /// CallScreen rebuilds the moment they are ready. The old plain
+  /// bool was read once at build time: a screen built before
+  /// _setupPeerConnection finished kept showing the avatar and
+  /// never switched to the self camera.
+  final ValueNotifier<bool> renderersReadyNotifier = ValueNotifier(false);
 
   /// In-app ringing (v1.1.24): one AudioPlayer, looped. Incoming
   /// calls play assets/ringtone.wav (two-tone ring) from the offer
@@ -191,6 +196,12 @@ class CallService {
   /// Reset in startCall and in _resetState/_cleanup.
   bool _peerRangViaPush = false;
 
+  /// True once the callee's phone started ringing (v1.1.34
+  /// 'ringing' signal): CallScreen shows "Ringing…" instead of
+  /// "Calling…" so the caller can see the call actually went
+  /// through. Reset in startCall and in _resetState/_cleanup.
+  final ValueNotifier<bool> peerRinging = ValueNotifier(false);
+
   /// Why getUserMedia failed, when it did ('' = no failure yet).
   /// Set inside _setupPeerConnection so startCall/acceptIncoming
   /// can surface a clear message instead of the generic one.
@@ -200,7 +211,7 @@ class CallService {
 
   /// True once the video renderers are initialised (CallScreen
   /// must not build an RTCVideoView before this).
-  bool get renderersReady => _renderersReady;
+  bool get renderersReady => renderersReadyNotifier.value;
 
   /// True when a local camera track exists (video calls) — the
   /// self-preview can be shown.
@@ -292,6 +303,7 @@ class CallService {
     lastError = '';
     _wasAnswered = false;
     _peerRangViaPush = false;
+    peerRinging.value = false;
     _mediaError = '';
     status.value = CallStatus.calling;
     try {
@@ -505,6 +517,7 @@ class CallService {
     _remoteDescriptionSet = false;
     _wasAnswered = false;
     _peerRangViaPush = false;
+    peerRinging.value = false;
     _mediaError = '';
     unawaited(_stopRing());
     status.value = CallStatus.idle;
@@ -560,10 +573,10 @@ class CallService {
   }
 
   Future<void> _setupPeerConnection() async {
-    if (!_renderersReady) {
+    if (!renderersReadyNotifier.value) {
       await localRenderer.initialize();
       await remoteRenderer.initialize();
-      _renderersReady = true;
+      renderersReadyNotifier.value = true;
     }
     _pc = await createPeerConnection({'iceServers': _iceServers});
     _pc!.onIceCandidate = (candidate) {
@@ -635,6 +648,10 @@ class CallService {
       rethrow;
     }
     localRenderer.srcObject = _localStream;
+    // DIAG (v1.1.34): proves the camera track exists at all — a
+    // black self-view with hasLocalVideo=false means getUserMedia
+    // gave audio only; true + black means the track has no frames.
+    print('Buraq: local video track: $hasLocalVideo');
     for (final track in _localStream!.getTracks()) {
       final sender = await _pc!.addTrack(track, _localStream!);
       if (track.kind == 'video') {
@@ -716,6 +733,15 @@ class CallService {
         // The notification sound alone never rings while the app
         // is open — this is what the user actually hears.
         unawaited(_playRing('ringtone.wav'));
+        // Tell the caller my phone is ringing (v1.1.34): their
+        // screen switches from "Calling…" to "Ringing…", so they
+        // can see the call went through. The server forwards
+        // unknown signal kinds like 'ice'/'answer', so no server
+        // change is needed; an old caller just ignores it.
+        ChatService.instance.sendSignal(
+          toUsername: from,
+          payload: {'kind': 'ringing', 'from': _myUsername},
+        );
         // Backgrounded? The full-screen + ongoing notification is
         // what reaches the user — Home only pushes CallScreen when
         // the app is in the foreground. It stays until accept /
@@ -751,6 +777,15 @@ class CallService {
           _remoteDescriptionSet = true;
           await _flushPendingIce();
         } catch (_) {}
+      case 'ringing':
+        // The callee's phone started ringing (v1.1.34). Only the
+        // caller cares: their screen switches from "Calling…" to
+        // "Ringing…", so they can see the call went through.
+        if (status.value == CallStatus.calling) {
+          peerRinging.value = true;
+          print('Buraq: peer is ringing');
+        }
+        break;
       case 'ice':
         final candidate = payload['candidate'] as Map<String, dynamic>?;
         if (candidate == null || _pc == null) return;
@@ -817,6 +852,7 @@ class CallService {
     _pendingOffer = null;
     _wasAnswered = false;
     _peerRangViaPush = false;
+    peerRinging.value = false;
     incoming.value = false;
     unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());

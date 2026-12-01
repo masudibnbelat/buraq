@@ -40,6 +40,11 @@ class _CallScreenState extends State<CallScreen>
   void initState() {
     super.initState();
     _svc.status.addListener(_onStatus);
+    // Rebuild when the renderers become ready or the peer starts
+    // ringing (v1.1.34): both are state the status builder would
+    // otherwise never see change.
+    _svc.renderersReadyNotifier.addListener(_onMediaReady);
+    _svc.peerRinging.addListener(_onMediaReady);
     _pulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1600),
@@ -94,6 +99,13 @@ class _CallScreenState extends State<CallScreen>
         if (mounted) _leave();
       });
     }
+  }
+
+  /// Renderers ready / peer ringing changed (v1.1.34): rebuild so
+  /// the self camera and the "Ringing…" text appear when ready,
+  /// not only when the call status changes.
+  void _onMediaReady() {
+    if (mounted) setState(() {});
   }
 
   void _leave() {
@@ -237,6 +249,8 @@ class _CallScreenState extends State<CallScreen>
   void dispose() {
     _pulse.dispose();
     _svc.status.removeListener(_onStatus);
+    _svc.renderersReadyNotifier.removeListener(_onMediaReady);
+    _svc.peerRinging.removeListener(_onMediaReady);
     super.dispose();
   }
 
@@ -272,7 +286,9 @@ class _CallScreenState extends State<CallScreen>
                 return _ringingBody(
                   scheme: scheme,
                   name: name,
-                  subtitle: _svc.wasAnswered ? 'Connecting…' : 'Calling…',
+                  subtitle: _svc.wasAnswered
+                      ? 'Connecting…'
+                      : (_svc.peerRinging.value ? 'Ringing…' : 'Calling…'),
                   accept: false,
                 );
               case CallStatus.connected:
