@@ -593,9 +593,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
     if (!ok) {
       if (mounted) {
+        // lastError carries the real reason (v1.1.24): 'No
+        // connection…', 'Camera unavailable…', or the generic
+        // mic/camera fallback — see chat_screen.dart _startCall.
         showInfoSnack(
           context,
-          'Could not start the call. Check mic/camera permission.',
+          CallService.instance.lastError.isEmpty
+              ? 'Could not start the call. Check mic/camera permission.'
+              : CallService.instance.lastError,
         );
       }
       return;

@@ -1,0 +1,10 @@
+<!-- Location: assets/story_cards_icon.svg -->
+<!-- Story tab icon — "Cards" by jaynewey, charm-icons (MIT), via svgrepo.
+     Path data kept exactly as provided; stroke is currentColor so the
+     caller tints it (nav active/inactive colour in home_screen.dart).
+     The nav renders this same artwork with _StoryCardsPainter
+     (home_screen.dart) so no extra package is needed. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="1.75" y="2.75" width="8.25" height="11.5"/>
+  <path d="M10 3.75 L14.25 5.75 L10 13.25"/>
+</svg>

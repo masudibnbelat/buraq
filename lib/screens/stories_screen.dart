@@ -1808,22 +1808,6 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
               tooltip: 'Older story',
               onPressed: () => _go(1),
             ),
-          if (widget.isMine)
-            IconButton(
-              icon: const Icon(Icons.visibility_rounded),
-              tooltip: 'Viewers (${s.viewCount})',
-              onPressed: _showViewers,
-            ),
-          if (widget.isMine)
-            IconButton(
-              icon: const Icon(Icons.delete_outline_rounded),
-              tooltip: 'Delete story',
-              onPressed: () async {
-                await widget.onDelete(s);
-                widget.onChanged();
-                if (mounted) Navigator.pop(context);
-              },
-            ),
         ],
       ),
       body: Center(
@@ -1889,18 +1873,63 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
               )
             : const CircularProgressIndicator(color: Colors.white),
       ),
-      // View count is always visible full-screen: own stories
-      // also get the eye icon (viewers list) in the AppBar above.
+      // Bottom bar: eye + view count on the left, delete on the
+      // right (own stories only). The eye opens the viewers sheet
+      // for own stories; the count is s.viewCount, the same source
+      // the feed card's view-count pill sums.
       bottomNavigationBar: Container(
         color: Colors.black,
-        padding: const EdgeInsets.all(12),
-        child: Text(
-          widget.isMine
-              ? '${s.viewCount} view${s.viewCount == 1 ? '' : 's'} — tap the eye icon to see who viewed'
-              : '${s.viewCount} view${s.viewCount == 1 ? '' : 's'}',
-          style: const TextStyle(color: Colors.white70, fontSize: 12),
-          textAlign: TextAlign.center,
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+        child: SafeArea(
+          top: false,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              _viewsChip(s.viewCount),
+              if (widget.isMine)
+                IconButton(
+                  icon: const Icon(Icons.delete_outline_rounded),
+                  color: Colors.white,
+                  tooltip: 'Delete story',
+                  onPressed: () async {
+                    await widget.onDelete(s);
+                    widget.onChanged();
+                    if (mounted) Navigator.pop(context);
+                  },
+                ),
+            ],
+          ),
         ),
+      ),
+    );
+  }
+
+  /// Eye icon with the view-count number next to it. Own stories:
+  /// tapping it opens the viewers sheet; other people's stories
+  /// show the count without a tap target.
+  Widget _viewsChip(int count) {
+    final chip = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.visibility_rounded, color: Colors.white, size: 20),
+        const SizedBox(width: 6),
+        Text(
+          '$count',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
+    );
+    if (!widget.isMine) return chip;
+    return InkWell(
+      onTap: _showViewers,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: chip,
       ),
     );
   }

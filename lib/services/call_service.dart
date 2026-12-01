@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -31,16 +32,29 @@ enum CallStatus { idle, calling, incoming, connected, ended }
 /// no CallScreen was open (e.g. no-answer on a backgrounded call)
 /// left the status stuck at `ended` forever, so the next incoming
 /// offer was auto-declined and startCall returned false.
+///
+/// RINGTONE + MISSED CALL (v1.1.24): incoming calls ring in-app
+/// (assets/ringtone.wav, looped) and outgoing calls play a ringback
+/// (assets/ringback.wav) — the notification sound alone never rang
+/// while the app was open. The caller sends a 'missed-call'
+/// envelope when a call is never answered (30 s timeout, decline,
+/// or hang-up while ringing); the server still covers the
+/// offline-callee case, so the two never double.
 class CallService {
   CallService._();
   static final CallService instance = CallService._();
 
   static const _stun = 'stun:stun.l.google.com:19302';
 
-  /// ICE servers: Google STUN first, then the free OpenRelay TURN
-  /// (public demo credentials) for symmetric NAT / mobile data.
+  /// ICE servers: Google STUN first, then Cloudflare + Google STUN
+  /// (v1.1.24 — more STUN hosts raise the odds that at least one
+  /// answers on a restrictive mobile network), then the free
+  /// OpenRelay TURN (public demo credentials) for symmetric NAT /
+  /// mobile data.
   static const _iceServers = <Map<String, dynamic>>[
     {'urls': _stun},
+    {'urls': 'stun:stun.cloudflare.com:3478'},
+    {'urls': 'stun:stun1.l.google.com:19302'},
     {
       'urls': 'turn:openrelay.metered.ca:80',
       'username': 'openrelayproject',
@@ -115,10 +129,30 @@ class CallService {
   }
 
   StreamSubscription<Map<String, dynamic>>? _signalSub;
+  StreamSubscription<String>? _offlineSub;
   Timer? _noAnswerTimer;
   Timer? _elapsedTimer;
   Timer? _autoResetTimer;
   bool _renderersReady = false;
+
+  /// In-app ringing (v1.1.24): one AudioPlayer, looped. Incoming
+  /// calls play assets/ringtone.wav (two-tone ring) from the offer
+  /// until accept/decline/timeout/hangup; outgoing calls play
+  /// assets/ringback.wav (soft 440 Hz beeps) while status==calling.
+  /// The notification sound is NOT enough — when the app is open
+  /// CallScreen shows but nothing rang. Stopped on EVERY end path
+  /// via _cleanup/_resetState; _stopRing is safe to call twice.
+  final AudioPlayer _ringPlayer = AudioPlayer();
+
+  /// True once the peer's answer arrived (caller side). A missed
+  /// call is only sent when the call was never answered — no-answer
+  /// timeout, decline, or hang-up while still ringing.
+  bool _wasAnswered = false;
+
+  /// Why getUserMedia failed, when it did ('' = no failure yet).
+  /// Set inside _setupPeerConnection so startCall/acceptIncoming
+  /// can surface a clear message instead of the generic one.
+  String _mediaError = '';
 
   String get _myUsername => AuthService.instance.username ?? '';
 
@@ -135,11 +169,40 @@ class CallService {
   /// by startCall; safe to call twice.
   void ensureListening() {
     _signalSub ??= ChatService.instance.signals.listen(_onSignal);
+    // Server says the peer I signalled is offline (new frame — an
+    // old server never sends it, so this is purely defensive):
+    // end a still-ringing call at once instead of ringing into the
+    // void for 30 s. No missed-call envelope here — the server
+    // already stores one for offline callees.
+    _offlineSub ??= ChatService.instance.peerOffline.listen((to) {
+      if (status.value == CallStatus.calling && to == peerUsername) {
+        unawaited(_endLocally('User is offline'));
+      }
+    });
   }
 
-  /// Outgoing call. Returns false when busy or when the media setup
-  /// failed (no mic/camera permission) — the caller must not open
-  /// the call screen then.
+  /// Loop one of the bundled ring sounds until _stopRing. Any
+  /// failure (missing asset, audio focus) is swallowed — a silent
+  /// call is better than a crashed one.
+  Future<void> _playRing(String asset) async {
+    try {
+      await _ringPlayer.stop();
+      await _ringPlayer.setReleaseMode(ReleaseMode.loop);
+      await _ringPlayer.play(AssetSource(asset));
+    } catch (_) {}
+  }
+
+  Future<void> _stopRing() async {
+    try {
+      await _ringPlayer.stop();
+    } catch (_) {}
+  }
+
+  /// Outgoing call. Returns false when busy, when the socket is
+  /// down (the signal would be silently dropped — refuse at once
+  /// instead of opening a CallScreen that can never connect), or
+  /// when the media setup failed (no mic/camera permission) — the
+  /// caller must not open the call screen then.
   Future<bool> startCall({
     required String peerUsername,
     required String peerDisplayName,
@@ -149,12 +212,20 @@ class CallService {
       lastError = 'Already in a call.';
       return false;
     }
+    // Socket down: sendSignal would drop the offer silently and
+    // the caller would stare at "Calling…" forever. Refuse now.
+    if (!ChatService.instance.isConnected) {
+      lastError = 'No connection — check internet and try again';
+      return false;
+    }
     ensureListening();
     this.peerUsername = peerUsername;
     this.peerDisplayName = peerDisplayName;
     this.isVideo = isVideo;
     endReason = '';
     lastError = '';
+    _wasAnswered = false;
+    _mediaError = '';
     status.value = CallStatus.calling;
     try {
       await _setupPeerConnection();
@@ -166,13 +237,25 @@ class CallService {
         'from': _myUsername,
         'isVideo': isVideo,
       });
+      // Ringback while it rings — "Calling…" is now audible.
+      unawaited(_playRing('ringback.wav'));
       _noAnswerTimer?.cancel();
       _noAnswerTimer = Timer(_noAnswerTimeout, () {
-        if (status.value == CallStatus.calling) _endLocally('No answer');
+        if (status.value == CallStatus.calling) {
+          // Never answered: the callee gets a missed-call row
+          // (the server only creates one when the callee is
+          // offline, so this is the online no-answer case).
+          if (!_wasAnswered) _sendMissedCall();
+          _endLocally(
+            _wasAnswered ? 'Call failed — check connection' : 'No answer',
+          );
+        }
       });
       return true;
     } catch (_) {
-      lastError = 'Could not start the call. Check mic/camera permission.';
+      lastError = _mediaError.isNotEmpty
+          ? _mediaError
+          : 'Could not start the call. Check mic/camera permission.';
       await _cleanup();
       status.value = CallStatus.idle;
       return false;
@@ -187,7 +270,10 @@ class CallService {
     }
     incoming.value = false;
     lastError = '';
-    // Answered — the persistent incoming-call notification goes away.
+    _mediaError = '';
+    // Answered — the ringtone and the persistent incoming-call
+    // notification both go away.
+    unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
     try {
       await _setupPeerConnection();
@@ -214,12 +300,16 @@ class CallService {
       _noAnswerTimer?.cancel();
       _noAnswerTimer = Timer(_noAnswerTimeout, () {
         if (status.value == CallStatus.calling) {
-          _endLocally('No answer');
+          // I answered, so this is a connection failure, not a
+          // no-answer — and NOT a missed call (I picked up).
+          _endLocally('Call failed — check connection');
         }
       });
       return true;
     } catch (_) {
-      lastError = 'Could not answer the call. Check mic/camera permission.';
+      lastError = _mediaError.isNotEmpty
+          ? _mediaError
+          : 'Could not answer the call. Check mic/camera permission.';
       await _cleanup();
       status.value = CallStatus.idle;
       return false;
@@ -230,6 +320,7 @@ class CallService {
   void declineIncoming() {
     if (status.value != CallStatus.incoming) return;
     incoming.value = false;
+    unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
     if (peerUsername.isNotEmpty) {
       ChatService.instance.sendSignal(
@@ -245,12 +336,17 @@ class CallService {
     final wasLive =
         status.value == CallStatus.calling ||
         status.value == CallStatus.connected;
+    // Hanging up while still ringing, never answered: the callee
+    // gets a missed-call row (same as no-answer / decline).
+    final wasRingingUnanswered =
+        status.value == CallStatus.calling && !_wasAnswered;
     if (wasLive && peerUsername.isNotEmpty) {
       ChatService.instance.sendSignal(
         toUsername: peerUsername,
         payload: {'kind': 'hangup', 'from': _myUsername},
       );
     }
+    if (wasRingingUnanswered) _sendMissedCall();
     await _cleanup();
     _finishEnded('Call ended');
   }
@@ -284,12 +380,33 @@ class CallService {
     _autoResetTimer = null;
     _pendingIce.clear();
     _remoteDescriptionSet = false;
+    _wasAnswered = false;
+    _mediaError = '';
+    unawaited(_stopRing());
     status.value = CallStatus.idle;
     peerUsername = '';
     peerDisplayName = '';
     endReason = '';
     _pendingOffer = null;
     incoming.value = false;
+  }
+
+  /// Caller-side missed call, sent as a normal 'missed-call'
+  /// envelope through ChatService.send — it flows through the
+  /// EXISTING Home/ChatScreen handling (system row + chat-list
+  /// entry), exactly like the server-stored one for offline
+  /// callees. Only the caller sends it; the callee never inserts
+  /// anything locally (that would double the row), and the
+  /// server-offline case is already covered by the server.
+  /// Queued in the outbox if the socket is down, so it still
+  /// arrives on reconnect.
+  void _sendMissedCall() {
+    if (peerUsername.isEmpty) return;
+    ChatService.instance.send(
+      toUsername: peerUsername,
+      kind: 'missed-call',
+      text: isVideo ? 'Missed video call' : 'Missed voice call',
+    );
   }
 
   void toggleMute() {
@@ -341,32 +458,50 @@ class CallService {
     _pc!.onConnectionState = (state) {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         _noAnswerTimer?.cancel();
+        // Connected — the ringback stops now.
+        unawaited(_stopRing());
         if (status.value == CallStatus.calling ||
             status.value == CallStatus.incoming) {
           status.value = CallStatus.connected;
           _startElapsedTimer();
         }
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        _endLocally('Call failed');
+        // ICE gave up (STUN/TURN unreachable — the prime suspect
+        // for "answer does not connect" on real phones). Say so
+        // plainly on the ended screen instead of going black.
+        _endLocally('Call failed — check connection');
       }
     };
-    _localStream = await navigator.mediaDevices.getUserMedia({
-      'audio': true,
-      // VIDEO CAP (v1.1.18): uncapped video is why calls stuttered
-      // and lagged on mobile data — the camera sent full resolution
-      // at full frame rate. 640x480 @ 24 fps + a ~600 kbps sender
-      // cap (below) cuts bandwidth ~3-4x, so the same network stays
-      // smooth. The `ideal` maps are parsed by the plugin's native
-      // getUserMedia (GetUserMediaImpl.java). Audio is untouched.
-      'video': isVideo
-          ? {
-              'facingMode': 'user',
-              'width': {'ideal': 640},
-              'height': {'ideal': 480},
-              'frameRate': {'ideal': 24},
-            }
-          : false,
-    });
+    // getUserMedia is the step that fails when the camera/mic
+    // permission is denied (video calls especially — no camera, no
+    // call). Record WHY it failed so startCall/acceptIncoming can
+    // say it plainly instead of the generic "check mic/camera".
+    // No permission_handler dependency: the message tells the user
+    // exactly where to fix it (Buraq's app settings).
+    try {
+      _localStream = await navigator.mediaDevices.getUserMedia({
+        'audio': true,
+        // VIDEO CAP (v1.1.18): uncapped video is why calls stuttered
+        // and lagged on mobile data — the camera sent full resolution
+        // at full frame rate. 640x480 @ 24 fps + a ~600 kbps sender
+        // cap (below) cuts bandwidth ~3-4x, so the same network stays
+        // smooth. The `ideal` maps are parsed by the plugin's native
+        // getUserMedia (GetUserMediaImpl.java). Audio is untouched.
+        'video': isVideo
+            ? {
+                'facingMode': 'user',
+                'width': {'ideal': 640},
+                'height': {'ideal': 480},
+                'frameRate': {'ideal': 24},
+              }
+            : false,
+      });
+    } catch (_) {
+      _mediaError = isVideo
+          ? 'Camera unavailable — allow camera permission in Buraq\'s app settings'
+          : 'Microphone unavailable — allow microphone permission in Buraq\'s app settings';
+      rethrow;
+    }
     localRenderer.srcObject = _localStream;
     for (final track in _localStream!.getTracks()) {
       final sender = await _pc!.addTrack(track, _localStream!);
@@ -431,6 +566,11 @@ class CallService {
         endReason = '';
         status.value = CallStatus.incoming;
         incoming.value = true;
+        // In-app ringtone, looped until accept/decline/timeout/
+        // hangup (stopped in _cleanup/_resetState on every path).
+        // The notification sound alone never rings while the app
+        // is open — this is what the user actually hears.
+        unawaited(_playRing('ringtone.wav'));
         // Backgrounded? The full-screen + ongoing notification is
         // what reaches the user — Home only pushes CallScreen when
         // the app is in the foreground. It stays until accept /
@@ -456,6 +596,9 @@ class CallService {
         if (status.value != CallStatus.calling) return;
         final sdp = payload['sdp'] as Map<String, dynamic>?;
         if (sdp == null || _pc == null) return;
+        // The peer picked up — from here a timeout/failure is a
+        // connection problem, never a missed call.
+        _wasAnswered = true;
         try {
           await _pc!.setRemoteDescription(
             RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
@@ -488,6 +631,14 @@ class CallService {
             status.value == CallStatus.ended) {
           return;
         }
+        // Declined while still ringing, never answered: the callee
+        // gets a missed-call row. (A hangup after connecting, or
+        // after an answer, is not a missed call.)
+        if (kind == 'decline' &&
+            status.value == CallStatus.calling &&
+            !_wasAnswered) {
+          _sendMissedCall();
+        }
         await _cleanup();
         _finishEnded(kind == 'decline' ? 'Declined' : 'Call ended');
     }
@@ -519,7 +670,9 @@ class CallService {
     _autoResetTimer?.cancel();
     _autoResetTimer = null;
     _pendingOffer = null;
+    _wasAnswered = false;
     incoming.value = false;
+    unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
     try {
       await _pc?.close();

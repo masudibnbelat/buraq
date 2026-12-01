@@ -72,6 +72,9 @@ class _HomeScreenState extends State<HomeScreen> {
     // Messenger-style bubble (blue + white bolt when selected —
     // custom _MessengerIcon below, not the plain bubble).
     (Icons.chat_bubble_outline_rounded, Icons.chat_bubble_rounded, 'Chats'),
+    // Story "Cards" icon (custom _StoryCardsIcon below, not the
+    // plain auto_stories icons — same placeholder pattern as Chats:
+    // the tuple icons are never rendered for this tab).
     (Icons.auto_stories_outlined, Icons.auto_stories_rounded, 'Story'),
     (Icons.settings_outlined, Icons.settings_rounded, 'Settings'),
   ];
@@ -158,6 +161,17 @@ class _HomeScreenState extends State<HomeScreen> {
                           : scheme.onSurfaceVariant,
                       filled: selected,
                     )
+                  : index == 1
+                  // Story "Cards" icon, drawn from the user's
+                  // exact SVG (see _StoryCardsPainter below):
+                  // same active/inactive colours as the other
+                  // tabs' stock icons.
+                  ? _StoryCardsIcon(
+                      key: ValueKey(selected),
+                      color: selected
+                          ? scheme.onPrimaryContainer
+                          : scheme.onSurfaceVariant,
+                    )
                   : Icon(
                       selected ? selectedIcon : icon,
                       key: ValueKey(selected),
@@ -225,6 +239,11 @@ class _ChatListPageState extends State<ChatListPage> {
   // Hidden chats: hidden from the main list AND from Archived.
   // Opening them needs the app-lock PIN when the app lock is on.
   Set<String> _hiddenIds = {};
+  // Deleted groups: no leave-group endpoint exists, so a deleted
+  // group is remembered locally and skipped when groups reload
+  // from the server (1-1 deletes instead forget the contact in
+  // FriendRequestStore — see _deleteChat).
+  Set<String> _deletedGroupIds = {};
   bool _showArchived = false;
   bool _showHidden = false;
   bool _hiddenUnlocked = false;
@@ -328,6 +347,8 @@ class _ChatListPageState extends State<ChatListPage> {
     final pinned = (prefs.getStringList('pinned_chats_v1') ?? []).toSet();
     final archived = (prefs.getStringList('archived_chats_v1') ?? []).toSet();
     final hidden = (prefs.getStringList('hidden_chats_v1') ?? []).toSet();
+    final deletedGroups = (prefs.getStringList('deleted_group_chats_v1') ?? [])
+        .toSet();
     // _chatFor reads _displayNames — point it at the fresh map
     // before building the list (first launch used to show raw
     // usernames until the second reload).
@@ -347,6 +368,7 @@ class _ChatListPageState extends State<ChatListPage> {
       _pinnedIds = pinned;
       _archivedIds = archived;
       _hiddenIds = hidden;
+      _deletedGroupIds = deletedGroups;
       _chats = chats;
     });
     await _loadGroupsInBackground();
@@ -366,6 +388,8 @@ class _ChatListPageState extends State<ChatListPage> {
         final map = g as Map<String, dynamic>;
         final id = map['group_id'] as String? ?? '';
         if (id.isEmpty) continue;
+        // Deleted group: stays gone across reloads (see _deleteChat).
+        if (_deletedGroupIds.contains('group-$id')) continue;
         final members = (map['members'] as List? ?? [])
             .map((e) => e.toString())
             .toList();
@@ -484,6 +508,21 @@ class _ChatListPageState extends State<ChatListPage> {
     if (isGroupMsg) {
       final incoming = ChatScreen.messageFromLive(msg, chatId);
       unawaited(ChatStore.instance.upsert(chatId, incoming));
+      if (_deletedGroupIds.contains(chatId)) {
+        // Deleted group, new message: the user is still a member
+        // (no leave-group endpoint), so the chat comes back
+        // instead of piling up history nobody can see.
+        final deleted = Set<String>.of(_deletedGroupIds)..remove(chatId);
+        unawaited(
+          SharedPreferences.getInstance().then(
+            (prefs) =>
+                prefs.setStringList('deleted_group_chats_v1', deleted.toList()),
+          ),
+        );
+        if (mounted) setState(() => _deletedGroupIds = deleted);
+        unawaited(_reloadFromStore());
+        return;
+      }
       _upsertGroup(msg.groupId!, '@$from: ${msg.text}');
       return;
     }
@@ -685,10 +724,97 @@ class _ChatListPageState extends State<ChatListPage> {
                 _toggleHidden(chat);
               },
             ),
+            ListTile(
+              leading: Icon(
+                Icons.delete_outline_rounded,
+                color: Theme.of(ctx).colorScheme.error,
+              ),
+              title: Text(
+                'Delete chat',
+                style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+              ),
+              onTap: () {
+                Navigator.pop(ctx);
+                _confirmDeleteChat(chat);
+              },
+            ),
           ],
         ),
       ),
     );
+  }
+
+  /// Delete: confirm first, then wipe the LOCAL chat and its
+  /// messages. Local-only — the server stores no messages, so the
+  /// other side keeps theirs; the dialog says so plainly.
+  Future<void> _confirmDeleteChat(ChatItem chat) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete this chat?'),
+        content: Text(
+          chat.isGroup
+              ? 'Messages in this group will be deleted from this phone.\n\nOnly deleted on this phone — other members keep their messages.'
+              : 'Messages in this chat will be deleted from this phone.\n\nOnly deleted on this phone — the other person keeps their messages.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await _deleteChat(chat);
+  }
+
+  Future<void> _deleteChat(ChatItem chat) async {
+    // 1. Local history: SQLite messages + queued outbox rows for
+    // this chat (ChatStore.clear is the existing delete path).
+    await ChatStore.instance.clear(chat.id);
+    final prefs = await SharedPreferences.getInstance();
+    // 2. Drop pin / archive / hidden flags so nothing stale
+    // survives for this chat id.
+    final pinned = Set<String>.of(_pinnedIds)..remove(chat.id);
+    final archived = Set<String>.of(_archivedIds)..remove(chat.id);
+    final hidden = Set<String>.of(_hiddenIds)..remove(chat.id);
+    await prefs.setStringList('pinned_chats_v1', pinned.toList());
+    await prefs.setStringList('archived_chats_v1', archived.toList());
+    await prefs.setStringList('hidden_chats_v1', hidden.toList());
+    // 3. Display-name override for this contact, if any.
+    if (chat.username.isNotEmpty) {
+      await prefs.remove('${ChatScreen.displayNameKeyPrefix}${chat.username}');
+    }
+    // 4. Remove the row itself. 1-1: forget the contact in
+    // FriendRequestStore, so the next reload does not rebuild the
+    // row from the accepted list; a later message from them
+    // arrives as a fresh friend request, not a chat. Group: there
+    // is no leave-group endpoint and groups reload from the
+    // server, so remember the delete locally instead — the row
+    // stays gone until a new message in that group brings it back
+    // (see _onIncoming).
+    if (chat.isGroup) {
+      final deleted = Set<String>.of(_deletedGroupIds)..add(chat.id);
+      await prefs.setStringList('deleted_group_chats_v1', deleted.toList());
+      if (mounted) setState(() => _deletedGroupIds = deleted);
+    } else if (chat.username.isNotEmpty) {
+      await FriendRequestStore.instance.removeContact(chat.username);
+    }
+    if (!mounted) return;
+    setState(() {
+      _pinnedIds = pinned;
+      _archivedIds = archived;
+      _hiddenIds = hidden;
+      _displayNames.remove(chat.username);
+      _chats.removeWhere((c) => c.id == chat.id);
+    });
   }
 
   void _onSearchChanged(String v) {
@@ -1259,6 +1385,61 @@ class _ChatListPageState extends State<ChatListPage> {
       onLongPress: chat.id == 'note-to-self' ? null : () => _showChatMenu(chat),
     );
   }
+}
+
+/// The Story tab icon, drawn from the user's exact SVG (svgrepo
+/// "Cards" by jaynewey, charm-icons, MIT — viewBox 0 0 16 16): a
+/// card rect plus the second card peeking out on the right as an
+/// open polyline. Drawn with CustomPaint like _MessengerIcon
+/// below — flutter_svg is not in the pub cache, so no plugin.
+/// Stroke-only (no fill), round caps and joins, stroke width 1.5
+/// in SVG units, tinted with [color]: the nav's active colour when
+/// selected, inactive colour when not.
+class _StoryCardsIcon extends StatelessWidget {
+  const _StoryCardsIcon({super.key, required this.color});
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 24,
+      height: 24,
+      child: CustomPaint(painter: _StoryCardsPainter(color)),
+    );
+  }
+}
+
+class _StoryCardsPainter extends CustomPainter {
+  _StoryCardsPainter(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    // The SVG is drawn in a 16x16 box; scale it to the widget size.
+    final scale = size.width / 16;
+    canvas.save();
+    canvas.scale(scale, scale);
+    // Front card.
+    canvas.drawRect(const Rect.fromLTWH(1.75, 2.75, 8.25, 11.5), paint);
+    // Second card peeking out on the right (open polyline, no fill).
+    canvas.drawPath(
+      Path()
+        ..moveTo(10, 3.75)
+        ..lineTo(14.25, 5.75)
+        ..lineTo(10, 13.25),
+      paint,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _StoryCardsPainter old) => old.color != color;
 }
 
 /// Messenger bubble icon, drawn from the user's exact SVG

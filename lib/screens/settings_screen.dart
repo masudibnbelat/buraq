@@ -9,6 +9,7 @@ import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
+import 'avatar_viewer.dart';
 import 'invite_sheet.dart';
 import 'update_screen.dart';
 
@@ -253,6 +254,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     } finally {
       if (mounted) setState(() => _uploadingAvatar = false);
+    }
+  }
+
+  /// Open my profile photo full screen (v1.1.24): tap the avatar
+  /// itself to view it, with Save / Delete. The camera badge keeps
+  /// the _changeAvatar flow — it has its own GestureDetector below.
+  /// Awaiting the result: 'deleted' clears the local avatar state
+  /// (and evicts the old photo from the image cache, so the default
+  /// avatar shows at once); 'accountGone' shows the account-gone
+  /// dialog instead of pretending the delete worked.
+  Future<void> _openAvatarViewer() async {
+    if (_uploadingAvatar) return;
+    final oldUrl = _hasAvatar ? ApiClient().avatarUrl(_me) : null;
+    final result = await Navigator.push<AvatarViewerResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AvatarViewerScreen(
+          displayName: _displayName.isEmpty ? _me : _displayName,
+          imageUrl: oldUrl,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (result == AvatarViewerResult.deleted) {
+      if (oldUrl != null) await imageCache.evict(NetworkImage(oldUrl));
+      if (!mounted) return;
+      setState(() => _hasAvatar = false);
+      showInfoSnack(context, 'Profile photo removed.');
+    } else if (result == AvatarViewerResult.accountGone) {
+      await _handleAccountGone();
     }
   }
 
@@ -611,13 +642,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         padding: 0,
         child: ListView(
           children: [
-            // Big profile header: photo (tap to change), name + pen,
-            // username. The photo and name live on the server — every
+            // Big profile header: photo (tap to view full screen,
+            // with Save / Delete there; the camera badge still
+            // changes it), name + pen, username. The photo and name
+            // live on the server — every
             // Profile header, WhatsApp/Telegram-style (v1.1.22):
             // LARGE avatar left, display name (bold) + @username
-            // middle. The avatar still changes the photo (existing
-            // flow, camera badge), the pen still edits the display
-            // name — both inline, right here in Settings. The
+            // middle. Tapping the avatar opens the full-screen
+            // viewer (v1.1.24); the camera badge keeps the existing
+            // change flow — the two are separate hit targets. The
+            // pen still edits the display name — inline, right here
+            // in Settings. The
             // header does NOT navigate anywhere any more (v1.1.23):
             // ProfileScreen is reached from chat header avatars.
             // The QR button used to live here; it is in the top
@@ -643,7 +678,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         alignment: Alignment.bottomRight,
                         children: [
                           GestureDetector(
-                            onTap: _uploadingAvatar ? null : _changeAvatar,
+                            onTap: _uploadingAvatar ? null : _openAvatarViewer,
                             child: _uploadingAvatar
                                 ? CircleAvatar(
                                     radius: avatarRadius,
@@ -658,20 +693,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     imageUrl: avatarUrl,
                                   ),
                           ),
-                          Container(
-                            decoration: BoxDecoration(
-                              color: scheme.primary,
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: scheme.surface,
-                                width: 2,
+                          // Camera badge — its OWN hit target
+                          // (v1.1.24): tapping it still changes the
+                          // photo (_changeAvatar). It sits on top of
+                          // the avatar in the Stack, so its tap wins
+                          // the gesture arena and the viewer tap
+                          // below never fires with it.
+                          GestureDetector(
+                            onTap: _uploadingAvatar ? null : _changeAvatar,
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: scheme.primary,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: scheme.surface,
+                                  width: 2,
+                                ),
                               ),
-                            ),
-                            padding: const EdgeInsets.all(5),
-                            child: Icon(
-                              Icons.camera_alt_rounded,
-                              size: 14,
-                              color: scheme.onPrimary,
+                              padding: const EdgeInsets.all(5),
+                              child: Icon(
+                                Icons.camera_alt_rounded,
+                                size: 14,
+                                color: scheme.onPrimary,
+                              ),
                             ),
                           ),
                         ],

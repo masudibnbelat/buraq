@@ -236,6 +236,15 @@ class ApiClient {
     }
   }
 
+  /// Delete my profile photo (v1.1.24): DELETE /users/me/avatar.
+  /// Returns {"has_avatar": false}. Bumps the avatar version so
+  /// avatarUrl() changes and the deleted photo is never shown
+  /// again from the image cache.
+  Future<void> deleteAvatar(String token) async {
+    await _delete('/users/me/avatar', token: token);
+    _avatarVersion++;
+  }
+
   // -- groups -----------------------------------------------------------
 
   /// Create a group. Members are usernames; 0 members is allowed
@@ -485,6 +494,33 @@ class ApiClient {
             body: jsonEncode(body),
           )
           .timeout(timeout);
+      return _decode(res);
+    } on TimeoutException {
+      throw ApiException(
+        'Server is waking up. Please try again in a moment.',
+        kind: ApiErrorKind.wakingUp,
+      );
+    } on SocketException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    } on http.ClientException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    }
+  }
+
+  Future<Map<String, dynamic>> _delete(String path, {String? token}) async {
+    try {
+      final res = await _client
+          .delete(
+            Uri.parse('${ApiConfig.baseUrl}$path'),
+            headers: token == null ? _jsonHeaders : _authHeaders(token),
+          )
+          .timeout(ApiConfig.shortTimeout);
       return _decode(res);
     } on TimeoutException {
       throw ApiException(

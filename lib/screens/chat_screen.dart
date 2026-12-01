@@ -621,9 +621,15 @@ class _ChatScreenState extends State<ChatScreen> {
     );
     if (!ok) {
       if (mounted) {
+        // lastError carries the real reason (v1.1.24): 'No
+        // connection…', 'Camera unavailable…', or the generic
+        // mic/camera fallback. Never show a hardcoded message
+        // that contradicts what CallService actually found.
         showInfoSnack(
           context,
-          'Could not start the call. Check mic/camera permission.',
+          CallService.instance.lastError.isEmpty
+              ? 'Could not start the call. Check mic/camera permission.'
+              : CallService.instance.lastError,
         );
       }
       return;
@@ -1999,6 +2005,12 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _bubble(ChatMessage m, Color bubbleMine) {
     if (m.kind == MessageKind.system) {
+      // Missed calls render RED (v1.1.24) — red text + missed-call
+      // icon + red-tinted chip — so they stand out from neutral
+      // system rows like "request accepted". ChatMessage carries no
+      // missed-call flag, so match on the label the caller/server
+      // sends ('Missed voice call' / 'Missed video call').
+      final isMissed = m.text.startsWith('Missed');
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Center(
@@ -2007,9 +2019,26 @@ class _ChatScreenState extends State<ChatScreen> {
               maxWidth: Responsive.bubbleMaxWidth(context),
             ),
             child: Chip(
+              backgroundColor: isMissed
+                  ? Colors.red.withValues(alpha: 0.12)
+                  : null,
+              side: isMissed
+                  ? BorderSide(color: Colors.red.withValues(alpha: 0.4))
+                  : null,
+              avatar: isMissed
+                  ? const Icon(
+                      Icons.call_missed_rounded,
+                      color: Colors.red,
+                      size: 16,
+                    )
+                  : null,
               label: Text(
                 m.text,
-                style: const TextStyle(fontSize: 12),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: isMissed ? Colors.red : null,
+                  fontWeight: isMissed ? FontWeight.w600 : null,
+                ),
                 textAlign: TextAlign.center,
               ),
             ),

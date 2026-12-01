@@ -157,12 +157,24 @@ class ChatService {
   final StreamController<DeliveryReceipt> _receiptController =
       StreamController<DeliveryReceipt>.broadcast();
 
+  /// Peer usernames the server reports as OFFLINE for a call signal
+  /// (frame {"type":"signal_offline","to":"<username>"}). Fed from
+  /// _onFrame. An old server never sends it, so nothing depends on
+  /// it arriving — CallService just ends a still-ringing call when
+  /// it does. No missed-call envelope is sent for this case: the
+  /// server already stores one for offline callees.
+  final StreamController<String> _peerOfflineController =
+      StreamController<String>.broadcast();
+
   /// Incoming messages from other users.
   Stream<LiveMessage> get incoming => _incomingController.stream;
 
   /// Call-signaling frames from other users: {'from': user id,
   /// 'payload': {...}} — opaque SDP/ICE, relayed live by the server.
   Stream<Map<String, dynamic>> get signals => _signalController.stream;
+
+  /// Usernames the server says are offline (see _peerOfflineController).
+  Stream<String> get peerOffline => _peerOfflineController.stream;
 
   /// Client message ids the server acked (`sent` / `queued`).
   Stream<String> get acked => _ackedController.stream;
@@ -713,6 +725,11 @@ class ChatService {
             'payload': payload,
           });
         }
+      case 'signal_offline':
+        // The peer I signalled is offline — the call can never
+        // connect. The username is in `to` (who I signalled).
+        final to = data['to'] as String?;
+        if (to != null && to.isNotEmpty) _peerOfflineController.add(to);
       case 'recovery_warning':
         final message = data['message'] as String?;
         if (message != null) _warningsController.add(message);
@@ -816,6 +833,7 @@ class ChatService {
     _warningsController.close();
     _signalController.close();
     _receiptController.close();
+    _peerOfflineController.close();
     connected.dispose();
   }
 }

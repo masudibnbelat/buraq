@@ -13,19 +13,26 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// * Decline deletes the request silently — no chat is created.
 /// * "Note to self" never needs a request.
 class IncomingRequest {
-  IncomingRequest({required this.username, required this.text, required this.time});
+  IncomingRequest({
+    required this.username,
+    required this.text,
+    required this.time,
+  });
   final String username;
   final String text;
   final DateTime time;
 
-  Map<String, dynamic> toJson() =>
-      {'username': username, 'text': text, 'time': time.toIso8601String()};
+  Map<String, dynamic> toJson() => {
+    'username': username,
+    'text': text,
+    'time': time.toIso8601String(),
+  };
 
   factory IncomingRequest.fromJson(Map<String, dynamic> j) => IncomingRequest(
-        username: j['username'] as String? ?? '',
-        text: j['text'] as String? ?? '',
-        time: DateTime.tryParse(j['time'] as String? ?? '') ?? DateTime.now(),
-      );
+    username: j['username'] as String? ?? '',
+    text: j['text'] as String? ?? '',
+    time: DateTime.tryParse(j['time'] as String? ?? '') ?? DateTime.now(),
+  );
 }
 
 class FriendRequestStore {
@@ -65,7 +72,9 @@ class FriendRequestStore {
     await prefs.setStringList(_acceptedKey, accepted.toList());
     await prefs.setStringList(_outgoingKey, outgoingPending.toList());
     await prefs.setString(
-        _incomingKey, jsonEncode(incoming.values.map((r) => r.toJson()).toList()));
+      _incomingKey,
+      jsonEncode(incoming.values.map((r) => r.toJson()).toList()),
+    );
   }
 
   bool isAccepted(String username) => accepted.contains(username);
@@ -101,7 +110,21 @@ class FriendRequestStore {
 
   Future<void> addIncoming(String username, String text, DateTime time) async {
     if (isAccepted(username) || username.isEmpty) return;
-    incoming[username] = IncomingRequest(username: username, text: text, time: time);
+    incoming[username] = IncomingRequest(
+      username: username,
+      text: text,
+      time: time,
+    );
+    await _save();
+  }
+
+  /// Delete a chat: forget the contact entirely (accepted /
+  /// outgoing / incoming). A later message from them arrives as a
+  /// fresh friend request, not a chat.
+  Future<void> removeContact(String username) async {
+    accepted.remove(username);
+    outgoingPending.remove(username);
+    incoming.remove(username);
     await _save();
   }
 
