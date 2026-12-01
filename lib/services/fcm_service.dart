@@ -25,12 +25,13 @@ import 'notification_service.dart';
 /// the app opens. FCM here only knocks (notification) — see the
 /// same comment on the background handler in main.dart.
 ///
-/// HONEST LIMIT — LIVE CALL TO A FULLY-CLOSED APP: a live call
-/// still cannot ring on a closed app — the WebRTC offer needs a
-/// live socket, so the caller sees the peer offline and the closed
-/// phone gets a missed-call notification instead. FCM in this
-/// version delivers message notifications + missed-call
-/// notifications to a closed app, not a ringing call.
+/// HONEST LIMIT — LIVE CALL TO A FULLY-CLOSED APP (v1.1.30,
+/// server 0.6.0): push-to-ring. When an offer finds the peer
+/// offline, the server stores the pending call and sends an FCM
+/// push (type 'call'); the app shows the incoming-call
+/// notification, and the stored offer is forwarded when the socket
+/// connects after the app opens. The caller gets 'signal_ringing'
+/// instead of 'signal_offline' and keeps its 30 s timer.
 class FcmService {
   FcmService._();
   static final FcmService instance = FcmService._();
@@ -88,6 +89,21 @@ class FcmService {
           preview: data['preview'] as String? ?? 'New message',
           chatId: chatId,
         );
+      } else if (type == 'call') {
+        // PUSH-TO-RING (v1.1.30): the offer has not arrived yet —
+        // only ring via the incoming-call notification (payload
+        // 'incoming_call:<username>'); the stored offer drives
+        // CallScreen when the socket connects. The FCM push is
+        // only sent when the peer was offline, so this never
+        // doubles the socket-path ring.
+        final username = data['from'] as String? ?? '';
+        if (username.isEmpty) return;
+        await NotificationService.instance.showIncomingCall(
+          callerName:
+              data['from_name'] as String? ?? username,
+          callerUsername: username,
+          isVideo: data['is_video'] == 'true',
+        );
       } else if (type == 'missed_call') {
         final chatId = data['chat_id'] as String? ?? '';
         if (chatId.isEmpty) return;
@@ -105,9 +121,17 @@ class FcmService {
   }
 
   /// `'message:<chat_id>'` — the payload string main.dart routes.
+  /// A call push routes as `'incoming_call:<username>'` instead
+  /// (its chat_id is `live-<caller>`, which is NOT a username).
   /// Null when there is no chat to open (plain tap just opens app).
   String? _payloadFor(RemoteMessage message) {
-    final chatId = message.data['chat_id'] as String? ?? '';
+    final data = message.data;
+    if (data['type'] == 'call') {
+      final username = data['from'] as String? ?? '';
+      if (username.isEmpty) return null;
+      return 'incoming_call:$username';
+    }
+    final chatId = data['chat_id'] as String? ?? '';
     if (chatId.isEmpty) return null;
     return 'message:$chatId';
   }

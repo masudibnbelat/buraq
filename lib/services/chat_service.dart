@@ -84,8 +84,8 @@ class DeliveryReceipt {
 /// after ~15 min idle, Wi-Fi/mobile switch, phone sleep, app
 /// backgrounded — schedules a reconnect with exponential backoff
 /// (1s, 2s, 5s, 10s, 30s max) until it succeeds, and the offline
-/// outbox is flushed on every reconnect. A 25s ping watches for a
-/// half-open (silent-dead) socket: no frame for 60s forces a
+/// outbox is flushed on every reconnect. A 15s ping watches for a
+/// half-open (silent-dead) socket: no frame for 45s forces a
 /// reconnect. Screens never have to re-call [connect]; [reconnectIfNeeded]
 /// (called on app resume) is enough.
 ///
@@ -179,6 +179,15 @@ class ChatService {
   final StreamController<String> _peerOfflineController =
       StreamController<String>.broadcast();
 
+  /// Peer usernames the server rang via push for a call signal
+  /// (v1.1.30, server 0.6.0 — a `signal_ringing` frame naming the
+  /// called user in `to`). The pending call is stored server-side:
+  /// on no-answer timeout / hangup-before-answer the caller sends
+  /// 'cancel' and the server turns it into the missed-call row,
+  /// so the caller must NOT also send a missed-call envelope.
+  final StreamController<String> _peerRingingController =
+      StreamController<String>.broadcast();
+
   /// Incoming messages from other users.
   Stream<LiveMessage> get incoming => _incomingController.stream;
 
@@ -188,6 +197,9 @@ class ChatService {
 
   /// Usernames the server says are offline (see _peerOfflineController).
   Stream<String> get peerOffline => _peerOfflineController.stream;
+
+  /// Usernames the server rang via push (see _peerRingingController).
+  Stream<String> get peerRinging => _peerRingingController.stream;
 
   /// Client message ids the server acked (`sent` / `queued`).
   Stream<String> get acked => _ackedController.stream;
@@ -360,15 +372,25 @@ class ChatService {
   /// — half-open, dead without a close frame — is force-reconnected.
   void _startPing() {
     _pingTimer?.cancel();
-    _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+    // HEARTBEAT (v1.1.30): ping every 15s, reconnect after 45s of
+    // silence. The old 25s/60s let a NAT-dropped socket sit dead
+    // for up to ~85s while the server still believed the peer was
+    // online (its tx.send() succeeds into the void until TCP
+    // itself notices) — an offer in that window vanished with no
+    // signal_offline, no missed call, nothing. 45s + one tick is
+    // ~60s worst case to a fresh socket (the server re-points its
+    // peers map at the new connection), and the server answers
+    // every ping with a pong, so a healthy socket never trips it
+    // (three missed pongs before a reconnect).
+    _pingTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (!connected.value || _channel == null) {
         _pingTimer?.cancel();
         _pingTimer = null;
         return;
       }
       final last = _lastFrameAt;
-      if (last != null && DateTime.now().difference(last).inSeconds >= 60) {
-        // Silent for 60s: force a reconnect.
+      if (last != null && DateTime.now().difference(last).inSeconds >= 45) {
+        // Silent for 45s: force a reconnect.
         _tearDownSocket();
         _scheduleReconnect();
         return;
@@ -742,6 +764,12 @@ class ChatService {
         // connect. The username is in `to` (who I signalled).
         final to = data['to'] as String?;
         if (to != null && to.isNotEmpty) _peerOfflineController.add(to);
+      case 'signal_ringing':
+        // The peer I called was offline, so the server stored the
+        // pending call and rang them via push instead of reporting
+        // offline. The username is in `to` (who I called).
+        final to = data['to'] as String?;
+        if (to != null && to.isNotEmpty) _peerRingingController.add(to);
       case 'recovery_warning':
         final message = data['message'] as String?;
         if (message != null) _warningsController.add(message);
@@ -846,6 +874,7 @@ class ChatService {
     _signalController.close();
     _receiptController.close();
     _peerOfflineController.close();
+    _peerRingingController.close();
     connected.dispose();
   }
 }

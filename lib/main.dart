@@ -65,7 +65,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     await Firebase.initializeApp();
     final data = message.data;
     final type = data['type'] as String? ?? '';
-    if (type != 'message' && type != 'missed_call') return;
+    if (type != 'message' && type != 'missed_call' && type != 'call') return;
     final plugin = FlutterLocalNotificationsPlugin();
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
     await plugin.initialize(
@@ -95,6 +95,42 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
           ),
         ),
         payload: 'message:$chatId',
+      );
+    } else if (type == 'call') {
+      // PUSH-TO-RING (v1.1.30, server 0.6.0): the offer went to an
+      // offline peer, so the server stored the pending call and
+      // pushed instead. This notification is what rings the closed
+      // app — same call channel + full-screen details as the
+      // foreground path, payload 'incoming_call:<username>'. The
+      // offer itself is NOT here: it is forwarded when the socket
+      // connects after the app opens, and then the existing
+      // CallService incoming flow shows CallScreen. Id 1002 is
+      // NotificationService's call id, so a later cancelCall()
+      // clears exactly this notification.
+      final caller =
+          data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
+      final username = data['from'] as String? ?? '';
+      final isVideo = data['is_video'] == 'true';
+      await plugin.show(
+        id: 1002,
+        title: 'Incoming ${isVideo ? 'video' : 'voice'} call',
+        body: '$caller is calling…',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            NotificationService.callChannelId,
+            'Incoming calls',
+            channelDescription: 'Incoming voice and video calls',
+            importance: Importance.max,
+            priority: Priority.max,
+            icon: 'ic_notification',
+            largeIcon: DrawableResourceAndroidBitmap('ic_app_logo'),
+            ongoing: true,
+            fullScreenIntent: true,
+            category: AndroidNotificationCategory.call,
+            visibility: NotificationVisibility.public,
+          ),
+        ),
+        payload: username.isEmpty ? null : 'incoming_call:$username',
       );
     } else {
       final chatId = data['chat_id'] as String? ?? '';
@@ -195,18 +231,24 @@ Future<void> handleNotificationTap(String payload) async {
   if (payload.startsWith('incoming_call:')) {
     final username = payload.substring('incoming_call:'.length);
     final call = CallService.instance;
-    // Only open the call screen if the call is still ringing and
-    // this tap is the first one to claim it (incoming.value is the
-    // claim flag — the resume handler and Home use it too, so a
-    // double push is impossible).
+    // Live call already ringing (the offer arrived before the tap):
+    // open its screen. incoming.value is the claim flag — the
+    // resume handler and Home use it too, so a double push is
+    // impossible.
     if (call.status.value == CallStatus.incoming &&
         call.incoming.value &&
         call.peerUsername == username) {
       call.incoming.value = false;
       nav.push(MaterialPageRoute(builder: (_) => const CallScreen()));
+      return;
     }
-    // Otherwise the call already ended / was answered elsewhere —
-    // just open Home.
+    // PUSH-TO-RING (v1.1.30): the offer has NOT arrived yet — the
+    // tap only woke the app, and the stored offer is forwarded
+    // when the socket connects. Do NOT require CallStatus.incoming
+    // here: just stay on Home and let the offer drive CallScreen
+    // (Home / resume handler) when it arrives. A call that already
+    // ended / was answered elsewhere lands here too — Home either
+    // way.
     return;
   }
   if (payload.startsWith('message:')) {

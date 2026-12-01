@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 
@@ -42,10 +43,16 @@ import '../config/api_config.dart';
 ///      believing push "just works" before the server env vars
 ///      are set.
 ///
-/// HONEST LIMIT — LIVE CALL TO A FULLY-CLOSED APP (even with FCM):
-/// the WebRTC offer needs a live socket, so the caller sees the
-/// peer offline and the closed phone gets a missed-call
-/// notification instead of a ringing call.
+/// HONEST LIMIT — LIVE CALL TO A FULLY-CLOSED APP (v1.1.30,
+/// server 0.6.0): push-to-ring. When an offer finds the peer
+/// offline, the server stores the pending call and sends an FCM
+/// push (type 'call'); main.dart's background handler shows this
+/// same full-screen incoming-call notification from its own plugin
+/// instance, and the stored offer is forwarded when the socket
+/// connects after the app opens. _callDetails needs no change for
+/// the background isolate: it is a const (max importance,
+/// full-screen intent, ongoing) and the handler builds the
+/// identical details itself.
 ///
 /// What DOES work now: app in foreground or background (not killed)
 /// — incoming messages notify fast, and an incoming call shows a
@@ -210,12 +217,18 @@ class NotificationService {
   /// short preview (never the full E2EE payload — the preview is
   /// what the app already displays in the chat list). Each chat
   /// gets its own notification id (see [messageIdForChat]).
+  /// Failures are logged, never swallowed: a dropped notification
+  /// used to be invisible in every log (v1.1.30 — the "no banner
+  /// on Home" report had no trace of why).
   Future<void> showMessage({
     required String senderName,
     required String preview,
     required String chatId,
   }) async {
-    if (!await _ensureReady()) return;
+    if (!await _ensureReady()) {
+      debugPrint('Buraq: message notification dropped — plugin not ready');
+      return;
+    }
     try {
       await _plugin.show(
         id: messageIdForChat(chatId),
@@ -224,7 +237,9 @@ class NotificationService {
         notificationDetails: NotificationDetails(android: _messageDetails),
         payload: 'message:$chatId',
       );
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Buraq: showMessage failed: $e');
+    }
   }
 
   /// Incoming call: persistent full-screen notification. Stays up
@@ -235,7 +250,10 @@ class NotificationService {
     required String callerUsername,
     required bool isVideo,
   }) async {
-    if (!await _ensureReady()) return;
+    if (!await _ensureReady()) {
+      debugPrint('Buraq: incoming-call notification dropped — plugin not ready');
+      return;
+    }
     try {
       await _plugin.show(
         id: _callNotificationId,
@@ -244,7 +262,9 @@ class NotificationService {
         notificationDetails: NotificationDetails(android: _callDetails),
         payload: 'incoming_call:$callerUsername',
       );
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Buraq: showIncomingCall failed: $e');
+    }
   }
 
   Future<void> cancelCall() async {
@@ -270,6 +290,40 @@ class NotificationService {
     if (!_ready) return;
     try {
       await _plugin.cancelAll();
+    } catch (_) {}
+  }
+
+  /// The OS-level notification switch, via MainActivity's
+  /// "burak/notifications" channel (v1.1.30). False when the user
+  /// turned Buraq's notifications off in Settings (Android 12) or
+  /// denied the runtime permission (Android 13+) — either way the
+  /// system drops every banner silently and the plugin cannot tell
+  /// us. Fail-open (true) on web / channel errors: never block
+  /// messaging on a check that could not run.
+  static const _notificationsChannel = MethodChannel(
+    'burak/notifications',
+  );
+
+  Future<bool> areNotificationsEnabled() async {
+    if (kIsWeb) return true;
+    try {
+      final enabled = await _notificationsChannel.invokeMethod<bool>(
+        'areNotificationsEnabled',
+      );
+      return enabled ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Open this app's notification settings page, so the user can
+  /// turn notifications back on in one tap. Best-effort.
+  Future<void> openNotificationSettings() async {
+    if (kIsWeb) return;
+    try {
+      await _notificationsChannel.invokeMethod<bool>(
+        'openNotificationSettings',
+      );
     } catch (_) {}
   }
 

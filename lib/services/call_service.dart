@@ -70,6 +70,20 @@ class CallService {
       'username': 'openrelayproject',
       'credential': 'openrelayproject',
     },
+    // TCP TURN (v1.1.30): mobile carriers often block TURN UDP, so
+    // a UDP-only call connects on Wi-Fi and cuts on mobile data.
+    // TCP on 80/443 looks like ordinary web traffic and gets
+    // through far more often. Same free OpenRelay credentials.
+    {
+      'urls': 'turn:openrelay.metered.ca:80?transport=tcp',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turn:openrelay.metered.ca:443?transport=tcp',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
   ];
 
   static const _noAnswerTimeout = Duration(seconds: 30);
@@ -130,6 +144,7 @@ class CallService {
 
   StreamSubscription<Map<String, dynamic>>? _signalSub;
   StreamSubscription<String>? _offlineSub;
+  StreamSubscription<String>? _peerRingingSub;
   Timer? _noAnswerTimer;
   Timer? _elapsedTimer;
   Timer? _autoResetTimer;
@@ -168,6 +183,14 @@ class CallService {
   /// "Connecting…" instead of "Calling…" for this state.
   bool get wasAnswered => _wasAnswered;
 
+  /// True when the server rang the peer via push (v1.1.30,
+  /// 'signal_ringing'): the pending call is stored server-side, so
+  /// on no-answer timeout / hangup-before-answer the caller sends
+  /// 'cancel' and the server turns it into the missed-call row —
+  /// sending a missed-call envelope as well would double it.
+  /// Reset in startCall and in _resetState/_cleanup.
+  bool _peerRangViaPush = false;
+
   /// Why getUserMedia failed, when it did ('' = no failure yet).
   /// Set inside _setupPeerConnection so startCall/acceptIncoming
   /// can surface a clear message instead of the generic one.
@@ -196,6 +219,16 @@ class CallService {
     _offlineSub ??= ChatService.instance.peerOffline.listen((to) {
       if (status.value == CallStatus.calling && to == peerUsername) {
         unawaited(_endLocally('User is offline'));
+      }
+    });
+    // Server rang the peer via push (v1.1.30): the peer was offline
+    // at offer time, the pending call is stored server-side, and
+    // the 30 s no-answer timer keeps running — the call still ends
+    // at the timeout, but as a 'cancel' (server makes the
+    // missed-call row), never as a missed-call envelope.
+    _peerRingingSub ??= ChatService.instance.peerRinging.listen((to) {
+      if (status.value == CallStatus.calling && to == peerUsername) {
+        _peerRangViaPush = true;
       }
     });
   }
@@ -258,6 +291,7 @@ class CallService {
     endReason = '';
     lastError = '';
     _wasAnswered = false;
+    _peerRangViaPush = false;
     _mediaError = '';
     status.value = CallStatus.calling;
     try {
@@ -277,8 +311,18 @@ class CallService {
         if (status.value == CallStatus.calling) {
           // Never answered: the callee gets a missed-call row
           // (the server only creates one when the callee is
-          // offline, so this is the online no-answer case).
-          if (!_wasAnswered) _sendMissedCall();
+          // offline, so this is the online no-answer case) —
+          // UNLESS the peer rang via push (v1.1.30): then the
+          // pending call is stored server-side, so send 'cancel'
+          // and let the server make the missed-call row. Sending
+          // a missed-call envelope as well would double it.
+          if (!_wasAnswered) {
+            if (_peerRangViaPush) {
+              _sendSignal({'kind': 'cancel', 'from': _myUsername});
+            } else {
+              _sendMissedCall();
+            }
+          }
           _endLocally(
             _wasAnswered ? 'Call failed — check connection' : 'No answer',
           );
@@ -415,7 +459,17 @@ class CallService {
         payload: {'kind': 'hangup', 'from': _myUsername},
       );
     }
-    if (wasRingingUnanswered) _sendMissedCall();
+    // Hanging up while still ringing, never answered: the callee
+    // gets a missed-call row — UNLESS the peer rang via push
+    // (v1.1.30): then send 'cancel' instead and let the server
+    // make the row, or it would appear twice.
+    if (wasRingingUnanswered) {
+      if (_peerRangViaPush) {
+        _sendSignal({'kind': 'cancel', 'from': _myUsername});
+      } else {
+        _sendMissedCall();
+      }
+    }
     await _cleanup();
     _finishEnded('Call ended');
   }
@@ -450,6 +504,7 @@ class CallService {
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _wasAnswered = false;
+    _peerRangViaPush = false;
     _mediaError = '';
     unawaited(_stopRing());
     status.value = CallStatus.idle;
@@ -540,6 +595,14 @@ class CallService {
         // plainly on the ended screen instead of going black.
         _endLocally('Call failed — check connection');
       }
+    };
+    // ICE connection-state logging (v1.1.30): the next
+    // connect-then-cut failure is diagnosed from the log — e.g.
+    // stuck at `checking` = no usable candidate pair (TURN
+    // blocked), `disconnected`/`failed` after `connected` = the
+    // network dropped the pair. No behaviour change.
+    _pc!.onIceConnectionState = (state) {
+      debugPrint('Buraq: ICE connection state: $state');
     };
     // getUserMedia is the step that fails when the camera/mic
     // permission is denied (video calls especially — no camera, no
@@ -750,6 +813,7 @@ class CallService {
     _autoResetTimer = null;
     _pendingOffer = null;
     _wasAnswered = false;
+    _peerRangViaPush = false;
     incoming.value = false;
     unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());

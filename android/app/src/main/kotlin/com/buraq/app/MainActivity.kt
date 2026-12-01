@@ -3,6 +3,8 @@ package com.buraq.app
 
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -77,6 +79,41 @@ class MainActivity : FlutterActivity() {
                             stopService(
                                 Intent(this, MediaProjectionService::class.java),
                             )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        // Notification switch (channel "burak/notifications", v1.1.30).
+        // The Flutter plugin cannot read the OS-level switch:
+        // areNotificationsEnabled() is false when the user turned
+        // Buraq's notifications off in Settings (Android 12) or
+        // denied the runtime permission (Android 13+) — either way
+        // the system drops every banner silently and Dart never
+        // knows. Dart checks this once per launch on Home and, when
+        // off, offers to open the notification settings below.
+        // Both calls always answer true/false and never throw.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/notifications")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "areNotificationsEnabled" -> {
+                        try {
+                            result.success(
+                                NotificationManagerCompat.from(this).areNotificationsEnabled(),
+                            )
+                        } catch (e: Exception) {
+                            result.success(true)
+                        }
+                    }
+                    "openNotificationSettings" -> {
+                        try {
+                            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                            }
+                            startActivity(intent)
                             result.success(true)
                         } catch (e: Exception) {
                             result.success(false)

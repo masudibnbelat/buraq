@@ -235,6 +235,10 @@ class _ChatListPageState extends State<ChatListPage> {
   bool? _found;
   bool _searchBusy = false;
   String? _searchError;
+  // Whether the "notifications are off" prompt has been shown this
+  // launch (v1.1.30 — it must never pop twice in one session).
+  bool _notificationsPromptShown = false;
+
   // Live search result's avatar (cached profile, if they have one).
   String? _searchAvatarUrl;
   // Live search result's SAVED photo file (offline avatar, v1.1.27).
@@ -329,7 +333,64 @@ class _ChatListPageState extends State<ChatListPage> {
     CallService.instance.incoming.addListener(_onIncomingCall);
     // In-app update: check GitHub once per launch; when a newer
     // release is out, offer it here. A failed check stays silent.
-    WidgetsBinding.instance.addPostFrameCallback((_) => _checkForAppUpdate());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkForAppUpdate();
+      unawaited(_checkNotificationsEnabled());
+    });
+  }
+
+  /// Notifications blocked at OS level (v1.1.30): the foreground
+  /// path is correct — _onIncoming calls showMessage for every chat
+  /// that is not open, the channel is Importance.high with the
+  /// default sound, the icon exists, POST_NOTIFICATIONS is in the
+  /// manifest — but when the user turned Buraq's notifications off
+  /// in Settings (or denied the permission), the system drops
+  /// every banner silently and the app never knew. Check once per
+  /// launch, a few seconds after Home mounts so the startup
+  /// permission dialog has been answered first; if off, say so
+  /// plainly and offer the settings page in one tap. "Not now" is
+  /// remembered, so this never nags.
+  Future<void> _checkNotificationsEnabled() async {
+    if (_notificationsPromptShown) return;
+    _notificationsPromptShown = true;
+    await Future.delayed(const Duration(seconds: 3));
+    if (!mounted) return;
+    bool enabled;
+    try {
+      enabled = await NotificationService.instance.areNotificationsEnabled();
+    } catch (_) {
+      return;
+    }
+    if (enabled || !mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool('notifications_off_prompt_dismissed_v1') ?? false) {
+      return;
+    }
+    if (!mounted) return;
+    final open = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Notifications are off'),
+        content: const Text(
+          'Buraq can\'t show new-message or incoming-call banners while notifications are off. Turn them on to hear new messages and calls.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Open settings'),
+          ),
+        ],
+      ),
+    );
+    if (open == true) {
+      await NotificationService.instance.openNotificationSettings();
+    } else if (mounted) {
+      await prefs.setBool('notifications_off_prompt_dismissed_v1', true);
+    }
   }
 
   Future<void> _checkForAppUpdate() async {
@@ -855,6 +916,17 @@ class _ChatListPageState extends State<ChatListPage> {
       unawaited(ChatStore.instance.upsert(chatId, incoming));
       _upsertChat(from, msg.text.isEmpty ? 'New message' : msg.text, unread: 1);
     } else {
+      // PERSIST (v1.1.30): a message that arrives BEFORE the
+      // request is accepted used to live only in the request
+      // preview (FriendRequestStore.addIncoming, latest message
+      // only) and was never saved — after accept, opening the
+      // chat showed nothing. Save EVERY pre-accept message to
+      // ChatStore exactly like the accepted path, so the history
+      // is there when the chat opens after accept. The request
+      // preview still updates to the latest message below, and
+      // the accept/decline flow itself is untouched.
+      final incoming = ChatScreen.messageFromLive(msg, chatId);
+      unawaited(ChatStore.instance.upsert(chatId, incoming));
       store.addIncoming(from, msg.text, msg.time);
       if (mounted) setState(() {});
     }
