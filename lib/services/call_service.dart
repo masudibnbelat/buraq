@@ -234,7 +234,7 @@ class CallService {
   }
 
   /// Loop one of the bundled ring sounds until _stopRing. A failure
-  /// is logged (debugPrint) instead of swallowed silently — the old
+  /// is logged (print — release-visible) instead of swallowed silently — the old
   /// silent catch is why a missing/failed ringtone could never be
   /// diagnosed. A silent call is still better than a crashed one.
   Future<void> _playRing(String asset) async {
@@ -244,7 +244,7 @@ class CallService {
       await _ringPlayer.setReleaseMode(ReleaseMode.loop);
       await _ringPlayer.play(AssetSource(asset));
     } catch (e) {
-      debugPrint('Buraq: ringtone failed ($asset): $e');
+      print('Buraq: ringtone failed ($asset): $e');
     }
   }
 
@@ -602,7 +602,7 @@ class CallService {
     // blocked), `disconnected`/`failed` after `connected` = the
     // network dropped the pair. No behaviour change.
     _pc!.onIceConnectionState = (state) {
-      debugPrint('Buraq: ICE connection state: $state');
+      print('Buraq: ICE connection state: $state');
     };
     // getUserMedia is the step that fails when the camera/mic
     // permission is denied (video calls especially — no camera, no
@@ -667,6 +667,9 @@ class CallService {
   Future<void> _onSignal(Map<String, dynamic> frame) async {
     final payload = frame['payload'] as Map<String, dynamic>;
     final kind = payload['kind'] as String? ?? '';
+    // DIAG (v1.1.32): release-visible — proves the offer/answer/ICE
+    // frame reached this phone at all (SDP never logged).
+    print('Buraq: signal frame kind=$kind');
     // WHO is calling? The server's signal frame carries
     // `from` = the sender's user id (a UUID) — answering to that
     // UUID never reaches anyone, because the server resolves `to`

@@ -65,6 +65,9 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     await Firebase.initializeApp();
     final data = message.data;
     final type = data['type'] as String? ?? '';
+    // DIAG (v1.1.32): release-visible — proves a push woke this
+    // phone while the app was closed/backgrounded.
+    print('Buraq: FCM background type=$type');
     if (type != 'message' && type != 'missed_call' && type != 'call') return;
     final plugin = FlutterLocalNotificationsPlugin();
     const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');

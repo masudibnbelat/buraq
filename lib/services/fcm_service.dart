@@ -78,6 +78,9 @@ class FcmService {
     try {
       final data = message.data;
       final type = data['type'] as String? ?? '';
+      // DIAG (v1.1.32): release-visible — proves a push reached
+      // this phone while the app was open.
+      print('Buraq: FCM foreground type=$type');
       if (type == 'message') {
         final chatId = data['chat_id'] as String? ?? '';
         if (chatId.isEmpty) return;

@@ -830,6 +830,12 @@ class _ChatListPageState extends State<ChatListPage> {
         ? 'group-${msg.groupId!}'
         : 'live-${msg.fromUsername}';
     final from = msg.fromUsername;
+    // DIAG (v1.1.32): release-visible — proves Home saw the
+    // message and whether a notification was attempted for it.
+    print(
+      'Buraq: incoming from=$from chat=$chatId '
+      'notify=${ChatService.currentOpenChatId != chatId}',
+    );
 
     // NOTIFY (v1.1.14): buzz whenever this chat is NOT the one on
     // screen — backgrounded, on Home, or inside a different chat.

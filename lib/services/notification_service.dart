@@ -226,7 +226,7 @@ class NotificationService {
     required String chatId,
   }) async {
     if (!await _ensureReady()) {
-      debugPrint('Buraq: message notification dropped — plugin not ready');
+      print('Buraq: message notification dropped — plugin not ready');
       return;
     }
     try {
@@ -238,7 +238,7 @@ class NotificationService {
         payload: 'message:$chatId',
       );
     } catch (e) {
-      debugPrint('Buraq: showMessage failed: $e');
+      print('Buraq: showMessage failed: $e');
     }
   }
 
@@ -251,7 +251,7 @@ class NotificationService {
     required bool isVideo,
   }) async {
     if (!await _ensureReady()) {
-      debugPrint('Buraq: incoming-call notification dropped — plugin not ready');
+      print('Buraq: incoming-call notification dropped — plugin not ready');
       return;
     }
     try {
@@ -263,7 +263,7 @@ class NotificationService {
         payload: 'incoming_call:$callerUsername',
       );
     } catch (e) {
-      debugPrint('Buraq: showIncomingCall failed: $e');
+      print('Buraq: showIncomingCall failed: $e');
     }
   }
 

@@ -329,6 +329,9 @@ class ChatService {
           connected.value = true;
           _reconnectAttempt = 0;
           _lastFrameAt = DateTime.now();
+          // DIAG (v1.1.32): release-visible — proves the socket
+          // is live on this phone right now.
+          print('Buraq: socket connected');
           _startPing();
           // Flush anything queued while offline, in order.
           unawaited(flushOutbox());
@@ -346,6 +349,9 @@ class ChatService {
   void _onSocketLost(int gen) {
     if (gen != _socketGeneration) return;
     if (_manualDisconnect) return;
+    // DIAG (v1.1.32): release-visible — a dead socket is the
+    // prime suspect when messages/calls stop arriving.
+    print('Buraq: socket lost, reconnecting');
     _connecting = false;
     _tearDownSocket();
     _scheduleReconnect();
@@ -704,6 +710,11 @@ class ChatService {
         }
         final envelope = data['envelope'] as String? ?? '';
         final decoded = _decodeEnvelope(envelope);
+        // DIAG (v1.1.32): release-visible — proves the message
+        // frame reached this phone (no message text logged).
+        print(
+          'Buraq: message frame from=${decoded.$1} kind=${decoded.$2} id=$id',
+        );
         _incomingController.add(
           LiveMessage(
             fromUserId: data['from'] as String? ?? 'unknown',
@@ -754,6 +765,11 @@ class ChatService {
       case 'signal':
         final payload = data['payload'];
         if (payload is Map<String, dynamic>) {
+          // DIAG (v1.1.32): release-visible — proves the signal
+          // frame reached this phone (no SDP logged).
+          print(
+            'Buraq: signal frame kind=${payload['kind'] as String? ?? ''}',
+          );
           _signalController.add({
             'from': data['from'] as String? ?? '',
             'payload': payload,
@@ -763,12 +779,16 @@ class ChatService {
         // The peer I signalled is offline — the call can never
         // connect. The username is in `to` (who I signalled).
         final to = data['to'] as String?;
+        // DIAG (v1.1.32): release-visible.
+        print('Buraq: peer offline: $to');
         if (to != null && to.isNotEmpty) _peerOfflineController.add(to);
       case 'signal_ringing':
         // The peer I called was offline, so the server stored the
         // pending call and rang them via push instead of reporting
         // offline. The username is in `to` (who I called).
         final to = data['to'] as String?;
+        // DIAG (v1.1.32): release-visible.
+        print('Buraq: peer ringing (push-to-ring): $to');
         if (to != null && to.isNotEmpty) _peerRingingController.add(to);
       case 'recovery_warning':
         final message = data['message'] as String?;
