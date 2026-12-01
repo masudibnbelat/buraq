@@ -233,11 +233,32 @@ class _CallScreenState extends State<CallScreen> {
     required String subtitle,
     required bool accept,
   }) {
+    // Outgoing video call: show the self camera preview (same
+    // 108x144 rounded PiP as the connected screen) once the local
+    // stream exists — the caller should see themself while it
+    // rings, not a black screen.
+    final showSelfPreview =
+        !accept && _svc.isVideo && _svc.renderersReady && _svc.hasLocalVideo;
     return SafeArea(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          _avatar(56),
+          if (showSelfPreview) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: SizedBox(
+                width: 108,
+                height: 144,
+                child: RTCVideoView(
+                  _svc.localRenderer,
+                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                  mirror: true,
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+          ] else
+            _avatar(56),
           const SizedBox(height: 20),
           Text(
             name,
@@ -260,7 +281,17 @@ class _CallScreenState extends State<CallScreen> {
                 _roundButton(
                   icon: Icons.call_rounded,
                   background: Colors.green,
-                  onPressed: () => _svc.acceptIncoming(),
+                  onPressed: () async {
+                    final ok = await _svc.acceptIncoming();
+                    if (!ok && mounted) {
+                      showInfoSnack(
+                        context,
+                        _svc.lastError.isEmpty
+                            ? 'Could not answer the call.'
+                            : _svc.lastError,
+                      );
+                    }
+                  },
                   size: 64,
                 ),
                 const SizedBox(width: 48),

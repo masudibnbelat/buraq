@@ -246,9 +246,7 @@ class _ChatListPageState extends State<ChatListPage> {
     CallService.instance.incoming.addListener(_onIncomingCall);
     // In-app update: check GitHub once per launch; when a newer
     // release is out, offer it here. A failed check stays silent.
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _checkForAppUpdate(),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkForAppUpdate());
   }
 
   Future<void> _checkForAppUpdate() async {
@@ -366,8 +364,7 @@ class _ChatListPageState extends State<ChatListPage> {
           ((map['created_at'] as num?)?.toInt() ?? 0) * 1000,
         );
         // Last message from local history, else the member count.
-        var last =
-            '${members.length} member${members.length == 1 ? '' : 's'}';
+        var last = '${members.length} member${members.length == 1 ? '' : 's'}';
         DateTime when = createdAt;
         try {
           final msgs = await ChatStore.instance.load('group-$id');
@@ -396,10 +393,7 @@ class _ChatListPageState extends State<ChatListPage> {
     }
     if (!mounted) return;
     setState(() {
-      _chats = [
-        ..._chats.where((c) => !c.isGroup),
-        ...groupChats,
-      ];
+      _chats = [..._chats.where((c) => !c.isGroup), ...groupChats];
     });
   }
 
@@ -415,43 +409,84 @@ class _ChatListPageState extends State<ChatListPage> {
   void _onIncoming(LiveMessage msg) {
     final me = AuthService.instance.username;
     if (msg.fromUsername.isEmpty || msg.fromUsername == me) return;
-    // Backgrounded? Notify fast (local notification). Foreground:
-    // the user is already looking at the app — no buzz.
-    if (!NotificationService.isAppInForeground) {
+    final store = FriendRequestStore.instance;
+    // Which chat this message belongs to — the same id ChatScreen
+    // loads history from, so a message saved here is exactly what
+    // opening the chat shows later.
+    final isGroupMsg = msg.kind == 'group' && msg.groupId != null;
+    final chatId = isGroupMsg
+        ? 'group-${msg.groupId!}'
+        : 'live-${msg.fromUsername}';
+    final from = msg.fromUsername;
+
+    // NOTIFY (v1.1.14): buzz whenever this chat is NOT the one on
+    // screen — backgrounded, on Home, or inside a different chat.
+    // The old code only notified when backgrounded, so a message
+    // arriving while the user was anywhere else in the app was
+    // silent. No buzz for the chat currently open.
+    if (ChatService.currentOpenChatId != chatId) {
       unawaited(
         NotificationService.instance.showMessage(
-          senderName: msg.fromUsername,
+          senderName: from,
           preview: msg.text.isEmpty ? 'New message' : msg.text,
-          chatId: msg.kind == 'group' && msg.groupId != null
-              ? 'group-${msg.groupId!}'
-              : msg.fromUsername,
+          chatId: chatId,
         ),
       );
     }
-    // Group message: route to the group chat, prefixed by the sender.
-    if (msg.kind == 'group' && msg.groupId != null) {
-      _upsertGroup(msg.groupId!, '@${msg.fromUsername}: ${msg.text}');
-      return;
-    }
-    final from = msg.fromUsername;
-    final store = FriendRequestStore.instance;
+
     // Missed call (stored by the server when the call signal found
     // this phone offline, delivered on the next connect): a system
     // row in the chat list, NOT a friend request — the caller may
     // not be an accepted contact yet.
     if (msg.kind == 'missed-call') {
-      final label = msg.text.isNotEmpty
-          ? msg.text
-          : 'Missed voice call';
+      final label = msg.text.isNotEmpty ? msg.text : 'Missed voice call';
+      final row = ChatMessage(
+        id: msg.id.isEmpty
+            ? 'missed${DateTime.now().millisecondsSinceEpoch}'
+            : msg.id,
+        chatId: chatId,
+        text: label,
+        isMine: false,
+        time: msg.time,
+        kind: MessageKind.system,
+      );
+      // Persist it: opening the chat later must still show it.
+      unawaited(ChatStore.instance.upsert(chatId, row));
       _upsertChat(from, label, unread: 1);
       return;
     }
     if (msg.kind == 'accept') {
       store.markAccepted(from);
+      final row = ChatMessage(
+        id: msg.id.isEmpty
+            ? 'accept${DateTime.now().millisecondsSinceEpoch}'
+            : msg.id,
+        chatId: chatId,
+        text: '@$from accepted your request',
+        isMine: false,
+        time: msg.time,
+        kind: MessageKind.system,
+      );
+      unawaited(ChatStore.instance.upsert(chatId, row));
       _upsertChat(from, 'Request accepted — say hi');
       return;
     }
+    // Group message: route to the group chat, prefixed by the sender.
+    if (isGroupMsg) {
+      final incoming = ChatScreen.messageFromLive(msg, chatId);
+      unawaited(ChatStore.instance.upsert(chatId, incoming));
+      _upsertGroup(msg.groupId!, '@$from: ${msg.text}');
+      return;
+    }
     if (store.isAccepted(from)) {
+      // PERSIST (v1.1.14): the old code only updated the Home list
+      // preview here and never saved the message anywhere, so
+      // opening the chat later showed nothing — the message was
+      // lost unless the user was inside that exact inbox when it
+      // arrived. ChatScreen dedups by id, so saving here can never
+      // double the bubble when the chat is open too.
+      final incoming = ChatScreen.messageFromLive(msg, chatId);
+      unawaited(ChatStore.instance.upsert(chatId, incoming));
       _upsertChat(from, msg.text.isEmpty ? 'New message' : msg.text, unread: 1);
     } else {
       store.addIncoming(from, msg.text, msg.time);
@@ -557,8 +592,9 @@ class _ChatListPageState extends State<ChatListPage> {
                 autofocus: true,
                 decoration: const InputDecoration(labelText: 'App lock PIN'),
                 onSubmitted: (_) async {
-                  final good =
-                      await AppLockService.instance.verify(ctrl.text.trim());
+                  final good = await AppLockService.instance.verify(
+                    ctrl.text.trim(),
+                  );
                   if (ctx.mounted) Navigator.pop(ctx, good);
                 },
               ),
@@ -575,8 +611,9 @@ class _ChatListPageState extends State<ChatListPage> {
             ),
             FilledButton(
               onPressed: () async {
-                final good =
-                    await AppLockService.instance.verify(ctrl.text.trim());
+                final good = await AppLockService.instance.verify(
+                  ctrl.text.trim(),
+                );
                 if (!good) {
                   setDialogState(() => error = 'Wrong PIN. Try again.');
                   return;
@@ -619,9 +656,7 @@ class _ChatListPageState extends State<ChatListPage> {
             ),
             ListTile(
               leading: Icon(
-                archived
-                    ? Icons.unarchive_rounded
-                    : Icons.archive_rounded,
+                archived ? Icons.unarchive_rounded : Icons.archive_rounded,
               ),
               title: Text(archived ? 'Unarchive chat' : 'Archive chat'),
               onTap: () {
@@ -631,7 +666,9 @@ class _ChatListPageState extends State<ChatListPage> {
             ),
             ListTile(
               leading: Icon(
-                hidden ? Icons.visibility_rounded : Icons.visibility_off_rounded,
+                hidden
+                    ? Icons.visibility_rounded
+                    : Icons.visibility_off_rounded,
               ),
               title: Text(hidden ? 'Unhide chat' : 'Hide chat'),
               onTap: () {
@@ -723,15 +760,32 @@ class _ChatListPageState extends State<ChatListPage> {
 
   /// Pen FAB: new chat or new group.
   /// Inbox 3-dot menu: link share needs NO chat — the link works
-  /// for anyone who has it (CalNyx-style). Tapping opens a modal;
-  /// Start in the modal opens the share screen, which shows the
-  /// link to copy or send anywhere.
+  /// for anyone who has it (CalNyx-style). Tapping goes DIRECTLY
+  /// to the share screen (v1.1.14 — the middle "Share your screen"
+  /// modal is deleted); the share screen itself shows the link to
+  /// copy or send anywhere.
   void _onInboxMenu(String value) {
     switch (value) {
       case 'share-screen':
-        _showShareModal(ShareKind.screen);
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => const ShareScreen(
+              chatName: 'Anyone with the link',
+              kind: ShareKind.screen,
+            ),
+          ),
+        );
       case 'share-camera':
-        _showShareModal(ShareKind.camera);
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => const ShareScreen(
+              chatName: 'Anyone with the link',
+              kind: ShareKind.camera,
+            ),
+          ),
+        );
       case 'join-share':
         Navigator.push(
           context,
@@ -746,61 +800,35 @@ class _ChatListPageState extends State<ChatListPage> {
     }
   }
 
-  void _showShareModal(ShareKind kind) {
-    final isScreen = kind == ShareKind.screen;
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    isScreen
-                        ? Icons.desktop_windows_rounded
-                        : Icons.videocam_rounded,
-                    size: 28,
-                  ),
-                  const SizedBox(width: 12),
-                  Text(
-                    isScreen ? 'Share your screen' : 'Share your camera',
-                    style: Theme.of(ctx).textTheme.titleLarge,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Text(
-                isScreen
-                    ? 'Anyone with the link can watch your screen live — no chat needed. Video only, no audio. The link works for 1 hour and dies the moment you stop sharing.'
-                    : 'Anyone with the link can watch your camera live — no chat needed. Video only, no audio. The link works for 1 hour and dies the moment you stop sharing.',
-                style: Theme.of(ctx).textTheme.bodyMedium,
-              ),
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => ShareScreen(
-                        chatName: 'Anyone with the link',
-                        kind: kind,
-                      ),
-                    ),
-                  );
-                },
-                icon: const Icon(Icons.play_arrow_rounded),
-                label: Text(
-                  isScreen ? 'Start screen sharing' : 'Start camera sharing',
-                ),
-              ),
-            ],
+  /// One item of the redesigned inbox menu: a blue-tinted
+  /// rounded-square icon tile + label, with comfortable padding.
+  PopupMenuItem<String> _shareMenuItem(
+    BuildContext ctx, {
+    required String value,
+    required IconData icon,
+    required String label,
+  }) {
+    final scheme = Theme.of(ctx).colorScheme;
+    return PopupMenuItem<String>(
+      value: value,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: scheme.primaryContainer,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, size: 20, color: scheme.onPrimaryContainer),
           ),
-        ),
+          const SizedBox(width: 14),
+          Text(
+            label,
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
+          ),
+        ],
       ),
     );
   }
@@ -843,11 +871,19 @@ class _ChatListPageState extends State<ChatListPage> {
     final requests = FriendRequestStore.instance.incomingList;
     final scheme = Theme.of(context).colorScheme;
     final visibleChats = _chats
-        .where((c) => !_archivedIds.contains(c.id) && !_hiddenIds.contains(c.id))
+        .where(
+          (c) => !_archivedIds.contains(c.id) && !_hiddenIds.contains(c.id),
+        )
         .toList();
-    final pinnedChats = visibleChats.where((c) => _pinnedIds.contains(c.id)).toList();
-    final otherChats = visibleChats.where((c) => !_pinnedIds.contains(c.id)).toList();
-    final archivedChats = _chats.where((c) => _archivedIds.contains(c.id)).toList();
+    final pinnedChats = visibleChats
+        .where((c) => _pinnedIds.contains(c.id))
+        .toList();
+    final otherChats = visibleChats
+        .where((c) => !_pinnedIds.contains(c.id))
+        .toList();
+    final archivedChats = _chats
+        .where((c) => _archivedIds.contains(c.id))
+        .toList();
     final hiddenChats = _chats.where((c) => _hiddenIds.contains(c.id)).toList();
     return Scaffold(
       floatingActionButton: FloatingActionButton(
@@ -883,9 +919,7 @@ class _ChatListPageState extends State<ChatListPage> {
                         Expanded(
                           child: Text(
                             'burak',
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleLarge
+                            style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
                                   fontWeight: FontWeight.bold,
                                   fontSize: 22,
@@ -899,36 +933,33 @@ class _ChatListPageState extends State<ChatListPage> {
                           icon: const Icon(Icons.more_vert_rounded),
                           tooltip: 'More',
                           onSelected: _onInboxMenu,
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
+                          // Modern menu (v1.1.14): big rounded corners,
+                          // soft shadow, generous padding, each item
+                          // with a tinted rounded icon tile + label.
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          elevation: 8,
+                          color: scheme.surfaceContainerHigh,
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          itemBuilder: (ctx) => [
+                            _shareMenuItem(
+                              ctx,
                               value: 'share-screen',
-                              child: Row(
-                                children: [
-                                  Icon(Icons.desktop_windows_rounded, size: 20),
-                                  SizedBox(width: 12),
-                                  Text('Share screen'),
-                                ],
-                              ),
+                              icon: Icons.desktop_windows_rounded,
+                              label: 'Share screen',
                             ),
-                            PopupMenuItem(
+                            _shareMenuItem(
+                              ctx,
                               value: 'share-camera',
-                              child: Row(
-                                children: [
-                                  Icon(Icons.videocam_rounded, size: 20),
-                                  SizedBox(width: 12),
-                                  Text('Share camera'),
-                                ],
-                              ),
+                              icon: Icons.videocam_rounded,
+                              label: 'Share camera',
                             ),
-                            PopupMenuItem(
+                            _shareMenuItem(
+                              ctx,
                               value: 'join-share',
-                              child: Row(
-                                children: [
-                                  Icon(Icons.visibility_outlined, size: 20),
-                                  SizedBox(width: 12),
-                                  Text('Join a share'),
-                                ],
-                              ),
+                              icon: Icons.visibility_outlined,
+                              label: 'Join a share',
                             ),
                           ],
                         ),
@@ -1060,9 +1091,8 @@ class _ChatListPageState extends State<ChatListPage> {
                               ? Icons.expand_less_rounded
                               : Icons.expand_more_rounded,
                         ),
-                        onTap: () => setState(
-                          () => _showArchived = !_showArchived,
-                        ),
+                        onTap: () =>
+                            setState(() => _showArchived = !_showArchived),
                       ),
                       if (_showArchived) ...archivedChats.map(_chatTile),
                     ],
@@ -1235,11 +1265,7 @@ class _ChatListPageState extends State<ChatListPage> {
 /// * unselected: outer + inner paths with even-odd fill, which
 ///   renders as the outline bubble from the user's SVG.
 class _MessengerIcon extends StatelessWidget {
-  const _MessengerIcon({
-    super.key,
-    required this.color,
-    required this.filled,
-  });
+  const _MessengerIcon({super.key, required this.color, required this.filled});
   final Color color;
   final bool filled;
 
@@ -1248,9 +1274,7 @@ class _MessengerIcon extends StatelessWidget {
     return SizedBox(
       width: 26,
       height: 26,
-      child: CustomPaint(
-        painter: _MessengerBubblePainter(color, filled),
-      ),
+      child: CustomPaint(painter: _MessengerBubblePainter(color, filled)),
     );
   }
 }

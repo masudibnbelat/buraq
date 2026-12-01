@@ -45,6 +45,54 @@ class ChatScreen extends StatefulWidget {
   /// it; the server username never changes.
   static const displayNameKeyPrefix = 'chat_display_name_';
 
+  static MessageKind _kindFromMedia(String? mediaKind) {
+    switch (mediaKind) {
+      case 'image':
+        return MessageKind.image;
+      case 'video':
+        return MessageKind.video;
+      case 'voice':
+        return MessageKind.voice;
+      case 'document':
+        return MessageKind.document;
+      case 'drawing':
+        return MessageKind.drawing;
+      case 'sticker':
+        return MessageKind.sticker;
+      default:
+        return MessageKind.text;
+    }
+  }
+
+  /// Build a ChatMessage from a live envelope. Static so Home can
+  /// persist messages that arrive while this chat is NOT open, with
+  /// exactly the same kind/media/waveform mapping as the open chat
+  /// uses — one mapping, no drift between the two paths.
+  static ChatMessage messageFromLive(LiveMessage msg, String chatId) {
+    return ChatMessage(
+      id: msg.id.isEmpty
+          ? 'live${DateTime.now().millisecondsSinceEpoch}'
+          : msg.id,
+      chatId: chatId,
+      // Group messages show who sent them, in the bubble.
+      text: msg.kind == 'group' && msg.fromUsername.isNotEmpty
+          ? '@${msg.fromUsername}: ${msg.text}'
+          : msg.text,
+      isMine: false,
+      time: msg.time,
+      kind: msg.mediaKind == 'sticker'
+          ? MessageKind.sticker
+          : msg.mediaId == null
+          ? MessageKind.text
+          : _kindFromMedia(msg.mediaKind),
+      fileName: msg.fileName,
+      mediaId: msg.mediaId,
+      mediaKind: msg.mediaKind,
+      viewOnce: msg.viewOnce,
+      waveform: msg.waveform,
+    );
+  }
+
   @override
   State<ChatScreen> createState() => _ChatScreenState();
 }
@@ -104,7 +152,11 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    // This chat is open on screen — Home uses this to decide
+    // whether an incoming message needs a notification.
+    ChatService.currentOpenChatId = widget.chat.id;
     _chatAccent = widget.chat.accentSeed;
+    _loadChatAccent();
     _loadDisappearing();
     _input.addListener(_onInputChanged);
     _loadDisplayName();
@@ -146,53 +198,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  /// Rename this chat's display name (local only). Tap the name in
-  /// the top bar, or use the menu. Reset restores the username.
-  Future<void> _editDisplayName() async {
-    if (_isNote) return;
-    final ctrl = TextEditingController(text: _titleName);
-    final result = await showDialog<String?>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Display name'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 32,
-          decoration: InputDecoration(
-            hintText: widget.chat.username,
-            helperText:
-                'Only on this phone — @${widget.chat.username} stays the same.',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, ''),
-            child: const Text('Reset'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (result == null || !mounted) return;
-    final prefs = await SharedPreferences.getInstance();
-    final key = '${ChatScreen.displayNameKeyPrefix}${widget.chat.username}';
-    if (result.isEmpty) {
-      await prefs.remove(key);
-      setState(() => _displayName = null);
-    } else {
-      await prefs.setString(key, result);
-      setState(() => _displayName = result);
-    }
-  }
-
   String get _disappearingLabel {
     if (_disappearingSecs <= 0) return 'Off';
     final s = _disappearingSecs;
@@ -209,17 +214,23 @@ class _ChatScreenState extends State<ChatScreen> {
     return '$d day${d == 1 ? '' : 's'}';
   }
 
+  /// Chat accent colour, persisted per chat so a colour picked
+  /// from the Profile screen survives reopening the chat. Stored
+  /// as the raw Color value int under 'chat_accent_<chatId>'.
+  Future<void> _loadChatAccent() async {
+    final prefs = await SharedPreferences.getInstance();
+    final value = prefs.getInt('chat_accent_${widget.chat.id}');
+    if (value != null && mounted) {
+      setState(() => _chatAccent = Color(value));
+    }
+  }
+
   Future<void> _loadDisappearing() async {
     final prefs = await SharedPreferences.getInstance();
     final secs = prefs.getInt('chat_disappearing_secs_${widget.chat.id}') ?? 0;
     if (!mounted) return;
     setState(() => _disappearingSecs = secs);
     _pruneDisappearing();
-  }
-
-  Future<void> _saveDisappearing(int secs) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt('chat_disappearing_secs_${widget.chat.id}', secs);
   }
 
   /// Delete messages older than the timer, and arm a timer for the rest.
@@ -390,9 +401,7 @@ class _ChatScreenState extends State<ChatScreen> {
       // swallowed by the request check below.
       if (msg.kind == 'missed-call') {
         if (_messages.any((m) => m.id == msg.id)) return;
-        final label = msg.text.isNotEmpty
-            ? msg.text
-            : 'Missed voice call';
+        final label = msg.text.isNotEmpty ? msg.text : 'Missed voice call';
         setState(() {
           _messages.add(
             ChatMessage(
@@ -497,49 +506,8 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  MessageKind _kindFromMedia(String? mediaKind) {
-    switch (mediaKind) {
-      case 'image':
-        return MessageKind.image;
-      case 'video':
-        return MessageKind.video;
-      case 'voice':
-        return MessageKind.voice;
-      case 'document':
-        return MessageKind.document;
-      case 'drawing':
-        return MessageKind.drawing;
-      case 'sticker':
-        return MessageKind.sticker;
-      default:
-        return MessageKind.text;
-    }
-  }
-
-  ChatMessage _messageFromLive(LiveMessage msg) {
-    return ChatMessage(
-      id: msg.id.isEmpty
-          ? 'live${DateTime.now().millisecondsSinceEpoch}'
-          : msg.id,
-      chatId: widget.chat.id,
-      // Group messages show who sent them, in the bubble.
-      text: msg.kind == 'group' && msg.fromUsername.isNotEmpty
-          ? '@${msg.fromUsername}: ${msg.text}'
-          : msg.text,
-      isMine: false,
-      time: msg.time,
-      kind: msg.mediaKind == 'sticker'
-          ? MessageKind.sticker
-          : msg.mediaId == null
-          ? MessageKind.text
-          : _kindFromMedia(msg.mediaKind),
-      fileName: msg.fileName,
-      mediaId: msg.mediaId,
-      mediaKind: msg.mediaKind,
-      viewOnce: msg.viewOnce,
-      waveform: msg.waveform,
-    );
-  }
+  ChatMessage _messageFromLive(LiveMessage msg) =>
+      ChatScreen.messageFromLive(msg, widget.chat.id);
 
   /// Download a received media file once from the server and save it
   /// into the app documents dir, then attach it to the message.
@@ -605,6 +573,9 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    if (ChatService.currentOpenChatId == widget.chat.id) {
+      ChatService.currentOpenChatId = null;
+    }
     _incomingSub?.cancel();
     _ackSub?.cancel();
     _receiptSub?.cancel();
@@ -946,10 +917,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final file = File(m.filePath!);
     if (!await file.exists()) {
       if (mounted) {
-        showInfoSnack(
-          context,
-          'That file is no longer on this phone.',
-        );
+        showInfoSnack(context, 'That file is no longer on this phone.');
       }
       return;
     }
@@ -1341,7 +1309,8 @@ class _ChatScreenState extends State<ChatScreen> {
     );
     if (picked == null || !mounted) return;
     final isSticker = m.kind == MessageKind.sticker;
-    final isMedia = m.kind == MessageKind.image ||
+    final isMedia =
+        m.kind == MessageKind.image ||
         m.kind == MessageKind.video ||
         m.kind == MessageKind.document ||
         m.kind == MessageKind.drawing ||
@@ -1433,9 +1402,24 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   static const _stickers = [
-    '😀', '😂', '😍', '🥳', '😎', '🤗',
-    '❤️', '🔥', '👍', '🙏', '🎉', '👋',
-    '💪', '🌸', '⭐', '🎈', '🐱', '🚀',
+    '😀',
+    '😂',
+    '😍',
+    '🥳',
+    '😎',
+    '🤗',
+    '❤️',
+    '🔥',
+    '👍',
+    '🙏',
+    '🎉',
+    '👋',
+    '💪',
+    '🌸',
+    '⭐',
+    '🎈',
+    '🐱',
+    '🚀',
   ];
 
   void _showStickerPicker() {
@@ -1458,10 +1442,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 _sendSticker(_stickers[i]);
               },
               child: Center(
-                child: Text(
-                  _stickers[i],
-                  style: const TextStyle(fontSize: 36),
-                ),
+                child: Text(_stickers[i], style: const TextStyle(fontSize: 36)),
               ),
             ),
           ),
@@ -1617,144 +1598,6 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Disappearing timer: presets + any custom duration (number +
-  /// unit). Messages are really deleted from this phone when the
-  /// timer runs out — counted from when the message was sent/received.
-  void _showDisappearing() async {
-    const options = <String, int>{
-      'Off': 0,
-      '5 seconds': 5,
-      '30 seconds': 30,
-      '1 minute': 60,
-      '5 minutes': 300,
-      '1 hour': 3600,
-      '8 hours': 8 * 3600,
-      '1 day': 86400,
-      '7 days': 7 * 86400,
-    };
-    final picked = await showDialog<int>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('Disappearing messages'),
-        children: [
-          ...options.entries.map(
-            (e) => SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, e.value),
-              child: Text(e.key),
-            ),
-          ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(ctx, -1),
-            child: const Text('Custom time…'),
-          ),
-        ],
-      ),
-    );
-    if (picked == null) return;
-    var secs = picked;
-    if (secs < 0) {
-      secs = await _pickCustomDuration() ?? -1;
-      if (secs < 0) return;
-    }
-    await _saveDisappearing(secs);
-    if (!mounted) return;
-    setState(() {
-      _disappearingSecs = secs;
-      _messages.add(
-        ChatMessage(
-          id: 'sys${_messages.length}',
-          chatId: widget.chat.id,
-          text: 'Disappearing time changed to $_disappearingLabel',
-          isMine: true,
-          time: DateTime.now(),
-          kind: MessageKind.system,
-        ),
-      );
-    });
-    _pruneDisappearing();
-    _persist();
-    showInfoSnack(
-      context,
-      'Messages disappear $_disappearingLabel after they are sent.',
-    );
-  }
-
-  /// Custom duration: any number + Seconds / Minutes / Hours / Days.
-  Future<int?> _pickCustomDuration() async {
-    final ctrl = TextEditingController();
-    var unit = 'Minutes';
-    const units = ['Seconds', 'Minutes', 'Hours', 'Days'];
-    final result = await showDialog<int>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Custom time'),
-        content: StatefulBuilder(
-          builder: (ctx, setDialogState) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: ctrl,
-                autofocus: true,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(hintText: 'e.g. 10'),
-              ),
-              const SizedBox(height: 12),
-              DropdownButton<String>(
-                value: unit,
-                isExpanded: true,
-                items: units
-                    .map((u) => DropdownMenuItem(value: u, child: Text(u)))
-                    .toList(),
-                onChanged: (v) => setDialogState(() => unit = v ?? 'Minutes'),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                children: [
-                  _quickChip(ctx, '1 second', 1),
-                  _quickChip(ctx, '1 minute', 60),
-                  _quickChip(ctx, '10 minutes', 600),
-                  _quickChip(ctx, '5 hours', 5 * 3600),
-                  _quickChip(ctx, '10 hours', 10 * 3600),
-                  _quickChip(ctx, '24 hours', 86400),
-                  _quickChip(ctx, '15 days', 15 * 86400),
-                  _quickChip(ctx, '30 days', 30 * 86400),
-                ],
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final n = int.tryParse(ctrl.text.trim());
-              if (n == null || n <= 0) {
-                Navigator.pop(ctx);
-                return;
-              }
-              final mult = switch (unit) {
-                'Seconds' => 1,
-                'Hours' => 3600,
-                'Days' => 86400,
-                _ => 60,
-              };
-              Navigator.pop(ctx, n * mult);
-            },
-            child: const Text('Set'),
-          ),
-        ],
-      ),
-    );
-    return result;
-  }
-
-  Widget _quickChip(BuildContext ctx, String label, int secs) =>
-      ActionChip(label: Text(label), onPressed: () => Navigator.pop(ctx, secs));
-
   String _formatSize(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
@@ -1849,28 +1692,9 @@ class _ChatScreenState extends State<ChatScreen> {
             tooltip: 'Video call',
             onPressed: () => _startCall(true),
           ),
-          PopupMenuButton<String>(
-            onSelected: (v) {
-              if (v == 'rename') _editDisplayName();
-              if (v == 'disappearing') _showDisappearing();
-              if (v == 'theme') _pickChatAccent();
-            },
-            itemBuilder: (_) => [
-              if (!_isNote && !_isGroup)
-                const PopupMenuItem(
-                  value: 'rename',
-                  child: Text('Rename display name'),
-                ),
-              const PopupMenuItem(
-                value: 'disappearing',
-                child: Text('Disappearing messages'),
-              ),
-              const PopupMenuItem(
-                value: 'theme',
-                child: Text('Chat accent colour'),
-              ),
-            ],
-          ),
+          // No 3-dot menu here any more (v1.1.14): Rename,
+          // Disappearing messages and Chat accent colour live on
+          // the person's Profile page instead. Call buttons stay.
         ],
       ),
       body: Column(
@@ -2108,9 +1932,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                     ),
                                 onRecordingChanged: (recording) {
                                   if (_voiceRecording != recording) {
-                                    setState(
-                                      () => _voiceRecording = recording,
-                                    );
+                                    setState(() => _voiceRecording = recording);
                                   }
                                 },
                               ),
@@ -2161,48 +1983,6 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  void _pickChatAccent() {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(
-              title: Text(
-                'Chat accent — only on this phone, only for this chat',
-              ),
-            ),
-            Wrap(
-              spacing: 8,
-              children: [
-                ChoiceChip(
-                  label: const Text('Global'),
-                  selected: _chatAccent == null,
-                  onSelected: (_) {
-                    setState(() => _chatAccent = null);
-                    Navigator.pop(ctx);
-                  },
-                ),
-                ...accentPresets.map(
-                  (a) => ChoiceChip(
-                    label: Text(a.name),
-                    selected: _chatAccent == a.color,
-                    onSelected: (_) {
-                      setState(() => _chatAccent = a.color);
-                      Navigator.pop(ctx);
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-          ],
-        ),
       ),
     );
   }
@@ -2760,10 +2540,7 @@ class _TypingBubbleState extends State<_TypingBubble>
                     child: Transform.translate(
                       offset: Offset(
                         0,
-                        -4 *
-                            math.sin(
-                              (_ctrl.value * 2 * math.pi) + (i * 2.1),
-                            ),
+                        -4 * math.sin((_ctrl.value * 2 * math.pi) + (i * 2.1)),
                       ),
                       child: Container(
                         width: 8,

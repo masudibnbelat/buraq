@@ -13,11 +13,11 @@ import '../widgets/responsive.dart';
 /// Screen Share + Camera Share from inside an inbox, WITHOUT a call.
 ///
 /// Real WebRTC (ShareService), video-only — NO audio track, NO mic
-/// permission, ever. The host gets a short-lived share link
-/// (room id + password, 1 hour); the link dies the moment sharing
-/// stops. The viewer pastes the link here (Join tab) and sees the
-/// live video. The host can also send the link straight into the
-/// chat so the other side can copy it from there.
+/// permission, ever. The host gets a share link (room id +
+/// password) that never expires on its own — it works until the
+/// host stops sharing. The viewer pastes the link here (Join tab)
+/// and sees the live video. The host can also send the link
+/// straight into the chat so the other side can copy it from there.
 ///
 /// Two tabs on one screen: Share (host — this phone shares) and Join
 /// (viewer — watch someone else's share). When opened with a room id
@@ -129,9 +129,11 @@ class _ShareScreenState extends State<ShareScreen> {
     if (!mounted) return;
     setState(() => _busy = false);
     if (session == null) {
-      setState(() => _error = _service.lastError.isEmpty
-          ? 'Could not start sharing. Try again.'
-          : _service.lastError);
+      setState(
+        () => _error = _service.lastError.isEmpty
+            ? 'Could not start sharing. Try again.'
+            : _service.lastError,
+      );
     }
   }
 
@@ -144,8 +146,10 @@ class _ShareScreenState extends State<ShareScreen> {
   Future<void> _joinFromLink() async {
     final parsed = ShareService.parseShareLink(_linkCtrl.text);
     if (parsed == null) {
-      setState(() => _error =
-          'That is not a share link. Paste the full link, starting with buraq://share/.');
+      setState(
+        () => _error =
+            'That is not a share link. Paste the full link, starting with buraq://share/.',
+      );
       return;
     }
     // host may be unknown (link from a stranger): the server
@@ -163,9 +167,11 @@ class _ShareScreenState extends State<ShareScreen> {
     if (!mounted) return;
     setState(() => _busy = false);
     if (!ok) {
-      setState(() => _error = _service.lastError.isEmpty
-          ? 'Could not join. The link may have expired or been stopped.'
-          : _service.lastError);
+      setState(
+        () => _error = _service.lastError.isEmpty
+            ? 'Could not join. The link may have expired or been stopped.'
+            : _service.lastError,
+      );
     }
   }
 
@@ -180,11 +186,11 @@ class _ShareScreenState extends State<ShareScreen> {
     final session = _service.session;
     final peer = widget.peerUsername;
     if (session == null || peer == null) return;
-    final kindLabel =
-        widget.kind == ShareKind.screen ? 'screen' : 'camera';
+    final kindLabel = widget.kind == ShareKind.screen ? 'screen' : 'camera';
     ChatService.instance.send(
       toUsername: peer,
-      text: 'Sharing my $kindLabel with you (live video, no audio): '
+      text:
+          'Sharing my $kindLabel with you (live video, no audio): '
           '${session.link}\nOpen it from the chat menu: '
           'Screen / Camera Share → Join, then paste the link.',
     );
@@ -198,9 +204,7 @@ class _ShareScreenState extends State<ShareScreen> {
     final scheme = Theme.of(context).colorScheme;
     final isScreen = widget.kind == ShareKind.screen;
     return Scaffold(
-      appBar: AppBar(
-        title: Text(isScreen ? 'Screen Share' : 'Camera Share'),
-      ),
+      appBar: AppBar(title: Text(isScreen ? 'Screen Share' : 'Camera Share')),
       body: ResponsiveCenter(
         maxWidth: 600,
         child: SingleChildScrollView(
@@ -225,9 +229,9 @@ class _ShareScreenState extends State<ShareScreen> {
                 onSelectionChanged: _live || _starting
                     ? null
                     : (v) => setState(() {
-                          _joinMode = v.first;
-                          _error = null;
-                        }),
+                        _joinMode = v.first;
+                        _error = null;
+                      }),
               ),
               const SizedBox(height: 16),
               _videoBox(scheme, isScreen),
@@ -259,43 +263,19 @@ class _ShareScreenState extends State<ShareScreen> {
                       _isViewer
                           ? 'Watching ${widget.chatName} · $_elapsedLabel'
                           : widget.peerUsername == null
-                              ? 'Sharing to anyone with the link · $_elapsedLabel'
-                              : 'Sharing to ${widget.chatName} · $_elapsedLabel',
+                          ? 'Sharing to anyone with the link · $_elapsedLabel'
+                          : 'Sharing to ${widget.chatName} · $_elapsedLabel',
                       style: const TextStyle(fontWeight: FontWeight.w600),
                     ),
                   ],
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  'A live indicator stays visible while sharing — sharing is never hidden.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 12),
                 ),
               ],
               if (!_isViewer) ...[
                 const SizedBox(height: 12),
                 Text(
-                  widget.peerUsername == null
-                      ? (isScreen
-                          ? 'Sharing your screen — anyone with the link can watch. No call, no mic, no camera. Only your screen.'
-                          : 'Sharing your camera — anyone with the link can watch. Video only. No microphone: no audio is sent at all.')
-                      : (isScreen
-                          ? 'Sharing your screen with ${widget.chatName} — no call, no mic, no camera. Only your screen.'
-                          : 'Sharing your camera with ${widget.chatName} — video only. No microphone: no audio is sent at all.'),
+                  'Live · anyone with the link can watch.',
+                  textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 12),
-                Card(
-                  color: Colors.orange.shade50,
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      isScreen
-                          ? 'Privacy warning: everything on your screen will be visible — notifications, other chats, photos, even OTP codes. Turn on Do Not Disturb and close private apps first. The other side can take a screenshot — no app can stop that.'
-                          : 'Privacy warning: everything in front of your camera will be visible. The other side can take a screenshot or record with another phone — no app can stop that.',
-                      style: const TextStyle(color: Colors.black87),
-                    ),
-                  ),
                 ),
                 if (!isScreen) ...[
                   const SizedBox(height: 12),
@@ -310,8 +290,7 @@ class _ShareScreenState extends State<ShareScreen> {
                       ),
                       ActionChip(
                         label: const Text('Switch camera'),
-                        onPressed:
-                            _live ? () => _service.switchCamera() : null,
+                        onPressed: _live ? () => _service.switchCamera() : null,
                       ),
                     ],
                   ),
@@ -320,8 +299,7 @@ class _ShareScreenState extends State<ShareScreen> {
               if (_isViewer) ...[
                 const SizedBox(height: 12),
                 const Text(
-                  'Paste the share link the other person sent you. '
-                  'Video only — no audio is sent at all.',
+                  'Paste a share link to watch.',
                   style: TextStyle(fontSize: 14),
                 ),
                 const SizedBox(height: 12),
@@ -336,10 +314,7 @@ class _ShareScreenState extends State<ShareScreen> {
               ],
               if (_error != null) ...[
                 const SizedBox(height: 12),
-                Text(
-                  _error!,
-                  style: TextStyle(color: scheme.error),
-                ),
+                Text(_error!, style: TextStyle(color: scheme.error)),
               ],
               const SizedBox(height: 20),
               if (!_live && !_starting) ...[
@@ -354,7 +329,9 @@ class _ShareScreenState extends State<ShareScreen> {
                     onPressed: _busy ? null : _startSharing,
                     icon: const Icon(Icons.play_arrow),
                     label: Text(
-                      isScreen ? 'Start screen sharing' : 'Start camera sharing',
+                      isScreen
+                          ? 'Start screen sharing'
+                          : 'Start camera sharing',
                     ),
                   ),
                 if (_busy) ...[
@@ -375,7 +352,7 @@ class _ShareScreenState extends State<ShareScreen> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           const Text(
-                            'Share link — valid for 1 hour, dies when you stop.',
+                            'Share link — works until you stop sharing.',
                             style: TextStyle(fontWeight: FontWeight.w600),
                           ),
                           const SizedBox(height: 8),
@@ -461,10 +438,8 @@ class _ShareScreenState extends State<ShareScreen> {
   Widget _videoBox(ColorScheme scheme, bool isScreen) {
     // Only build a video view once its renderer is initialised —
     // an uninitialised renderer in RTCVideoView closed the app.
-    final showLocal =
-        _live && !_isViewer && _service.renderersReady;
-    final showRemote =
-        _live && _isViewer && _service.renderersReady;
+    final showLocal = _live && !_isViewer && _service.renderersReady;
+    final showRemote = _live && _isViewer && _service.renderersReady;
     return Container(
       height: 220,
       decoration: BoxDecoration(
@@ -478,29 +453,27 @@ class _ShareScreenState extends State<ShareScreen> {
               mirror: widget.kind == ShareKind.camera,
             )
           : showRemote
-              ? RTCVideoView(_service.remoteRenderer)
-              : Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        isScreen
-                            ? Icons.desktop_windows
-                            : Icons.videocam,
-                        size: 48,
-                        color: Colors.white54,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _isViewer
-                            ? 'No live video yet — join a share below.'
-                            : 'Preview appears here once sharing starts.',
-                        style: const TextStyle(color: Colors.white54),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
+          ? RTCVideoView(_service.remoteRenderer)
+          : Center(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    isScreen ? Icons.desktop_windows : Icons.videocam,
+                    size: 48,
+                    color: Colors.white54,
                   ),
-                ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _isViewer
+                        ? 'No live video yet — join a share below.'
+                        : 'Preview appears here once sharing starts.',
+                    style: const TextStyle(color: Colors.white54),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              ),
+            ),
     );
   }
 }

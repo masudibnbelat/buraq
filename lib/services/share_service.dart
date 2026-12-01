@@ -61,7 +61,7 @@ class ShareException implements Exception {
 ///
 /// Flow (viewer-initiated, so the host never offers into the void):
 ///  1. Host creates a server session (POST /share/create) — the
-///     server mints a room id + password, valid 1 hour, and records
+///     server mints a room id + password, valid until the host stops,
 ///     WHO may join (the chat peer). The host also sends a
 ///     `share-invite` signal so the peer's app can show a banner.
 ///  2. Viewer opens the link (or pastes it) and calls POST
@@ -112,8 +112,9 @@ class ShareService {
   /// Parses a pasted link. Returns (roomId, password), or null when
   /// the text is not a share link.
   static (String, String)? parseShareLink(String text) {
-    final m = RegExp(r'buraq://share/([A-Za-z0-9\-_]+)\?pwd=([A-Za-z0-9]+)')
-        .firstMatch(text.trim());
+    final m = RegExp(
+      r'buraq://share/([A-Za-z0-9\-_]+)\?pwd=([A-Za-z0-9]+)',
+    ).firstMatch(text.trim());
     if (m == null) return null;
     return (m.group(1)!, m.group(2)!);
   }
@@ -186,7 +187,7 @@ class ShareService {
   /// share-invite signal and only they can join. With it null
   /// (inbox 3-dot menu): LINK MODE — the server creates an open
   /// session (viewer "*") and ANYONE with the link can join, no
-  /// chat needed. The link still dies on stop / after 1 hour.
+  /// chat needed. The link dies on stop — it has no time expiry.
   /// Returns the session (room + password + link) on success, null
   /// when the server session or the media capture failed.
   ///
@@ -200,8 +201,7 @@ class ShareService {
     required String peerDisplayName,
     required ShareKind kind,
   }) async {
-    if (state.value == ShareState.live ||
-        state.value == ShareState.starting) {
+    if (state.value == ShareState.live || state.value == ShareState.starting) {
       return null;
     }
     ensureListening();
@@ -286,8 +286,7 @@ class ShareService {
     required String password,
     String hostUsername = '',
   }) async {
-    if (state.value == ShareState.live ||
-        state.value == ShareState.starting) {
+    if (state.value == ShareState.live || state.value == ShareState.starting) {
       return false;
     }
     ensureListening();
@@ -455,7 +454,8 @@ class ShareService {
     };
     _pc!.onConnectionState = (state) {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        lastError = 'Connection failed. Check your connection and '
+        lastError =
+            'Connection failed. Check your connection and '
             'try again.';
         this.state.value = ShareState.error;
         unawaited(stopShare());

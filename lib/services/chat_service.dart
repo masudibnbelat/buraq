@@ -178,6 +178,15 @@ class ChatService {
 
   bool get isConnected => connected.value;
 
+  /// Id of the chat currently open on screen ('live-<username>' for
+  /// 1-1, 'group-<id>' for groups), or null when no chat is open.
+  /// ChatScreen sets this in initState and clears it in dispose.
+  /// Home reads it to decide whether an incoming message deserves a
+  /// notification: a message for the chat the user is already
+  /// looking at never buzzes; every other chat does — foreground
+  /// or background.
+  static String? currentOpenChatId;
+
   /// Envelope ids already delivered to listeners in this session.
   /// The server dedups on `client_msg_id` too, but a reconnect can
   /// still re-deliver a stored envelope — this stops a double bubble.
@@ -275,21 +284,23 @@ class ChatService {
         _onSocketLost(gen);
       }
     });
-    channel.ready.then((_) {
-      // A newer socket may already have replaced this one.
-      if (gen != _socketGeneration || _channel != channel) return;
-      _connecting = false;
-      connected.value = true;
-      _reconnectAttempt = 0;
-      _lastFrameAt = DateTime.now();
-      _startPing();
-      // Flush anything queued while offline, in order.
-      unawaited(flushOutbox());
-    }).catchError((_) {
-      if (gen != _socketGeneration) return;
-      _connecting = false;
-      _onSocketLost(gen);
-    });
+    channel.ready
+        .then((_) {
+          // A newer socket may already have replaced this one.
+          if (gen != _socketGeneration || _channel != channel) return;
+          _connecting = false;
+          connected.value = true;
+          _reconnectAttempt = 0;
+          _lastFrameAt = DateTime.now();
+          _startPing();
+          // Flush anything queued while offline, in order.
+          unawaited(flushOutbox());
+        })
+        .catchError((_) {
+          if (gen != _socketGeneration) return;
+          _connecting = false;
+          _onSocketLost(gen);
+        });
   }
 
   /// The socket died (error, close, or failed handshake). Tear it
@@ -311,15 +322,12 @@ class ChatService {
         : _backoffSecs.last;
     // Small jitter so two phones never retry in lock-step.
     final jitterMs = Random().nextInt(1000);
-    _reconnectTimer = Timer(
-      Duration(milliseconds: step * 1000 + jitterMs),
-      () {
-        _reconnectTimer = null;
-        if (_manualDisconnect || _token == null) return;
-        _reconnectAttempt++;
-        _openSocket();
-      },
-    );
+    _reconnectTimer = Timer(Duration(milliseconds: step * 1000 + jitterMs), () {
+      _reconnectTimer = null;
+      if (_manualDisconnect || _token == null) return;
+      _reconnectAttempt++;
+      _openSocket();
+    });
   }
 
   /// 25s heartbeat: a ping keeps idle sockets (and Render's proxy)
@@ -334,8 +342,7 @@ class ChatService {
         return;
       }
       final last = _lastFrameAt;
-      if (last != null &&
-          DateTime.now().difference(last).inSeconds >= 60) {
+      if (last != null && DateTime.now().difference(last).inSeconds >= 60) {
         // Silent for 60s: force a reconnect.
         _tearDownSocket();
         _scheduleReconnect();
@@ -384,8 +391,20 @@ class ChatService {
   }) {
     final id = clientMsgId ?? newClientMsgId();
     if (_channel == null || !connected.value) {
-      unawaited(_enqueue(id, toUsername, text, kind, mediaId, mediaKind,
-          fileName, viewOnce, waveform, chatId));
+      unawaited(
+        _enqueue(
+          id,
+          toUsername,
+          text,
+          kind,
+          mediaId,
+          mediaKind,
+          fileName,
+          viewOnce,
+          waveform,
+          chatId,
+        ),
+      );
       return id;
     }
     try {
@@ -403,8 +422,20 @@ class ChatService {
     } catch (_) {
       // The socket died between the check and the write — queue it
       // instead of losing it. The reconnect flush sends it.
-      unawaited(_enqueue(id, toUsername, text, kind, mediaId, mediaKind,
-          fileName, viewOnce, waveform, chatId));
+      unawaited(
+        _enqueue(
+          id,
+          toUsername,
+          text,
+          kind,
+          mediaId,
+          mediaKind,
+          fileName,
+          viewOnce,
+          waveform,
+          chatId,
+        ),
+      );
     }
     return id;
   }
@@ -734,7 +765,17 @@ class ChatService {
           const [],
         );
       } catch (_) {
-        return ('', 'message', envelope, null, null, null, null, false, const []);
+        return (
+          '',
+          'message',
+          envelope,
+          null,
+          null,
+          null,
+          null,
+          false,
+          const [],
+        );
       }
     }
   }

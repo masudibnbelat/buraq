@@ -55,6 +55,23 @@ class NotificationService {
 
   bool _ready = false;
 
+  /// Make sure the plugin is initialised before showing anything.
+  /// init() used to run unawaited from main(), so an early message
+  /// or call could hit showMessage/showIncomingCall while _ready
+  /// was still false and be silently dropped. Retry briefly
+  /// (up to ~2s) instead of returning silently.
+  Future<bool> _ensureReady() async {
+    for (var i = 0; i < 4; i++) {
+      if (_ready) return true;
+      try {
+        await init();
+      } catch (_) {}
+      if (_ready) return true;
+      await Future.delayed(const Duration(milliseconds: 500));
+    }
+    return _ready;
+  }
+
   /// True while the app is in the foreground. main.dart sets this
   /// from didChangeAppLifecycleState (see the coordinator patch in
   /// the Phase 1 report). Home only shows a message notification
@@ -166,7 +183,7 @@ class NotificationService {
     required String preview,
     required String chatId,
   }) async {
-    if (!_ready) return;
+    if (!await _ensureReady()) return;
     try {
       await _plugin.show(
         id: messageIdForChat(chatId),
@@ -186,7 +203,7 @@ class NotificationService {
     required String callerUsername,
     required bool isVideo,
   }) async {
-    if (!_ready) return;
+    if (!await _ensureReady()) return;
     try {
       await _plugin.show(
         id: _callNotificationId,
@@ -212,9 +229,7 @@ class NotificationService {
     if (!_ready) return;
     try {
       await _plugin.cancel(
-        id: chatId == null
-            ? _messageNotificationId
-            : messageIdForChat(chatId),
+        id: chatId == null ? _messageNotificationId : messageIdForChat(chatId),
       );
     } catch (_) {}
   }

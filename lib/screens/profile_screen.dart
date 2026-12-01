@@ -5,6 +5,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import '../theme/app_theme.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/call_service.dart';
@@ -50,6 +51,31 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// Visitor-only local rename (same prefs key as the chat 3-dot
   /// menu's rename). Null = no local rename: the server name shows.
   String? _localDisplayName;
+
+  /// Chat settings moved here from the chat 3-dot menu (v1.1.14):
+  /// disappearing time (seconds, 0 = Off) and accent colour for
+  /// this person's chat. Same prefs keys the chat screen uses, so
+  /// a change here takes effect the next time the chat opens.
+  int _disappearingSecs = 0;
+  Color? _chatAccent;
+
+  String get _chatId => 'live-$_username';
+
+  String get _disappearingLabel {
+    if (_disappearingSecs <= 0) return 'Off';
+    final secs = _disappearingSecs;
+    if (secs < 60) return '$secs second${secs == 1 ? '' : 's'}';
+    if (secs < 3600) {
+      final m = secs ~/ 60;
+      return '$m minute${m == 1 ? '' : 's'}';
+    }
+    if (secs < 86400) {
+      final h = secs ~/ 3600;
+      return '$h hour${h == 1 ? '' : 's'}';
+    }
+    final d = secs ~/ 86400;
+    return '$d day${d == 1 ? '' : 's'}';
+  }
 
   /// True when the server says this user has a profile photo.
   /// The photo URL is only used then — otherwise the initial
@@ -122,9 +148,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Future<void> _loadVisitorProfile() async {
     setState(() => _loading = true);
+    final prefs = await SharedPreferences.getInstance();
+    final secs = prefs.getInt('chat_disappearing_secs_$_chatId') ?? 0;
+    final accent = prefs.getInt('chat_accent_$_chatId');
+    if (mounted) {
+      setState(() {
+        _disappearingSecs = secs;
+        if (accent != null) _chatAccent = Color(accent);
+      });
+    }
     // A local rename (from the chat menu or this screen) wins over
     // the server name — same rule as the chat header.
-    final prefs = await SharedPreferences.getInstance();
     final local = prefs.getString(
       '${ChatScreen.displayNameKeyPrefix}$_username',
     );
@@ -353,6 +387,180 @@ class _ProfileScreenState extends State<ProfileScreen> {
       await prefs.setString(key, result);
       setState(() => _localDisplayName = result);
     }
+  }
+
+  /// Disappearing messages for this person's chat: presets +
+  /// any custom duration. Messages are really deleted from this
+  /// phone when the timer runs out (the chat screen prunes them).
+  Future<void> _showDisappearing() async {
+    const options = <String, int>{
+      'Off': 0,
+      '5 seconds': 5,
+      '30 seconds': 30,
+      '1 minute': 60,
+      '5 minutes': 300,
+      '1 hour': 3600,
+      '8 hours': 8 * 3600,
+      '1 day': 86400,
+      '7 days': 7 * 86400,
+    };
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Disappearing messages'),
+        children: [
+          ...options.entries.map(
+            (e) => SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, e.value),
+              child: Text(e.key),
+            ),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, -1),
+            child: const Text('Custom time…'),
+          ),
+        ],
+      ),
+    );
+    if (picked == null) return;
+    var secs = picked;
+    if (secs < 0) {
+      secs = await _pickCustomDuration() ?? -1;
+      if (secs < 0) return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('chat_disappearing_secs_$_chatId', secs);
+    if (!mounted) return;
+    setState(() => _disappearingSecs = secs);
+    showInfoSnack(
+      context,
+      'Messages disappear $_disappearingLabel after they are sent.',
+    );
+  }
+
+  /// Custom duration: any number + Seconds / Minutes / Hours / Days.
+  Future<int?> _pickCustomDuration() async {
+    final ctrl = TextEditingController();
+    var unit = 'Minutes';
+    const units = ['Seconds', 'Minutes', 'Hours', 'Days'];
+    final result = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Custom time'),
+        content: StatefulBuilder(
+          builder: (ctx, setDialogState) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: ctrl,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(hintText: 'e.g. 10'),
+              ),
+              const SizedBox(height: 12),
+              DropdownButton<String>(
+                value: unit,
+                isExpanded: true,
+                items: units
+                    .map((u) => DropdownMenuItem(value: u, child: Text(u)))
+                    .toList(),
+                onChanged: (v) => setDialogState(() => unit = v ?? 'Minutes'),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                children: [
+                  _quickChip(ctx, '1 second', 1),
+                  _quickChip(ctx, '1 minute', 60),
+                  _quickChip(ctx, '10 minutes', 600),
+                  _quickChip(ctx, '5 hours', 5 * 3600),
+                  _quickChip(ctx, '10 hours', 10 * 3600),
+                  _quickChip(ctx, '24 hours', 86400),
+                  _quickChip(ctx, '15 days', 15 * 86400),
+                  _quickChip(ctx, '30 days', 30 * 86400),
+                ],
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final n = int.tryParse(ctrl.text.trim());
+              if (n == null || n <= 0) {
+                Navigator.pop(ctx);
+                return;
+              }
+              final mult = switch (unit) {
+                'Seconds' => 1,
+                'Hours' => 3600,
+                'Days' => 86400,
+                _ => 60,
+              };
+              Navigator.pop(ctx, n * mult);
+            },
+            child: const Text('Set'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    return result;
+  }
+
+  Widget _quickChip(BuildContext ctx, String label, int secs) =>
+      ActionChip(label: Text(label), onPressed: () => Navigator.pop(ctx, secs));
+
+  /// Chat accent colour for this person's chat — same presets the
+  /// chat menu had, saved under the same key the chat reads.
+  void _pickChatAccent() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                'Chat accent — only on this phone, only for this chat',
+              ),
+            ),
+            Wrap(
+              spacing: 8,
+              children: [
+                ChoiceChip(
+                  label: const Text('Global'),
+                  selected: _chatAccent == null,
+                  onSelected: (_) async {
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.remove('chat_accent_$_chatId');
+                    if (mounted) setState(() => _chatAccent = null);
+                    if (ctx.mounted) Navigator.pop(ctx);
+                  },
+                ),
+                ...accentPresets.map(
+                  (a) => ChoiceChip(
+                    label: Text(a.name),
+                    selected: _chatAccent == a.color,
+                    onSelected: (_) async {
+                      final prefs = await SharedPreferences.getInstance();
+                      await prefs.setInt('chat_accent_$_chatId', a.color.value);
+                      if (mounted) setState(() => _chatAccent = a.color);
+                      if (ctx.mounted) Navigator.pop(ctx);
+                    },
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+          ],
+        ),
+      ),
+    );
   }
 
   void _openChat() {
@@ -606,6 +814,46 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ],
               ),
             ),
+            // Chat settings (v1.1.14): the three actions that used
+            // to live in the chat 3-dot menu — now here, on the
+            // person's profile, where the user asked for them.
+            if (!_isMine) ...[
+              const SectionTitle('Chat'),
+              ListTile(
+                leading: const Icon(Icons.edit_outlined),
+                title: const Text('Rename display name'),
+                subtitle: Text(
+                  _localDisplayName ?? _shownName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                onTap: _editLocalDisplayName,
+              ),
+              ListTile(
+                leading: const Icon(Icons.timer_outlined),
+                title: const Text('Disappearing messages'),
+                subtitle: Text(_disappearingLabel),
+                onTap: _showDisappearing,
+              ),
+              ListTile(
+                leading: const Icon(Icons.palette_outlined),
+                title: const Text('Chat accent colour'),
+                subtitle: Text(
+                  _chatAccent == null
+                      ? 'Global'
+                      : accentPresets
+                            .firstWhere(
+                              (a) => a.color == _chatAccent,
+                              orElse: () => accentPresets.first,
+                            )
+                            .name,
+                ),
+                trailing: _chatAccent == null
+                    ? null
+                    : CircleAvatar(radius: 10, backgroundColor: _chatAccent),
+                onTap: _pickChatAccent,
+              ),
+            ],
             if (_isMine) ...[
               const SectionTitle('Name'),
               Row(

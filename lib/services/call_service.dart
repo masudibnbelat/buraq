@@ -88,6 +88,32 @@ class CallService {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
   Map<String, dynamic>? _pendingOffer;
+
+  /// ICE candidates that arrived before the remote description was
+  /// set (very common: candidates trickle in while the offer/answer
+  /// is still being processed). The old code called addCandidate
+  /// straight away, it threw, and the candidate was silently lost
+  /// — often the one candidate that would have connected the call.
+  final List<Map<String, dynamic>> _pendingIce = [];
+  bool _remoteDescriptionSet = false;
+
+  Future<void> _flushPendingIce() async {
+    if (_pc == null || _pendingIce.isEmpty) return;
+    final queued = List<Map<String, dynamic>>.of(_pendingIce);
+    _pendingIce.clear();
+    for (final c in queued) {
+      try {
+        await _pc!.addCandidate(
+          RTCIceCandidate(
+            c['candidate'] as String?,
+            c['sdpMid'] as String?,
+            c['sdpMLineIndex'] as int?,
+          ),
+        );
+      } catch (_) {}
+    }
+  }
+
   StreamSubscription<Map<String, dynamic>>? _signalSub;
   Timer? _noAnswerTimer;
   Timer? _elapsedTimer;
@@ -95,6 +121,15 @@ class CallService {
   bool _renderersReady = false;
 
   String get _myUsername => AuthService.instance.username ?? '';
+
+  /// True once the video renderers are initialised (CallScreen
+  /// must not build an RTCVideoView before this).
+  bool get renderersReady => _renderersReady;
+
+  /// True when a local camera track exists (video calls) — the
+  /// self-preview can be shown.
+  bool get hasLocalVideo =>
+      _localStream != null && _localStream!.getVideoTracks().isNotEmpty;
 
   /// Start listening for incoming calls. Called by Home at login and
   /// by startCall; safe to call twice.
@@ -167,6 +202,21 @@ class CallService {
         'sdp': answer.toMap(),
         'from': _myUsername,
       });
+      // ANSWERED (v1.1.14): the old code never changed `status` here,
+      // so it stayed `incoming` until the 30s no-answer timer fired
+      // and ended the call — the accept button looked dead and the
+      // screen went black. Now the call moves to `calling`
+      // (connecting) at once, so CallScreen shows progress, and the
+      // no-answer timer becomes a connecting timeout instead.
+      _remoteDescriptionSet = true;
+      await _flushPendingIce();
+      status.value = CallStatus.calling;
+      _noAnswerTimer?.cancel();
+      _noAnswerTimer = Timer(_noAnswerTimeout, () {
+        if (status.value == CallStatus.calling) {
+          _endLocally('No answer');
+        }
+      });
       return true;
     } catch (_) {
       lastError = 'Could not answer the call. Check mic/camera permission.';
@@ -232,6 +282,8 @@ class CallService {
   void _resetState() {
     _autoResetTimer?.cancel();
     _autoResetTimer = null;
+    _pendingIce.clear();
+    _remoteDescriptionSet = false;
     status.value = CallStatus.idle;
     peerUsername = '';
     peerDisplayName = '';
@@ -318,7 +370,19 @@ class CallService {
   Future<void> _onSignal(Map<String, dynamic> frame) async {
     final payload = frame['payload'] as Map<String, dynamic>;
     final kind = payload['kind'] as String? ?? '';
-    final from = payload['from'] as String? ?? '';
+    // WHO is calling? The server's signal frame carries
+    // `from` = the sender's user id (a UUID) — answering to that
+    // UUID never reaches anyone, because the server resolves `to`
+    // by username. The sender's username is inside the payload
+    // ('from': my username, sent by startCall) and, on the new
+    // server, in the frame's `from_username` field. Prefer the
+    // username; fall back to the raw frame value only as a last
+    // resort (an old server).
+    final from = (payload['from'] as String?)?.isNotEmpty == true
+        ? payload['from'] as String
+        : (frame['from_username'] as String?)?.isNotEmpty == true
+        ? frame['from_username'] as String
+        : frame['from'] as String? ?? '';
     switch (kind) {
       case 'offer':
         // Busy in another call — politely decline.
@@ -366,10 +430,18 @@ class CallService {
           await _pc!.setRemoteDescription(
             RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
           );
+          _remoteDescriptionSet = true;
+          await _flushPendingIce();
         } catch (_) {}
       case 'ice':
         final candidate = payload['candidate'] as Map<String, dynamic>?;
         if (candidate == null || _pc == null) return;
+        // Remote description not set yet: queue it instead of
+        // dropping it (addCandidate throws before setRemoteDescription).
+        if (!_remoteDescriptionSet) {
+          _pendingIce.add(candidate);
+          return;
+        }
         try {
           await _pc!.addCandidate(
             RTCIceCandidate(
@@ -411,6 +483,8 @@ class CallService {
 
   Future<void> _cleanup() async {
     _noAnswerTimer?.cancel();
+    _pendingIce.clear();
+    _remoteDescriptionSet = false;
     _elapsedTimer?.cancel();
     _autoResetTimer?.cancel();
     _autoResetTimer = null;
