@@ -24,7 +24,7 @@ final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 // display name "Buraq", package com.example.signalclone.
 // See README.md.
 //
-// Live API: https://buraq-server-dbik.onrender.com (see
+// Live API: https://buraq-server-mnj7.onrender.com (see
 // lib/config/api_config.dart). Login state is the real server token
 // (shared_preferences).
 //

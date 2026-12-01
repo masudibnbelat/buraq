@@ -9,10 +9,10 @@ only, as in the plan.
 Base URL (single place to change it): `lib/config/api_config.dart`
 
 ```dart
-static const String baseUrl = 'https://buraq-server-dbik.onrender.com';
+static const String baseUrl = 'https://buraq-server-mnj7.onrender.com';
 ```
 
-Live server: Axum (Rust) on Render free tier. WebSocket: `wss://buraq-server-dbik.onrender.com/ws?token=...`
+Live server: Axum (Rust) on Render free tier. WebSocket: `wss://buraq-server-mnj7.onrender.com/ws?token=...`
 
 **Render sleep warning:** Render free sleeps after ~15 min idle. The
 first request after a sleep can take ~50 s to wake the server. The app
@@ -94,7 +94,7 @@ flutter test                        # (no tests yet in this frontend build)
 
 Requirements: Flutter SDK 3.22+ (Dart 3.4+), Android SDK for the APK,
 Chrome for the web build. The live server is already deployed at
-https://buraq-server-dbik.onrender.com — no server to run locally.
+https://buraq-server-mnj7.onrender.com — no server to run locally.
 For local testing, run the Axum server (`cargo run` in
 signal-axum-server) and point `lib/config/api_config.dart` at it.
 

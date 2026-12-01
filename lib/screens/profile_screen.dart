@@ -100,8 +100,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// parse the username after `buraq://user/` (see
   /// `parseBuraqUserLink` in qr_view_screen.dart), then confirm the
   /// account exists via GET /users/:username/profile and open their
-  /// ProfileScreen. The old payload was
-  /// `https://buraq-server-dbik.onrender.com/invite/<username>` —
+  /// ProfileScreen. The old payload was an
+  /// `https://<server>/invite/<username>` URL —
   /// NOT resolvable: the server has no /invite route (it 404s), so
   /// a scanned QR led nowhere. Do not put the https invite URL back
   /// until a real web /invite/<username> page exists.
