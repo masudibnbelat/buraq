@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/models.dart';
 import '../services/api_client.dart';
@@ -224,26 +225,15 @@ class _AuthScreenState extends State<AuthScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SizedBox(height: Responsive.hPct(context, 0.02)),
+        // Real app logo (v1.1.16 asset, v1.1.22): the black-'b'
+        // launcher icon — no drawn 'b' text any more.
         Center(
-          child: Container(
-            width: 72,
-            height: 72,
-            decoration: const BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xFF6191F3), Color(0xFF2C6BED)],
-              ),
-            ),
-            alignment: Alignment.center,
-            child: const Text(
-              'b',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 38,
-                fontWeight: FontWeight.w800,
-              ),
+          child: ClipOval(
+            child: Image.asset(
+              'assets/app_logo.png',
+              width: 72,
+              height: 72,
+              fit: BoxFit.cover,
             ),
           ),
         ),
@@ -302,6 +292,11 @@ class _AuthScreenState extends State<AuthScreen> {
         TextField(
           controller: _passCtrl,
           obscureText: _obscure,
+          // Numbers only (v1.1.22): the password is digits only, so
+          // the number keyboard opens instead of the full one. The
+          // form is shared by login AND register, so both get it.
+          keyboardType: TextInputType.number,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
           decoration: _fieldDecoration(
             label: 'Password',
             icon: Icons.lock_rounded,

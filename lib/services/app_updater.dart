@@ -107,6 +107,15 @@ class AppUpdater {
   /// the Update screen shows "No update published yet" for this.
   bool lastCheckNoRelease = false;
 
+  /// Latest release version the last check actually SAW (v1.1.22),
+  /// even when it is NOT newer than the installed one. The old
+  /// code returned null for "up to date" without exposing the tag,
+  /// so the sheet showed Latest "—" while claiming up-to-date.
+  /// Set whenever a tag is resolved; cleared at the start of a
+  /// check. Null means the latest version is genuinely unknown
+  /// (check failed or no release) — never claim up-to-date then.
+  String? lastKnownLatestVersion;
+
   /// Installed version, e.g. 1.0.4 (from pubspec.yaml, no +build).
   Future<String> currentVersion() async {
     _currentVersion ??= (await PackageInfo.fromPlatform()).version;
@@ -120,12 +129,14 @@ class AppUpdater {
   Future<UpdateInfo?> checkForUpdate() async {
     lastCheckError = null;
     lastCheckNoRelease = false;
+    lastKnownLatestVersion = null;
     try {
       final current = await currentVersion();
       // Quota-free path first: the /releases/latest redirect.
       final tag = await _latestTagViaRedirect();
       if (tag != null && tag.isNotEmpty) {
         final version = tag.startsWith('v') ? tag.substring(1) : tag;
+        lastKnownLatestVersion = version;
         if (!_isNewer(version, current)) return null;
         // A newer tag exists — resolve the real asset for this
         // phone from the tag endpoint (one API call, only now that
@@ -298,6 +309,7 @@ class AppUpdater {
     }
     final tag = (data['tag_name'] as String? ?? '').trim();
     final version = tag.startsWith('v') ? tag.substring(1) : tag;
+    if (version.isNotEmpty) lastKnownLatestVersion = version;
     if (version.isEmpty || !_isNewer(version, current)) return null;
     final asset = _pickApkAsset(
       (data['assets'] as List? ?? []).cast<Map<String, dynamic>>(),

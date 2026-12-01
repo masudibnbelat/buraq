@@ -4,22 +4,23 @@ import '../services/app_updater.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 
-/// In-app update as a SMALL MODAL, not a full page: the "Check for
-/// updates" card in Settings and the "Update available" dialog on
-/// Home both open this sheet, and the check + download happen
-/// right inside it.
+/// In-app update as a SMALL MODAL, not a full page: the About
+/// card in Settings and the "Update available" dialog on Home
+/// both open this sheet, and the check + download happen right
+/// inside it.
 ///
-/// Design (v1.1.19): simple, modern, centred — a big update-arrow
-/// hero (the user's own SVG artwork, drawn with [_UpdateArrowPainter]
-/// so no extra package is needed), two clean version cards, one
-/// status line, one primary action. The arrow is the spinner: it
-/// rotates while checking, a check badge pops in when up to date,
-/// and the update + Download button fade/slide in when a new
-/// version is found.
+/// Design (v1.1.22): slim on purpose — NO icon, NO title, NO
+/// descriptions. Just one short status line, the Installed /
+/// Latest version cards, and the action (Download / Install when
+/// an update exists, "Check again" otherwise). The sheet is small
+/// and content-sized.
 ///
 /// States (kept honest, never a lie):
 /// * an update exists → version cards + Download / Install.
-/// * up to date → calm "You are up to date."
+/// * up to date → green "You are up to date." — only when the
+///   latest version was actually fetched and compared (see
+///   [AppUpdater.lastKnownLatestVersion]); a failed check never
+///   claims up-to-date, it says "Couldn't check for updates."
 /// * NO release published on GitHub yet (404) → "No update
 ///   published yet" in a neutral tone — NOT a red error. Until a
 ///   release (tag + APK) is published in the public repo, there is
@@ -53,8 +54,10 @@ Future<void> showUpdateSheet(BuildContext context, {UpdateInfo? knownUpdate}) {
 ///
 /// The path is drawn scaled into whatever square [size] the painter
 /// gets, filled with [color] (the theme blue at the call site).
-class _UpdateArrowPainter extends CustomPainter {
-  const _UpdateArrowPainter(this.color);
+/// Public (v1.1.22) so the Settings About card can reuse the same
+/// artwork in its round icon.
+class UpdateArrowPainter extends CustomPainter {
+  const UpdateArrowPainter(this.color);
 
   final Color color;
 
@@ -84,7 +87,7 @@ class _UpdateArrowPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _UpdateArrowPainter old) => old.color != color;
+  bool shouldRepaint(covariant UpdateArrowPainter old) => old.color != color;
 }
 
 class _UpdateSheet extends StatefulWidget {
@@ -95,10 +98,15 @@ class _UpdateSheet extends StatefulWidget {
   State<_UpdateSheet> createState() => _UpdateSheetState();
 }
 
-class _UpdateSheetState extends State<_UpdateSheet>
-    with SingleTickerProviderStateMixin {
+class _UpdateSheetState extends State<_UpdateSheet> {
   String? _current;
   UpdateInfo? _latest;
+
+  /// Latest version the last check actually SAW (v1.1.22) — the
+  /// tag GitHub returned, even when it is not newer. Without this
+  /// the Latest card showed "—" while the sheet still claimed
+  /// "You are up to date."
+  String? _latestKnown;
   bool _checking = false;
   bool _downloading = false;
   double _progress = 0;
@@ -106,78 +114,24 @@ class _UpdateSheetState extends State<_UpdateSheet>
   String? _error;
   bool _noRelease = false;
 
-  /// Spins the hero arrow while a check is running.
-  late final AnimationController _spin = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1100),
-  );
-
-  /// Pops the "up to date" check badge in (easeOutBack scale).
-  late final AnimationController _pop = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 350),
-  );
-  late final Animation<double> _popScale = CurvedAnimation(
-    parent: _pop,
-    curve: Curves.easeOutBack,
-  );
-
-  /// Staggered entrance for the update-available block: notes first,
-  /// then the Download button.
-  late final AnimationController _reveal = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 500),
-  );
-  late final Animation<double> _notesFade = CurvedAnimation(
-    parent: _reveal,
-    curve: const Interval(0.0, 0.6, curve: Curves.easeOut),
-  );
-  late final Animation<Offset> _notesSlide =
-      Tween<Offset>(begin: const Offset(0, 0.12), end: Offset.zero).animate(
-        CurvedAnimation(
-          parent: _reveal,
-          curve: const Interval(0.0, 0.6, curve: Curves.easeOut),
-        ),
-      );
-  late final Animation<double> _buttonFade = CurvedAnimation(
-    parent: _reveal,
-    curve: const Interval(0.45, 1.0, curve: Curves.easeOut),
-  );
-  late final Animation<Offset> _buttonSlide =
-      Tween<Offset>(begin: const Offset(0, 0.25), end: Offset.zero).animate(
-        CurvedAnimation(
-          parent: _reveal,
-          curve: const Interval(0.45, 1.0, curve: Curves.easeOut),
-        ),
-      );
-
   /// True only after a real check finished with no update and no
-  /// error — never on the first frame before the check runs.
+  /// error AND the latest version was actually fetched and
+  /// compared — never on the first frame before the check runs,
+  /// and never when the latest version is unknown.
   bool get _upToDate =>
       !_checking &&
       _latest == null &&
       _error == null &&
       !_noRelease &&
-      _current != null;
+      _current != null &&
+      _latestKnown != null;
 
   @override
   void initState() {
     super.initState();
     _latest = widget.knownUpdate;
+    if (_latest != null) _latestKnown = _latest!.version;
     _load();
-    if (_latest != null) {
-      // Home already found an update: play its entrance once the
-      // sheet is on screen.
-      WidgetsBinding.instance.addPostFrameCallback((_) => _reveal.forward());
-    }
-  }
-
-  @override
-  void dispose() {
-    _spin.dispose();
-    _pop.dispose();
-    _reveal.dispose();
-    super.dispose();
   }
 
   Future<void> _load() async {
@@ -193,16 +147,12 @@ class _UpdateSheetState extends State<_UpdateSheet>
       _error = null;
       _noRelease = false;
     });
-    // The arrow starts spinning at once — that IS the checking
-    // indicator, so "Check again" gets its rotation kick instantly.
-    _spin.repeat();
     final latest = await AppUpdater.instance.checkForUpdate();
     if (!mounted) return;
-    _spin.stop();
-    _spin.reset();
     setState(() {
       _checking = false;
       _latest = latest;
+      _latestKnown = AppUpdater.instance.lastKnownLatestVersion;
       _noRelease = AppUpdater.instance.lastCheckNoRelease;
       // A failed check must say so — showing "You are up to date"
       // when GitHub was never reached hid real updates. The
@@ -211,11 +161,6 @@ class _UpdateSheetState extends State<_UpdateSheet>
           ? AppUpdater.instance.lastCheckError
           : null;
     });
-    if (latest != null) {
-      _reveal.forward(from: 0.0);
-    } else if (_upToDate) {
-      _pop.forward(from: 0.0);
-    }
   }
 
   Future<void> _download() async {
@@ -306,80 +251,42 @@ class _UpdateSheetState extends State<_UpdateSheet>
                 visualDensity: VisualDensity.compact,
               ),
             ),
-            // Hero: the user's update arrow in a soft tinted circle.
-            // It rotates while checking; the check badge pops in
-            // over its corner when the app is up to date.
-            Center(
-              child: SizedBox(
-                width: 104,
-                height: 104,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    Container(
-                      width: 88,
-                      height: 88,
-                      decoration: BoxDecoration(
-                        color: scheme.primaryContainer,
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: RotationTransition(
-                        turns: _spin,
-                        child: CustomPaint(
-                          size: const Size(44, 44),
-                          painter: _UpdateArrowPainter(scheme.primary),
-                        ),
-                      ),
+            // One short status line for the current state — nothing
+            // else. No icon, no title, no descriptions.
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_checking)
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                if (_checking) const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    status,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: upToDate
+                          ? Colors.green
+                          : _error != null && latest == null
+                          ? scheme.error
+                          : scheme.onSurfaceVariant,
                     ),
-                    if (upToDate)
-                      Positioned(
-                        right: 0,
-                        bottom: 0,
-                        child: ScaleTransition(
-                          scale: _popScale,
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: BoxDecoration(
-                              color: scheme.primary,
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: scheme.surface,
-                                width: 2,
-                              ),
-                            ),
-                            child: const Icon(
-                              Icons.check_rounded,
-                              size: 16,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
-            const SizedBox(height: 12),
-            const Text(
-              'App update',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              status,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 14,
-                color: _error != null && latest == null
-                    ? scheme.error
-                    : scheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 16),
             // Version cards: Installed / Latest, side by side.
+            // Latest shows the version the check actually saw; "—"
+            // only while it is genuinely unknown (check failed or
+            // no release) — and then the status above never claims
+            // up-to-date (see _upToDate).
             Row(
               children: [
                 Expanded(
@@ -393,114 +300,57 @@ class _UpdateSheetState extends State<_UpdateSheet>
                 Expanded(
                   child: _VersionCard(
                     label: 'Latest',
-                    version: latest == null
-                        ? (_checking ? '…' : '—')
-                        : latest.version,
+                    version:
+                        latest?.version ??
+                        _latestKnown ??
+                        (_checking ? '…' : '—'),
                     scheme: scheme,
                     highlight: latest != null,
                   ),
                 ),
               ],
             ),
-            // Update available: notes + action, staggered entrance.
+            // Update available: Download / Install, nothing else.
             if (latest != null) ...[
-              if (latest.notes.isNotEmpty) ...[
-                const SizedBox(height: 20),
-                FadeTransition(
-                  opacity: _notesFade,
-                  child: SlideTransition(
-                    position: _notesSlide,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          "What's new",
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(latest.notes, style: muted),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 20),
-              FadeTransition(
-                opacity: _buttonFade,
-                child: SlideTransition(
-                  position: _buttonSlide,
-                  child: _downloadedPath == null
-                      ? (_downloading
-                            ? Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(4),
-                                    child: LinearProgressIndicator(
-                                      value: _progress,
-                                      minHeight: 6,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    'Downloading… ${(_progress * 100).toStringAsFixed(0)}%',
-                                    textAlign: TextAlign.center,
-                                    style: muted,
-                                  ),
-                                ],
-                              )
-                            : SizedBox(
-                                width: double.infinity,
-                                child: FilledButton.icon(
-                                  onPressed: _download,
-                                  icon: const Icon(Icons.download_rounded),
-                                  label: Text(
-                                    'Download ${latest.version}${_sizeLabel(latest.sizeBytes)}',
-                                  ),
+              const SizedBox(height: 16),
+              _downloadedPath == null
+                  ? (_downloading
+                        ? Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: _progress,
+                                  minHeight: 6,
                                 ),
-                              ))
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            SizedBox(
-                              width: double.infinity,
-                              child: FilledButton.icon(
-                                onPressed: _install,
-                                icon: const Icon(Icons.install_mobile_rounded),
-                                label: const Text('Install update'),
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                'Downloading… ${(_progress * 100).toStringAsFixed(0)}%',
+                                textAlign: TextAlign.center,
+                                style: muted,
+                              ),
+                            ],
+                          )
+                        : SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              onPressed: _download,
+                              icon: const Icon(Icons.download_rounded),
+                              label: Text(
+                                'Download ${latest.version}${_sizeLabel(latest.sizeBytes)}',
                               ),
                             ),
-                            const SizedBox(height: 8),
-                            Text(
-                              'Installs over the current app — chats and login stay as they are.',
-                              textAlign: TextAlign.center,
-                              style: muted,
-                            ),
-                          ],
-                        ),
-                ),
-              ),
-            ],
-            // Up to date: one quiet line, nothing more.
-            if (upToDate) ...[
-              const SizedBox(height: 12),
-              Text(
-                'New releases from GitHub appear here automatically.',
-                textAlign: TextAlign.center,
-                style: muted,
-              ),
-            ],
-            // No release yet: short neutral note.
-            if (!_checking && latest == null && _noRelease) ...[
-              const SizedBox(height: 12),
-              Text(
-                'Publish a release (tag + APK) on GitHub and check again.',
-                textAlign: TextAlign.center,
-                style: muted,
-              ),
+                          ))
+                  : SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: _install,
+                        icon: const Icon(Icons.install_mobile_rounded),
+                        label: const Text('Install update'),
+                      ),
+                    ),
             ],
             // Check / download errors.
             if (_error != null) ...[
@@ -511,7 +361,7 @@ class _UpdateSheetState extends State<_UpdateSheet>
                 style: TextStyle(fontSize: 13, color: scheme.error),
               ),
             ],
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             Center(
               child: TextButton.icon(
                 onPressed: _checking ? null : _check,

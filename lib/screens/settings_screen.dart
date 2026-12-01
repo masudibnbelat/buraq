@@ -10,6 +10,7 @@ import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
 import 'profile_screen.dart';
+import 'qr_page.dart';
 import 'update_screen.dart';
 
 /// Settings, redesigned: big profile header on top (photo, name,
@@ -51,6 +52,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // Installed version, loaded live (was a stale hardcoded '1.0.2').
   String _appVersion = '…';
 
+  // Update status for the About card (v1.1.22): auto-checked once
+  // when Settings opens; tapping the card re-checks, then opens
+  // the update sheet with the fresh result.
+  UpdateInfo? _updateInfo;
+  bool _checkingUpdate = false;
+
+  /// True only when a check actually ran clean, found no newer
+  /// version, and the latest version was really seen — never on a
+  /// failed check or before the first check.
+  bool _updateUpToDate = false;
+
   @override
   void initState() {
     super.initState();
@@ -59,6 +71,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
     AppUpdater.instance.currentVersion().then((v) {
       if (mounted) setState(() => _appVersion = v);
     });
+    _checkUpdateForCard();
+  }
+
+  /// One auto-check for the About card (v1.1.22): runs once per
+  /// Settings open, never on rebuild. The redirect path is
+  /// quota-free, so this costs GitHub nothing in the common case.
+  Future<void> _checkUpdateForCard() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    final info = await AppUpdater.instance.checkForUpdate();
+    if (!mounted) return;
+    setState(() {
+      _checkingUpdate = false;
+      _updateInfo = info;
+      _updateUpToDate =
+          info == null &&
+          AppUpdater.instance.lastCheckError == null &&
+          AppUpdater.instance.lastKnownLatestVersion != null;
+    });
+  }
+
+  /// Tap the About card: re-check, then open the sheet with the
+  /// fresh result so it does not check twice when an update is
+  /// known. (When up to date the sheet checks once more on open —
+  /// one quota-free redirect call, same as "Check again".)
+  Future<void> _openUpdateSheet() async {
+    await _checkUpdateForCard();
+    if (!mounted) return;
+    showUpdateSheet(context, knownUpdate: _updateInfo);
   }
 
   Future<void> _loadProfile() async {
@@ -444,64 +485,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  /// One row inside a multi-row card: the same tinted icon tile +
-  /// title + trailing as [_row], but without its own Card — the
-  /// caller wraps several of these in one Card with dividers
-  /// between them. Only tappable when [onTap] is given.
-  Widget _cardRow({
-    required IconData icon,
-    required String title,
-    Widget? trailing,
-    VoidCallback? onTap,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-    final iconSize = Responsive.wPct(
-      context,
-      0.13,
-    ).clamp(48.0, 56.0).toDouble();
-    final row = Padding(
-      padding: EdgeInsets.symmetric(
-        horizontal: Responsive.wPct(context, 0.04),
-        vertical: Responsive.hPct(context, 0.02),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: iconSize,
-            height: iconSize,
-            decoration: BoxDecoration(
-              color: scheme.primaryContainer,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Icon(
-              icon,
-              size: iconSize * 0.52,
-              color: scheme.onPrimaryContainer,
-            ),
-          ),
-          SizedBox(width: Responsive.wPct(context, 0.035)),
-          Expanded(
-            child: Text(
-              title,
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurface,
-              ),
-            ),
-          ),
-          if (trailing != null) trailing,
-        ],
-      ),
-    );
-    if (onTap == null) return row;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)),
-      child: row,
-    );
-  }
-
   Widget _sectionLabel(String text) => Padding(
     padding: EdgeInsets.fromLTRB(
       Responsive.wPct(context, 0.05),
@@ -557,7 +540,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
           children: [
             // Big profile header: photo (tap to change), name + pen,
             // username. The photo and name live on the server — every
-            // user sees them.
+            // Profile header, WhatsApp/Telegram-style (v1.1.22):
+            // LARGE avatar left, display name (bold) + @username
+            // middle, circular QR button right. This IS the Profile
+            // entry now — tapping the header opens the full Profile
+            // screen (the old separate Profile row is gone). The
+            // avatar still changes the photo (existing flow, camera
+            // badge), the pen still edits the display name, and the
+            // QR button opens the full-screen QR page (Code /
+            // Scan). No
+            // phone-number line: Buraq accounts have no number.
             Padding(
               padding: EdgeInsets.fromLTRB(
                 Responsive.horizontalPadding(context),
@@ -566,81 +558,122 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Responsive.hPct(context, 0.01),
               ),
               child: Card(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    vertical: Responsive.hPct(context, 0.032),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const ProfileScreen()),
                   ),
-                  child: Column(
-                    children: [
-                      Stack(
-                        alignment: Alignment.bottomRight,
-                        children: [
-                          GestureDetector(
-                            onTap: _uploadingAvatar ? null : _changeAvatar,
-                            child: _uploadingAvatar
-                                ? CircleAvatar(
-                                    radius: avatarRadius,
-                                    child: const CircularProgressIndicator(),
-                                  )
-                                : UserAvatar(
-                                    name: _displayName.isEmpty
-                                        ? _me
-                                        : _displayName,
-                                    color: scheme.primary,
-                                    radius: avatarRadius,
-                                    imageUrl: avatarUrl,
-                                  ),
-                          ),
-                          Container(
-                            decoration: BoxDecoration(
-                              color: scheme.primary,
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: scheme.surface,
-                                width: 2,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: Responsive.wPct(context, 0.04),
+                      vertical: Responsive.hPct(context, 0.016),
+                    ),
+                    child: Row(
+                      children: [
+                        Stack(
+                          alignment: Alignment.bottomRight,
+                          children: [
+                            GestureDetector(
+                              onTap: _uploadingAvatar ? null : _changeAvatar,
+                              child: _uploadingAvatar
+                                  ? CircleAvatar(
+                                      radius: avatarRadius,
+                                      child: const CircularProgressIndicator(),
+                                    )
+                                  : UserAvatar(
+                                      name: _displayName.isEmpty
+                                          ? _me
+                                          : _displayName,
+                                      color: scheme.primary,
+                                      radius: avatarRadius,
+                                      imageUrl: avatarUrl,
+                                    ),
+                            ),
+                            Container(
+                              decoration: BoxDecoration(
+                                color: scheme.primary,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: scheme.surface,
+                                  width: 2,
+                                ),
+                              ),
+                              padding: const EdgeInsets.all(5),
+                              child: Icon(
+                                Icons.camera_alt_rounded,
+                                size: 14,
+                                color: scheme.onPrimary,
                               ),
                             ),
-                            padding: const EdgeInsets.all(6),
-                            child: Icon(
-                              Icons.camera_alt_rounded,
-                              size: 16,
-                              color: scheme.onPrimary,
-                            ),
-                          ),
-                        ],
-                      ),
-                      SizedBox(height: Responsive.hPct(context, 0.012)),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              _displayName.isEmpty ? _me : _displayName,
-                              style: Theme.of(context).textTheme.titleLarge
-                                  ?.copyWith(fontWeight: FontWeight.bold),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.edit_rounded, size: 18),
-                            tooltip: 'Change display name',
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(
-                              minWidth: 36,
-                              minHeight: 36,
-                            ),
-                            onPressed: _editDisplayName,
-                          ),
-                        ],
-                      ),
-                      Text(
-                        '@$_me',
-                        style: TextStyle(
-                          color: scheme.onSurfaceVariant,
-                          fontSize: 13,
+                          ],
                         ),
-                      ),
-                    ],
+                        SizedBox(width: Responsive.wPct(context, 0.035)),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      _displayName.isEmpty ? _me : _displayName,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleLarge
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.edit_rounded,
+                                      size: 18,
+                                    ),
+                                    tooltip: 'Change display name',
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 36,
+                                      minHeight: 36,
+                                    ),
+                                    onPressed: _editDisplayName,
+                                  ),
+                                ],
+                              ),
+                              Text(
+                                '@$_me',
+                                style: TextStyle(
+                                  color: scheme.onSurfaceVariant,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        SizedBox(width: Responsive.wPct(context, 0.02)),
+                        // Circular QR button: opens the full-screen
+                        // QR page (Code / Scan) — not the old sheet.
+                        Material(
+                          color: scheme.surfaceContainerHighest,
+                          shape: const CircleBorder(),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => showQrPage(context),
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Icon(
+                                Icons.qr_code_rounded,
+                                size: 24,
+                                color: scheme.primary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -648,16 +681,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _sectionLabel('Account'),
             _row(
               index: 0,
-              icon: Icons.account_circle_rounded,
-              title: 'Profile',
-              trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const ProfileScreen()),
-              ),
-            ),
-            _row(
-              index: 1,
               icon: Icons.logout_rounded,
               title: 'Log out',
               titleColor: scheme.error,
@@ -665,14 +688,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             _sectionLabel('Chat'),
             _row(
-              index: 2,
+              index: 1,
               icon: Icons.lock_rounded,
               title: 'App lock',
               trailing: Switch(value: _appLock, onChanged: _onAppLockToggle),
             ),
             if (_appLock)
               _row(
-                index: 3,
+                index: 2,
                 icon: Icons.timer_rounded,
                 title: 'Lock after',
                 trailing: Text(
@@ -684,19 +707,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             if (_appLock)
               _row(
-                index: 4,
+                index: 3,
                 icon: Icons.password_rounded,
                 title: 'Change app-lock password',
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: _changeAppLockPassword,
               ),
             _sectionLabel('About'),
-            // One card, two rows: app name + version on top,
-            // Check for updates below, split by a thin divider.
-            // Only the updates row is tappable — it opens the
-            // update sheet, exactly as before.
+            // Live update-status card (v1.1.22): round update-arrow
+            // icon left, app name + small "Check for updates" +
+            // version in the middle, live status on the right —
+            // GREEN "Latest version" + tick when up to date, RED
+            // new version when an update exists, spinner while
+            // checking, chevron when unknown. Checks automatically
+            // when Settings opens; tapping re-checks and opens the
+            // update sheet with the fresh result.
             _Entrance(
-              index: 5,
+              index: 4,
               child: Card(
                 margin: EdgeInsets.fromLTRB(
                   Responsive.horizontalPadding(context),
@@ -705,27 +732,104 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Responsive.hPct(context, 0.012),
                 ),
                 clipBehavior: Clip.antiAlias,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _cardRow(
-                      icon: Icons.info_rounded,
-                      title: 'Buraq',
-                      trailing: Text(_appVersion),
+                child: InkWell(
+                  onTap: _openUpdateSheet,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: Responsive.wPct(context, 0.04),
+                      vertical: Responsive.hPct(context, 0.016),
                     ),
-                    Divider(
-                      height: 1,
-                      indent: Responsive.wPct(context, 0.04),
-                      endIndent: Responsive.wPct(context, 0.04),
-                      color: Theme.of(context).colorScheme.outlineVariant,
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 52,
+                          height: 52,
+                          decoration: BoxDecoration(
+                            color: scheme.primaryContainer,
+                            shape: BoxShape.circle,
+                          ),
+                          alignment: Alignment.center,
+                          child: CustomPaint(
+                            size: const Size(26, 26),
+                            painter: UpdateArrowPainter(scheme.primary),
+                          ),
+                        ),
+                        SizedBox(width: Responsive.wPct(context, 0.035)),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text(
+                                'Buraq',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'Check for updates',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'Version $_appVersion',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        SizedBox(width: Responsive.wPct(context, 0.02)),
+                        if (_checkingUpdate)
+                          const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        else if (_updateInfo != null)
+                          Text(
+                            'v${_updateInfo!.version} available',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.bold,
+                              color: scheme.error,
+                            ),
+                          )
+                        else if (_updateUpToDate)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.check_circle_rounded,
+                                size: 18,
+                                color: Colors.green,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'Latest version',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.green,
+                                ),
+                              ),
+                            ],
+                          )
+                        else
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                      ],
                     ),
-                    _cardRow(
-                      icon: Icons.system_update_rounded,
-                      title: 'Check for updates',
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: () => showUpdateSheet(context),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
@@ -64,7 +65,8 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {
-      if (mounted) setState(() => _error = 'Could not reach the server. Try again.');
+      if (mounted)
+        setState(() => _error = 'Could not reach the server. Try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -97,18 +99,20 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
       if (!mounted) return;
       final effective = data['effective_at'];
       setState(() {
-        _status = (data['message'] as String?) ??
+        _status =
+            (data['message'] as String?) ??
             'Recovery word correct. The new password takes effect 24 hours from now.';
         _effectiveAt = effective == null
             ? null
-            : DateTime.fromMillisecondsSinceEpoch((effective as num).toInt() * 1000)
-                .toLocal()
-                .toString();
+            : DateTime.fromMillisecondsSinceEpoch(
+                (effective as num).toInt() * 1000,
+              ).toLocal().toString();
       });
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {
-      if (mounted) setState(() => _error = 'Could not reach the server. Try again.');
+      if (mounted)
+        setState(() => _error = 'Could not reach the server. Try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -147,7 +151,10 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                 const SizedBox(height: 4),
                 Text(
                   'Enter your username, then your recovery word.',
-                  style: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant),
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
                 const SizedBox(height: 20),
                 TextField(
@@ -166,22 +173,43 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                     ),
                     onPressed: _busy || _identified ? null : _identify,
                     child: _busy
-                        ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Text('Continue', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text(
+                            'Continue',
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
                   ),
                 ),
                 if (_identified) ...[
                   const SizedBox(height: 20),
                   TextField(
                     controller: _secretCtrl,
-                    decoration: _field('Recovery word', icon: Icons.key_rounded),
+                    decoration: _field(
+                      'Recovery word',
+                      icon: Icons.key_rounded,
+                    ),
                     textInputAction: TextInputAction.next,
                   ),
                   const SizedBox(height: 12),
                   TextField(
                     controller: _newPassCtrl,
                     obscureText: true,
-                    decoration: _field('New password', icon: Icons.lock_rounded),
+                    // Numbers only (v1.1.22): the login field takes
+                    // digits only, so a password set here with
+                    // letters could never be typed back in.
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: _field(
+                      'New password',
+                      icon: Icons.lock_rounded,
+                    ),
                     textInputAction: TextInputAction.done,
                     onSubmitted: (_) => _confirmSecret(),
                   ),
@@ -196,8 +224,18 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                       ),
                       onPressed: _busy ? null : _confirmSecret,
                       child: _busy
-                          ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Text('Change password', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text(
+                              'Change password',
+                              style: TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                     ),
                   ),
                 ],
