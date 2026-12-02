@@ -407,7 +407,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final picked = await showDialog<int>(
       context: context,
       builder: (ctx) => SimpleDialog(
-        title: const Text('Disappearing messages'),
+        title: const Text('Delete message'),
         children: [
           ...options.entries.map(
             (e) => SimpleDialogOption(
@@ -809,7 +809,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
               ListTile(
                 leading: const Icon(Icons.timer_outlined),
-                title: const Text('Disappearing messages'),
+                title: const Text('Delete message'),
                 subtitle: Text(_disappearingLabel),
                 onTap: _showDisappearing,
               ),

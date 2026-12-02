@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
 import '../services/app_lock_service.dart';
@@ -25,6 +27,7 @@ class SettingsScreen extends StatefulWidget {
     required this.themeController,
     required this.onLogout,
     required this.onAccountGone,
+    this.scrollTopSignal,
   });
   final ThemeController themeController;
   final VoidCallback onLogout;
@@ -35,11 +38,17 @@ class SettingsScreen extends StatefulWidget {
   /// contacts/messages/notes.
   final VoidCallback onAccountGone;
 
+  /// Bumped when the Settings tab is (re-)selected: every bump
+  /// smoothly scrolls the list back to the top (v1.4.5).
+  final ValueNotifier<int>? scrollTopSignal;
+
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  final _scroll = ScrollController();
+
   // App lock: the toggle opens the password flow.
   bool _appLock = AppLockService.instance.enabled;
 
@@ -79,6 +88,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) setState(() => _appVersion = v);
     });
     _checkUpdateForCard();
+    widget.scrollTopSignal?.addListener(_scrollToTop);
+  }
+
+  /// Smooth scroll to the top (v1.4.5): fired when the Settings
+  /// tab is tapped while the list is scrolled down.
+  void _scrollToTop() {
+    if (!_scroll.hasClients) return;
+    _scroll.animateTo(
+      0,
+      duration: const Duration(milliseconds: 400),
+      curve: Curves.easeOut,
+    );
   }
 
   /// One auto-check for the About card (v1.1.22): runs once per
@@ -97,6 +118,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
           AppUpdater.instance.lastCheckError == null &&
           AppUpdater.instance.lastKnownLatestVersion != null;
     });
+  }
+
+  /// Developer contact (v1.4.5): opens the mail app addressed to
+  /// the developer; falls back to a snackbar when no mail app can
+  /// handle it.
+  Future<void> _contactDeveloper() async {
+    final uri = Uri(scheme: 'mailto', path: 'masudibnbelat@gmail.com');
+    if (!await launchUrl(uri)) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not open the mail app')),
+      );
+    }
   }
 
   /// Tap the About card: re-check, then open the update dialog
@@ -642,6 +676,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         maxWidth: 720,
         padding: 0,
         child: ListView(
+          controller: _scroll,
           children: [
             // Big profile header: photo (tap to view full screen,
             // with Save / Delete there; the camera badge still
@@ -921,13 +956,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: Row(
                       children: [
-                        ClipOval(
-                          child: Image.asset(
-                            'assets/app_logo.png',
-                            width: 52,
-                            height: 52,
-                            fit: BoxFit.cover,
-                          ),
+                        // Blue 'b' SVG (v1.4.5): transparent, no oval.
+                        SvgPicture.asset(
+                          'assets/app_logo.svg',
+                          width: 40,
+                          height: 40,
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.035)),
                         Expanded(
@@ -935,15 +968,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              // Only the name now (v1.4.4): the two
-                              // version rows underneath are gone —
-                              // the version number lives next to
-                              // the tick on the right instead.
+                              // App name, small and lowercase
+                              // (v1.4.5); the version sits under it,
+                              // also small.
                               const Text(
-                                'Buraq',
+                                'buraq',
                                 style: TextStyle(
-                                  fontSize: 16,
+                                  fontSize: 14,
                                   fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'v$_appVersion',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: scheme.onSurfaceVariant,
                                 ),
                               ),
                             ],
@@ -965,7 +1005,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               Text(
                                 'Checking update…',
                                 style: TextStyle(
-                                  fontSize: 13,
+                                  fontSize: 12,
                                   color: scheme.onSurfaceVariant,
                                 ),
                               ),
@@ -973,9 +1013,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           )
                         else if (_updateInfo != null)
                           Text(
-                            'v${_updateInfo!.version} available',
+                            'Update available',
                             style: TextStyle(
-                              fontSize: 13,
+                              fontSize: 12,
                               fontWeight: FontWeight.bold,
                               color: scheme.error,
                             ),
@@ -990,13 +1030,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 color: Colors.green,
                               ),
                               const SizedBox(width: 4),
-                              // The version number sits right here
-                              // with the tick (v1.4.4) — no separate
-                              // version rows any more.
-                              Text(
-                                'Latest version v$_appVersion',
-                                style: const TextStyle(
-                                  fontSize: 13,
+                              // Small status text only (v1.4.5) —
+                              // the version lives under the name.
+                              const Text(
+                                'Latest version',
+                                style: TextStyle(
+                                  fontSize: 12,
                                   fontWeight: FontWeight.bold,
                                   color: Colors.green,
                                 ),
@@ -1014,11 +1053,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ),
+            // Developer contact (v1.4.5): email only — tap opens
+            // the mail app to masudibnbelat@gmail.com.
+            _Entrance(
+              index: 7,
+              child: Card(
+                margin: EdgeInsets.fromLTRB(
+                  Responsive.horizontalPadding(context),
+                  0,
+                  Responsive.horizontalPadding(context),
+                  Responsive.hPct(context, 0.012),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: ListTile(
+                  leading: const Icon(Icons.mail_rounded),
+                  title: const Text('Contact developer'),
+                  subtitle: const Text('masudibnbelat@gmail.com'),
+                  trailing: const Icon(Icons.open_in_new_rounded, size: 20),
+                  onTap: _contactDeveloper,
+                ),
+              ),
+            ),
             SizedBox(height: Responsive.hPct(context, 0.03)),
           ],
         ),
       ),
     );
+  }
+
+  @override
+  void dispose() {
+    widget.scrollTopSignal?.removeListener(_scrollToTop);
+    _scroll.dispose();
+    super.dispose();
   }
 }
 

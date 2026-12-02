@@ -5,6 +5,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../config/api_config.dart';
 import '../models/models.dart';
+import '../widgets/common.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../widgets/responsive.dart';
@@ -45,7 +46,7 @@ class _QrModal extends StatelessWidget {
 
   void _shareLink() {
     SharePlus.instance.share(
-      ShareParams(text: 'Chat with me on Buraq: $_inviteLink'),
+      ShareParams(text: 'Chat with me on buraq: $_inviteLink'),
     );
   }
 
@@ -134,6 +135,10 @@ Future<void> showInviteSheet(BuildContext context) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+    ),
     builder: (_) => const InviteSheet(),
   );
 }
@@ -200,74 +205,159 @@ class _InviteSheetState extends State<InviteSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+        padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // QR code of your invite link — scan it to open your chat.
-            AnimatedSize(
-              duration: const Duration(milliseconds: 250),
-              child: QrImageView(
-                data: _inviteLink,
-                version: QrVersions.auto,
-                size: 200,
-                backgroundColor: Colors.white,
+            // Drag handle.
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: scheme.outlineVariant,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            // Title + subtitle (v1.4.5 redesign).
+            const SlideFadeIn(
+              delay: Duration.zero,
+              child: Text(
+                'New chat',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(height: 4),
+            SlideFadeIn(
+              delay: const Duration(milliseconds: 40),
+              child: Text(
+                'Share your invite, or start a chat by username',
+                style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
+              ),
+            ),
+            const SizedBox(height: 20),
+            // QR code of your invite link — on a white tile with a
+            // soft shadow so it scans cleanly and looks modern.
+            SlideFadeIn(
+              delay: const Duration(milliseconds: 80),
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(24),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.08),
+                        blurRadius: 16,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+                  ),
+                  child: QrImageView(
+                    data: _inviteLink,
+                    version: QrVersions.auto,
+                    size: 190,
+                    backgroundColor: Colors.white,
+                  ),
+                ),
               ),
             ),
             const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _inviteLink,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+            SlideFadeIn(
+              delay: const Duration(milliseconds: 140),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _inviteLink,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    InkWell(
+                      onTap: () {
+                        Clipboard.setData(ClipboardData(text: _inviteLink));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Invite link copied')),
+                        );
+                      },
+                      borderRadius: BorderRadius.circular(8),
+                      child: Icon(
+                        Icons.copy_rounded,
+                        size: 20,
+                        color: scheme.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            SlideFadeIn(
+              delay: const Duration(milliseconds: 200),
+              child: TextField(
+                controller: _userCtrl,
+                onSubmitted: (_) => _inviteByUsername(),
+                decoration: InputDecoration(
+                  labelText: 'Invite by username',
+                  hintText: 'Username',
+                  prefixText: '@',
+                  filled: true,
+                  fillColor: scheme.surfaceContainerHigh,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide.none,
+                  ),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 16,
                   ),
                 ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: _inviteLink));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Invite link copied')),
-                    );
-                  },
-                  icon: const Icon(Icons.copy, size: 16),
-                  label: const Text('Copy'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 24),
-            TextField(
-              controller: _userCtrl,
-              onSubmitted: (_) => _inviteByUsername(),
-              decoration: const InputDecoration(
-                labelText: 'Invite by username',
-                hintText: 'Username',
-                prefixText: '@',
               ),
             ),
             if (_error != null) ...[
               const SizedBox(height: 8),
-              Text(
-                _error!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
+              Text(_error!, style: TextStyle(color: scheme.error)),
             ],
             const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: _busy ? null : _inviteByUsername,
-                child: _busy
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Text('Send request'),
+            SlideFadeIn(
+              delay: const Duration(milliseconds: 260),
+              child: SizedBox(
+                width: double.infinity,
+                height: 52,
+                child: FilledButton(
+                  onPressed: _busy ? null : _inviteByUsername,
+                  style: FilledButton.styleFrom(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                  ),
+                  child: _busy
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('Send request'),
+                ),
               ),
             ),
           ],

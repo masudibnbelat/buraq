@@ -34,6 +34,10 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // Size (v1.4.5): the app is English-only, so keep only the
+        // English resources from libraries (AppCompat etc. bundle
+        // many locales) — the rest is stripped from the APK.
+        resConfigs("en")
         // NOTE: no ndk abiFilters here — `--split-per-abi` sets Gradle's
         // splits.abi filters, and having both at once fails the build
         // ("Conflicting configuration ... cannot be present when splits

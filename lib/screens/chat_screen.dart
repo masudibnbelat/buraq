@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -549,6 +550,30 @@ class _ChatScreenState extends State<ChatScreen> {
         _persist();
         return;
       }
+      // Reaction from the peer (v1.4.5): one emoji per person —
+      // an empty emoji clears their reaction. Same in-place apply
+      // as edit/delete, then persist — never a new bubble.
+      if (msg.kind == 'react') {
+        try {
+          final payload = jsonDecode(msg.text) as Map<String, dynamic>;
+          final targetId = payload['id'] as String?;
+          final i = targetId == null
+              ? -1
+              : _messages.indexWhere((x) => x.id == targetId);
+          if (i >= 0) {
+            final emoji = payload['emoji'] as String? ?? '';
+            setState(() {
+              if (emoji.isEmpty) {
+                _messages[i].reactions.remove(msg.fromUsername);
+              } else {
+                _messages[i].reactions[msg.fromUsername] = emoji;
+              }
+            });
+            _persist();
+          }
+        } catch (_) {}
+        return;
+      }
       // Delete / edit for both (v1.4.2): the peer deleted or edited
       // one of THEIR messages. Apply in place — tombstone shows who
       // deleted it ("@x deleted this message") — never a new bubble.
@@ -657,10 +682,75 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Delegates to MediaDownloader (v1.1.35, offline-first): the
   /// same download runs from Home for chats that are NOT open, so
   /// the file is on the phone the moment the message arrives.
+  /// Download a received file (v1.4.5): shows live progress on the
+  /// bubble (amount + speed) while it downloads, instead of a
+  /// silent wait behind the "Tap to download" button.
   Future<void> _downloadIncoming(ChatMessage m) async {
-    final attached = await MediaDownloader.downloadAndAttach(m);
-    if (attached == null || !mounted) return;
+    final startedAt = DateTime.now();
+    if (mounted) {
+      setState(() {
+        m.downloadInProgress = true;
+        m.downloadReceivedBytes = 0;
+        m.downloadTotalBytes = 0;
+        m.downloadSpeedBps = 0;
+      });
+    }
+    final attached = await MediaDownloader.downloadAndAttach(
+      m,
+      onProgress: (received, total) {
+        m.downloadReceivedBytes = received;
+        m.downloadTotalBytes = total;
+        final elapsed =
+            DateTime.now().difference(startedAt).inMilliseconds / 1000;
+        m.downloadSpeedBps = elapsed > 0 ? received / elapsed : 0;
+        if (mounted) setState(() {});
+      },
+    );
+    if (attached == null) {
+      if (mounted) setState(() => m.downloadInProgress = false);
+      return;
+    }
+    if (!mounted) return;
     _replaceMessage(m.id, attached);
+  }
+
+  /// Tap a document bubble (v1.4.5): download it first (with
+  /// progress) when it has not arrived yet, then open it with the
+  /// phone's system apps — OpenFilex picks by file type, so a PDF
+  /// offers PDF readers, a spreadsheet offers Sheets, and so on.
+  Future<void> _openDocument(ChatMessage m) async {
+    if (m.downloadInProgress) return;
+    // A failed send still retries on tap (same as the bubble tap).
+    if (m.isMine &&
+        !_isGroup &&
+        m.status == MessageStatus.pending &&
+        m.mediaId == null &&
+        m.filePath != null) {
+      unawaited(_retryMediaSend(m));
+      return;
+    }
+    var target = m;
+    if (target.filePath == null || !File(target.filePath!).existsSync()) {
+      await _downloadIncoming(target);
+      final i = _messages.indexWhere((x) => x.id == target.id);
+      if (i < 0) return;
+      target = _messages[i];
+      if (target.filePath == null || !File(target.filePath!).existsSync()) {
+        if (mounted) {
+          showInfoSnack(context, 'Could not download this file.');
+        }
+        return;
+      }
+    }
+    final result = await OpenFilex.open(target.filePath!);
+    if (result.type != ResultType.done && mounted) {
+      showInfoSnack(
+        context,
+        result.type == ResultType.noAppToOpen
+            ? 'No app on this phone can open this file.'
+            : 'Could not open this file.',
+      );
+    }
   }
 
   void _replaceMessage(String id, ChatMessage replacement) {
@@ -997,6 +1087,7 @@ class _ChatScreenState extends State<ChatScreen> {
       if (token != null) {
         try {
           final bytes = await File(sendPath).readAsBytes();
+          final uploadStartedAt = DateTime.now();
           placeholder.uploadProgress = 0;
           if (mounted) setState(() {});
           final uploaded = await ApiClient().uploadMedia(
@@ -1005,6 +1096,12 @@ class _ChatScreenState extends State<ChatScreen> {
             bytes: bytes,
             onProgress: (sent, total) {
               placeholder.uploadProgress = total > 0 ? sent / total : 0;
+              placeholder.uploadSentBytes = sent;
+              placeholder.uploadTotalBytes = total;
+              final elapsed =
+                  DateTime.now().difference(uploadStartedAt).inMilliseconds /
+                  1000;
+              placeholder.uploadSpeedBps = elapsed > 0 ? sent / elapsed : 0;
               if (mounted) setState(() {});
             },
           );
@@ -1083,6 +1180,7 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final bytes = await file.readAsBytes();
       // The corner ring fills with real progress here too.
+      final retryStartedAt = DateTime.now();
       m.uploadProgress = 0;
       if (mounted) setState(() {});
       final uploaded = await ApiClient().uploadMedia(
@@ -1091,6 +1189,11 @@ class _ChatScreenState extends State<ChatScreen> {
         bytes: bytes,
         onProgress: (sent, total) {
           m.uploadProgress = total > 0 ? sent / total : 0;
+          m.uploadSentBytes = sent;
+          m.uploadTotalBytes = total;
+          final elapsed =
+              DateTime.now().difference(retryStartedAt).inMilliseconds / 1000;
+          m.uploadSpeedBps = elapsed > 0 ? sent / elapsed : 0;
           if (mounted) setState(() {});
         },
       );
@@ -1399,20 +1502,32 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() => _selected = m);
   }
 
-  /// One reaction per message (WhatsApp-style): tapping the same
-  /// emoji again removes it, tapping another swaps it.
+  /// Reactions by BOTH people (v1.4.5): one emoji per person,
+  /// keyed by username — tapping the same emoji again removes
+  /// mine, tapping another swaps it. The legacy local-only
+  /// reaction (stored under 'me') is replaced by my real
+  /// username. Sent to the other phone as a 'react' envelope
+  /// (1-1 only, like edit/delete — the server relays it opaquely,
+  /// no server change); empty emoji clears my reaction.
   void _toggleReaction(ChatMessage m, String emoji) {
+    final me = AuthService.instance.username ?? '';
     setState(() {
-      if (m.reactions.contains(emoji)) {
-        m.reactions.clear();
+      m.reactions.remove('me');
+      if (m.reactions[me] == emoji) {
+        m.reactions.remove(me);
       } else {
-        m.reactions
-          ..clear()
-          ..add(emoji);
+        m.reactions[me] = emoji;
       }
       _selected = null;
     });
     _persist();
+    if (!_isGroup && !_isNote && me.isNotEmpty) {
+      _live?.send(
+        toUsername: widget.chat.username,
+        text: jsonEncode({'id': m.id, 'emoji': m.reactions[me] ?? ''}),
+        kind: 'react',
+      );
+    }
   }
 
   /// Edit my own text message — NO time limit any more (v1.4.2).
@@ -1910,6 +2025,25 @@ class _ChatScreenState extends State<ChatScreen> {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
+  /// "1.2 MB/s" / "850 KB/s" — the live transfer speed (v1.4.5).
+  String _formatSpeed(double bps) {
+    if (bps <= 0) return '…';
+    if (bps >= 1024 * 1024) {
+      return '${(bps / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    if (bps >= 1024) return '${(bps / 1024).toStringAsFixed(0)} KB/s';
+    return '${bps.toStringAsFixed(0)} B/s';
+  }
+
+  /// "2.4 MB / 8.0 MB • 1.2 MB/s" — the amount transferred so far
+  /// plus the speed; the total is omitted when unknown (v1.4.5).
+  String _progressLabel(int done, int total, double speedBps) {
+    final amount = total > 0
+        ? '${_formatSize(done)} / ${_formatSize(total)}'
+        : _formatSize(done);
+    return '$amount • ${_formatSpeed(speedBps)}';
+  }
+
   String _formatDuration(int seconds) {
     final min = seconds ~/ 60;
     final sec = seconds % 60;
@@ -1965,8 +2099,8 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Upload status row for voice / document bubbles (v1.4.2):
-  /// ring + "Uploading 45%" / "Compressing…" text.
+  /// Upload status row (v1.4.2, amount + speed v1.4.5): ring +
+  /// "2.4 MB / 8.0 MB • 1.2 MB/s" / "Compressing…" text.
   Widget _uploadStatusRow(ChatMessage m, Color fg) {
     final p = m.uploadProgress;
     return Row(
@@ -1983,7 +2117,13 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         const SizedBox(width: 6),
         Text(
-          p >= 0 ? 'Uploading ${(p * 100).toInt()}%' : 'Compressing…',
+          p >= 0
+              ? _progressLabel(
+                  m.uploadSentBytes,
+                  m.uploadTotalBytes,
+                  m.uploadSpeedBps,
+                )
+              : 'Compressing…',
           style: TextStyle(fontSize: 11, color: fg.withOpacity(0.8)),
         ),
       ],
@@ -2101,7 +2241,7 @@ class _ChatScreenState extends State<ChatScreen> {
             Padding(
               padding: const EdgeInsets.only(right: 4),
               child: Tooltip(
-                message: 'Disappearing messages: $_disappearingLabel',
+                message: 'Delete message: $_disappearingLabel',
                 child: Container(
                   width: 34,
                   height: 34,
@@ -2456,6 +2596,10 @@ class _ChatScreenState extends State<ChatScreen> {
   /// selected message at once.
   Widget _emojiRow(ColorScheme scheme) {
     final m = _selected!;
+    // My current reaction (legacy 'me' key included) — the row
+    // scales up the emoji I already picked (v1.4.5).
+    final me = AuthService.instance.username ?? '';
+    final myEmoji = m.reactions[me] ?? m.reactions['me'];
     const emojis = ['❤️', '👍', '😂', '😮', '😢', '🙏', '😍', '🔥'];
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -2478,7 +2622,7 @@ class _ChatScreenState extends State<ChatScreen> {
             GestureDetector(
               onTap: () => _toggleReaction(m, e),
               child: AnimatedScale(
-                scale: m.reactions.contains(e) ? 1.25 : 1.0,
+                scale: myEmoji == e ? 1.25 : 1.0,
                 duration: const Duration(milliseconds: 150),
                 child: Text(e, style: const TextStyle(fontSize: 28)),
               ),
@@ -2579,7 +2723,32 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// "Tap to download" for a received media message whose file has
   /// not arrived yet (e.g. the first download failed while offline).
-  Widget _downloadButton(ChatMessage m) {
+  /// While it downloads (v1.4.5), the button becomes a live
+  /// progress row: amount downloaded + speed.
+  Widget _downloadButton(ChatMessage m, Color fg) {
+    if (m.downloadInProgress) {
+      final total = m.downloadTotalBytes;
+      final received = m.downloadReceivedBytes;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              value: total > 0 ? received / total : null,
+              color: fg,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            _progressLabel(received, total, m.downloadSpeedBps),
+            style: TextStyle(fontSize: 11, color: fg.withOpacity(0.8)),
+          ),
+        ],
+      );
+    }
     return FilledButton.icon(
       onPressed: () => _downloadIncoming(m),
       icon: const Icon(Icons.download_rounded, size: 18),
@@ -2864,7 +3033,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                     ),
                                   )
                                 : m.mediaId != null
-                                ? _downloadButton(m)
+                                ? _downloadButton(m, fg)
                                 : const Icon(Icons.broken_image_rounded),
                           if (m.kind == MessageKind.video)
                             hasLocalFile
@@ -2890,13 +3059,12 @@ class _ChatScreenState extends State<ChatScreen> {
                                     ),
                                   )
                                 : m.mediaId != null
-                                ? _downloadButton(m)
+                                ? _downloadButton(m, fg)
                                 : const Icon(Icons.broken_image_rounded),
-                          // Upload status for voice / document (v1.4.2): image
-                          // and video carry the ring on the media corner.
-                          if (_isUploading(m) &&
-                              (m.kind == MessageKind.voice ||
-                                  m.kind == MessageKind.document))
+                          // Upload status row (v1.4.2, amounts + speed
+                          // v1.4.5): under the media for image/video,
+                          // above the player/row for voice/document.
+                          if (_isUploading(m))
                             Padding(
                               padding: const EdgeInsets.only(top: 6),
                               child: _uploadStatusRow(m, fg),
@@ -2931,45 +3099,49 @@ class _ChatScreenState extends State<ChatScreen> {
                                         ? () => _markViewOnceOpened(m)
                                         : null,
                                   )
-                                : _downloadButton(m),
+                                : _downloadButton(m, fg),
                           if (m.kind == MessageKind.document)
                             hasLocalFile
-                                ? Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(
-                                        Icons.insert_drive_file_rounded,
-                                        size: 32,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Flexible(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              m.fileName ?? 'Document',
-                                              style: TextStyle(
-                                                color: fg,
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                            Text(
-                                              _formatSize(m.fileSizeBytes),
-                                              style: TextStyle(
-                                                fontSize: 11,
-                                                color: fg.withOpacity(0.7),
-                                              ),
-                                            ),
-                                          ],
+                                ? GestureDetector(
+                                    // Tap opens the file (v1.4.5).
+                                    onTap: () => _openDocument(m),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(
+                                          Icons.insert_drive_file_rounded,
+                                          size: 32,
                                         ),
-                                      ),
-                                    ],
+                                        const SizedBox(width: 8),
+                                        Flexible(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                m.fileName ?? 'Document',
+                                                style: TextStyle(
+                                                  color: fg,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                              Text(
+                                                _formatSize(m.fileSizeBytes),
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: fg.withOpacity(0.7),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   )
                                 : m.mediaId != null
-                                ? _downloadButton(m)
+                                ? _downloadButton(m, fg)
                                 : const Icon(Icons.insert_drive_file_rounded),
                           // Caption / text under the media (or the message itself).
                           // Emoji: verified rendering — the bubble sizes to its
@@ -3077,8 +3249,9 @@ class _ChatScreenState extends State<ChatScreen> {
                               padding: const EdgeInsets.only(top: 4),
                               // Reactions at 20px with line height so multi-emoji
                               // rows never overlap the bubble text above them.
+                              // Distinct emojis + total count (v1.4.5).
                               child: Text(
-                                m.reactions.join(' '),
+                                m.reactionLabel,
                                 style: const TextStyle(
                                   fontSize: 20,
                                   height: 1.2,

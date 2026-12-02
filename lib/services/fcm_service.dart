@@ -89,7 +89,7 @@ class FcmService {
           senderName:
               data['from_name'] as String? ??
               data['from'] as String? ??
-              'Buraq',
+              'buraq',
           preview: data['preview'] as String? ?? 'New message',
           chatId: chatId,
         );
@@ -125,7 +125,7 @@ class FcmService {
           senderName:
               data['from_name'] as String? ??
               data['from'] as String? ??
-              'Buraq',
+              'buraq',
           preview:
               'Missed ${data['is_video'] == 'true' ? 'video' : 'voice'} call',
           chatId: chatId,

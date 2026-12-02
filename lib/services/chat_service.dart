@@ -28,7 +28,8 @@ class LiveMessage {
   });
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
-  final String kind; // 'message' | 'request' | 'accept' | 'group' | 'delete' | 'edit'
+  final String
+  kind; // 'message' | 'request' | 'accept' | 'group' | 'delete' | 'edit' | 'react'
   final String id;
   final String text;
   final DateTime time;
@@ -767,9 +768,7 @@ class ChatService {
         if (payload is Map<String, dynamic>) {
           // DIAG (v1.1.32): release-visible — proves the signal
           // frame reached this phone (no SDP logged).
-          print(
-            'Buraq: signal frame kind=${payload['kind'] as String? ?? ''}',
-          );
+          print('Buraq: signal frame kind=${payload['kind'] as String? ?? ''}');
           _signalController.add({
             'from': data['from'] as String? ?? '',
             'payload': payload,

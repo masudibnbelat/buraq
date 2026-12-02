@@ -9,8 +9,8 @@ class ThemeSettings {
   const ThemeSettings({
     this.mode = AppThemeMode.system,
     // Signal blue — one colour for the whole app, no presets.
-    // v1.4.4: darker blue (#1D4ED8, was #2C6BED).
-    this.seed = const Color(0xFF1D4ED8),
+    // v1.4.5: blue #0073E7 (was #1D4ED8).
+    this.seed = const Color(0xFF0073E7),
     this.amoled = false,
   });
   final AppThemeMode mode;
@@ -92,18 +92,18 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
     final seed = seedOverride ?? value.seed;
     // SIGNAL LIGHT — exact, no fromSeed tinting (fromSeed made every
     // surface blue-grey). Page #FFFFFF, search/cards #F6F6F6,
-    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #1D4ED8
-    // (v1.4.4: darker blue than the old #2C6BED).
+    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #0073E7
+    // (v1.4.5: was #1D4ED8).
     final scheme = ColorScheme.light(
-      primary: const Color(0xFF1D4ED8),
+      primary: const Color(0xFF0073E7),
       onPrimary: Colors.white,
       primaryContainer: const Color(0xFFDBE6FF),
       onPrimaryContainer: const Color(0xFF153A9E),
-      secondary: const Color(0xFF1D4ED8),
+      secondary: const Color(0xFF0073E7),
       onSecondary: Colors.white,
       secondaryContainer: const Color(0xFFE9E9E9),
       onSecondaryContainer: const Color(0xFF1B1B1B),
-      tertiary: const Color(0xFF1D4ED8),
+      tertiary: const Color(0xFF0073E7),
       tertiaryContainer: const Color(0xFFDBE6FF),
       onTertiaryContainer: const Color(0xFF153A9E),
       error: const Color(0xFFD32F2F),
@@ -209,7 +209,7 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
         centerTitle: false,
       ),
       // Signal blue FAB with a white + in both themes (dark uses the
-      // lifted #6191F3 from the scheme, light #1D4ED8).
+      // lifted #6191F3 from the scheme, light #0073E7).
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: scheme.primary,
         foregroundColor: Colors.white,
@@ -312,7 +312,7 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
 
 /// Per-chat colour scheme (v1.1.35): there is NO per-chat accent
 /// any more — the feature was removed. Every chat uses the app
-/// theme's default Buraq blue (#1D4ED8 light / #6191F3 dark).
+/// theme's default buraq blue (#0073E7 light / #6191F3 dark).
 /// This helper stays so call sites read one place, and so a
 /// previously saved custom accent can never leak back in.
 ColorScheme chatScheme(BuildContext context) => Theme.of(context).colorScheme;

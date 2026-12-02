@@ -87,7 +87,10 @@ class MediaDownloader {
   /// null when there is nothing to download or the download
   /// failed (offline — the bubble keeps its "Tap to download"
   /// retry, and opening the chat retries). Never throws.
-  static Future<ChatMessage?> downloadAndAttach(ChatMessage m) async {
+  static Future<ChatMessage?> downloadAndAttach(
+    ChatMessage m, {
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+  }) async {
     final mediaId = m.mediaId;
     if (mediaId == null || mediaId.isEmpty) return null;
     try {
@@ -106,7 +109,11 @@ class MediaDownloader {
       if (token == null) return null;
       _inFlight.add(mediaId);
       try {
-        final bytes = await ApiClient().downloadMedia(token, mediaId);
+        final bytes = await ApiClient().downloadMedia(
+          token,
+          mediaId,
+          onProgress: onProgress,
+        );
         await file.writeAsBytes(bytes);
         final attached = _withPath(m, path, bytes.length);
         await ChatStore.instance.upsert(m.chatId, attached);

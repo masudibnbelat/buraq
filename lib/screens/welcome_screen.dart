@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
 import 'auth_screen.dart';
@@ -27,19 +28,16 @@ class WelcomeScreen extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              // Real app icon as the logo (assets/app_logo.png is the
-              // black-'b' launcher icon) — no drawn 'b' text any more.
-              ClipOval(
-                child: Image.asset(
-                  'assets/app_logo.png',
-                  width: logoSize,
-                  height: logoSize,
-                  fit: BoxFit.cover,
-                ),
+              // Blue 'b' logo (v1.4.5): traced SVG of the launcher
+              // icon, transparent — no background, no oval crop.
+              SvgPicture.asset(
+                'assets/app_logo.svg',
+                width: logoSize,
+                height: logoSize,
               ),
               SizedBox(height: Responsive.hPct(context, 0.03)),
               const Text(
-                'Welcome to Buraq',
+                'Welcome to buraq',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
               ),

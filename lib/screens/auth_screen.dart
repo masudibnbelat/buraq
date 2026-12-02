@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../models/models.dart';
 import '../services/api_client.dart';
@@ -207,7 +208,7 @@ class _AuthScreenState extends State<AuthScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('Buraq')),
+      appBar: AppBar(title: const Text('buraq')),
       body: SingleChildScrollView(
         padding: EdgeInsets.all(Responsive.horizontalPadding(context) + 8),
         child: Center(
@@ -225,16 +226,12 @@ class _AuthScreenState extends State<AuthScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SizedBox(height: Responsive.hPct(context, 0.02)),
-        // Real app logo (v1.1.16 asset, v1.1.22): the black-'b'
-        // launcher icon — no drawn 'b' text any more.
+        // Blue 'b' logo (v1.4.5): traced SVG, transparent.
         Center(
-          child: ClipOval(
-            child: Image.asset(
-              'assets/app_logo.png',
-              width: 72,
-              height: 72,
-              fit: BoxFit.cover,
-            ),
+          child: SvgPicture.asset(
+            'assets/app_logo.svg',
+            width: 72,
+            height: 72,
           ),
         ),
         const SizedBox(height: 20),

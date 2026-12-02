@@ -63,13 +63,13 @@ class _UserAvatarState extends State<UserAvatar> {
       children: [
         CircleAvatar(
           radius: widget.radius,
-          // No photo: light purple background + deep purple letter
-          // (v1.4.2) — the old solid teal/grey letter tile looked
-          // heavy; this reads soft and modern in both themes. A real
+          // No photo: ONE colour only — the app blue (v1.4.5).
+          // Light blue tile + the same blue letter, so every
+          // no-DP avatar looks the same in both themes. A real
           // photo keeps the passed colour behind it as before.
           backgroundColor: showAnyImage
               ? widget.color
-              : const Color(0xFFEDE7F6),
+              : Theme.of(context).colorScheme.primaryContainer,
           backgroundImage: showFile
               ? FileImage(widget.imageFile!)
               : showImage
@@ -93,7 +93,7 @@ class _UserAvatarState extends State<UserAvatar> {
               : Text(
                   initial,
                   style: TextStyle(
-                    color: const Color(0xFF6D28D9),
+                    color: Theme.of(context).colorScheme.primary,
                     fontWeight: FontWeight.bold,
                     fontSize: widget.radius * 0.8,
                   ),
@@ -208,4 +208,57 @@ Future<void> showInfoDialog(BuildContext context, String title, String body) {
       ],
     ),
   );
+}
+
+/// Staggered entrance (v1.4.5): fades in and slides up a little,
+/// starting after [delay]. Used by the New chat / New group sheets
+/// and the group-create screen — each block pops in one after
+/// another instead of appearing all at once.
+class SlideFadeIn extends StatefulWidget {
+  const SlideFadeIn({super.key, required this.delay, required this.child});
+  final Duration delay;
+  final Widget child;
+
+  @override
+  State<SlideFadeIn> createState() => _SlideFadeInState();
+}
+
+class _SlideFadeInState extends State<SlideFadeIn>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 350),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    Future.delayed(widget.delay, () {
+      if (mounted) _ctrl.forward();
+    });
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, child) {
+        final t = Curves.easeOut.transform(_ctrl.value);
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, 16 * (1 - t)),
+            child: child,
+          ),
+        );
+      },
+      child: widget.child,
+    );
+  }
 }

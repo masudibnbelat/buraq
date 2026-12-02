@@ -38,7 +38,7 @@ class ChatMessage {
     this.replyTo,
     this.durationSec = 0,
     this.playbackSpeed = 1.0,
-    List<String>? reactions,
+    Map<String, String>? reactions,
     this.filePath,
     this.fileName,
     this.fileSizeBytes = 0,
@@ -50,7 +50,7 @@ class ChatMessage {
     this.viewOnce = false,
     this.viewOnceOpened = false,
     List<double>? waveform,
-  }) : reactions = reactions ?? [],
+  }) : reactions = reactions ?? {},
        readBy = readBy ?? [],
        waveform = waveform ?? const [];
 
@@ -74,6 +74,21 @@ class ChatMessage {
   /// Transient UI state only — never persisted (see toJson).
   double uploadProgress;
 
+  /// Upload amount + speed (v1.4.5): bytes sent / total + the
+  /// measured average speed (bytes/second). Transient — never
+  /// persisted, like uploadProgress above.
+  int uploadSentBytes = 0;
+  int uploadTotalBytes = 0;
+  double uploadSpeedBps = 0;
+
+  /// Download amount + speed (v1.4.5): bytes received / total +
+  /// average speed, plus [downloadInProgress] from tap until the
+  /// file lands or fails. Transient — never persisted.
+  int downloadReceivedBytes = 0;
+  int downloadTotalBytes = 0;
+  double downloadSpeedBps = 0;
+  bool downloadInProgress = false;
+
   bool isRead;
   bool isSending;
 
@@ -95,7 +110,22 @@ class ChatMessage {
   final String? replyTo;
   final int durationSec;
   double playbackSpeed;
-  final List<String> reactions;
+
+  /// Reactions (v1.4.5): one emoji per person, keyed by username —
+  /// so both sides can react and the counts work. The map itself is
+  /// mutable (entries are added/removed in place); only the
+  /// reference is final.
+  final Map<String, String> reactions;
+
+  /// Reaction chip text (v1.4.5): each distinct emoji once, plus
+  /// the total count when more than one person reacted — "❤️ 2"
+  /// when both picked ❤️, "❤️ 😂 2" when they differ.
+  String get reactionLabel {
+    if (reactions.isEmpty) return '';
+    final distinct = reactions.values.toSet().toList();
+    final label = distinct.join(' ');
+    return reactions.length > 1 ? '$label ${reactions.length}' : label;
+  }
 
   /// Local file for image / video / voice / document / drawing
   /// messages (path inside the app documents directory). Null for
@@ -186,9 +216,7 @@ class ChatMessage {
           : DateTime.tryParse(j['scheduledFor'] as String),
       replyTo: j['replyTo'] as String?,
       durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
-      reactions:
-          (j['reactions'] as List?)?.map((e) => e.toString()).toList() ??
-          <String>[],
+      reactions: _reactionsFromJson(j['reactions']),
       filePath: j['filePath'] as String?,
       fileName: j['fileName'] as String?,
       fileSizeBytes: (j['fileSizeBytes'] as num?)?.toInt() ?? 0,
@@ -203,6 +231,20 @@ class ChatMessage {
           const [],
     );
   }
+}
+
+/// Backwards-compatible reactions parse (v1.4.5): the new format
+/// is a username -> emoji map. Old saves stored a plain list with
+/// just MY reaction — it comes back under the legacy 'me' key, and
+/// my next reaction replaces it with my real username.
+Map<String, String> _reactionsFromJson(dynamic raw) {
+  if (raw is Map) {
+    return raw.map((k, v) => MapEntry(k.toString(), v.toString()));
+  }
+  if (raw is List && raw.isNotEmpty) {
+    return {'me': raw.first.toString()};
+  }
+  return <String, String>{};
 }
 
 /// Backwards-compatible status parse: explicit `status` wins; old

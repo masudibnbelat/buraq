@@ -125,8 +125,9 @@ class CallService {
   /// The old code only had a speaker on/off bool — there was no way
   /// to pick Bluetooth at all. The UI shows this as one button that
   /// opens a sheet with the three choices.
-  final ValueNotifier<AudioOutput> audioOutput =
-      ValueNotifier(AudioOutput.earpiece);
+  final ValueNotifier<AudioOutput> audioOutput = ValueNotifier(
+    AudioOutput.earpiece,
+  );
 
   /// True when a Bluetooth audio device was seen in the last
   /// enumerateDevices() scan (v1.1.36). The sheet shows it so the
@@ -190,6 +191,7 @@ class CallService {
   Timer? _noAnswerTimer;
   Timer? _elapsedTimer;
   Timer? _autoResetTimer;
+
   /// Renderers initialised — a ValueNotifier (v1.1.34) so
   /// CallScreen rebuilds the moment they are ready. The old plain
   /// bool was read once at build time: a screen built before
@@ -337,6 +339,9 @@ class CallService {
     _peerRingingSub ??= ChatService.instance.peerRinging.listen((to) {
       if (status.value == CallStatus.calling && to == peerUsername) {
         _peerRangViaPush = true;
+        // The server rang the peer via push (v1.4.5): their phone
+        // IS ringing, so show "Ringing…" like the direct signal.
+        peerRinging.value = true;
       }
     });
   }
@@ -345,11 +350,28 @@ class CallService {
   /// is logged (print — release-visible) instead of swallowed silently — the old
   /// silent catch is why a missing/failed ringtone could never be
   /// diagnosed. A silent call is still better than a crashed one.
-  Future<void> _playRing(String asset) async {
+  ///
+  /// [viaCallRoute]: the outgoing ringback follows the call's audio
+  /// route (v1.4.5) — speaker for video, earpiece for voice. The
+  /// default media usage is routed to the earpiece once WebRTC
+  /// switches the phone to communication mode, which is why the
+  /// caller heard no ringback at all. The incoming ringtone always
+  /// plays loud on the speaker instead.
+  Future<void> _playRing(String asset, {bool viaCallRoute = false}) async {
     try {
       await _ringPlayer.stop();
       await _ringPlayer.setVolume(1.0);
       await _ringPlayer.setReleaseMode(ReleaseMode.loop);
+      await _ringPlayer.setAudioContext(
+        AudioContext(
+          android: AudioContextAndroid(
+            usageType: AndroidUsageType.voiceCommunicationSignalling,
+            contentType: AndroidContentType.sonification,
+            isSpeakerphoneOn: viaCallRoute ? isVideo : true,
+            audioFocus: AndroidAudioFocus.gainTransient,
+          ),
+        ),
+      );
       await _ringPlayer.play(AssetSource(asset));
     } catch (e) {
       print('Buraq: ringtone failed ($asset): $e');
@@ -401,8 +423,7 @@ class CallService {
     _wasAnswered = false;
     _wasConnected = false;
     _iAmCaller = true;
-    _callId =
-        'out_${peerUsername}_${DateTime.now().millisecondsSinceEpoch}';
+    _callId = 'out_${peerUsername}_${DateTime.now().millisecondsSinceEpoch}';
     _incomingSince = null;
     _peerRangViaPush = false;
     peerRinging.value = false;
@@ -419,7 +440,7 @@ class CallService {
         'isVideo': isVideo,
       });
       // Ringback while it rings — "Calling…" is now audible.
-      unawaited(_playRing('ringback.wav'));
+      unawaited(_playRing('ringback.wav', viaCallRoute: true));
       _noAnswerTimer?.cancel();
       _noAnswerTimer = Timer(_noAnswerTimeout, () {
         if (status.value == CallStatus.calling) {
@@ -751,8 +772,7 @@ class CallService {
     final m = _answeredCalls[peer];
     if (m != null &&
         m.isVideo == isVideo &&
-        DateTime.now().difference(m.endedAt) <
-            const Duration(minutes: 10)) {
+        DateTime.now().difference(m.endedAt) < const Duration(minutes: 10)) {
       return true;
     }
     try {
@@ -766,8 +786,7 @@ class CallService {
       final endedAt = DateTime.fromMillisecondsSinceEpoch(
         (e['endedAtMs'] as num?)?.toInt() ?? 0,
       );
-      return DateTime.now().difference(endedAt) <
-          const Duration(minutes: 10);
+      return DateTime.now().difference(endedAt) < const Duration(minutes: 10);
     } catch (_) {
       return false;
     }
@@ -883,8 +902,7 @@ class CallService {
     try {
       existing = await ChatStore.instance.load(chatId);
     } catch (_) {}
-    if (envelopeId.isNotEmpty &&
-        existing.any((m) => m.id == envelopeId)) {
+    if (envelopeId.isNotEmpty && existing.any((m) => m.id == envelopeId)) {
       return null;
     }
     final now = DateTime.now();
@@ -1203,8 +1221,7 @@ class CallService {
     isMuted.value = false;
     isVideoOn.value = true;
     isSpeakerOn.value = isVideo;
-    audioOutput.value =
-        isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
+    audioOutput.value = isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
     if (isVideo) {
       try {
         await Helper.setSpeakerphoneOn(true);
@@ -1411,7 +1428,9 @@ class CallService {
         // missed-call envelope arriving later dedups against it
         // in recordMissedCall instead of stacking a second row.
         if (remoteAnswered && remotePeer.isNotEmpty) {
-          unawaited(_persistAnsweredCall(remotePeer, remoteVideo, remoteDuration));
+          unawaited(
+            _persistAnsweredCall(remotePeer, remoteVideo, remoteDuration),
+          );
           if (remoteWasConnected && remoteCallId.isNotEmpty) {
             unawaited(
               _writeCallHistoryRow(
@@ -1479,9 +1498,7 @@ class CallService {
           ),
         );
       }
-    } else if (wasIncomingUnanswered &&
-        peer.isNotEmpty &&
-        callId.isNotEmpty) {
+    } else if (wasIncomingUnanswered && peer.isNotEmpty && callId.isNotEmpty) {
       unawaited(
         _writeCallHistoryRow(
           peer: peer,

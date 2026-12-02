@@ -311,7 +311,8 @@ class _CallScreenState extends State<CallScreen>
               sheetContext: sheetContext,
               icon: Icons.bluetooth_rounded,
               title: 'Bluetooth',
-              subtitle: btName ??
+              subtitle:
+                  btName ??
                   (_svc.bluetoothAvailable.value
                       ? 'Bluetooth device found'
                       : 'No Bluetooth device found — connects automatically when one pairs'),
@@ -343,11 +344,7 @@ class _CallScreenState extends State<CallScreen>
               : Colors.white.withValues(alpha: 0.12),
           shape: BoxShape.circle,
         ),
-        child: Icon(
-          icon,
-          color: Colors.white,
-          size: 22,
-        ),
+        child: Icon(icon, color: Colors.white, size: 22),
       ),
       title: Text(
         title,
@@ -650,167 +647,167 @@ class _CallScreenState extends State<CallScreen>
         return Container(
           decoration: const BoxDecoration(gradient: _bgGradient),
           child: Stack(
-        children: [
-          if (showSelfFullScreen)
-            Positioned.fill(
-              child: RTCVideoView(
-                _svc.localRenderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                mirror: true,
-              ),
-            ),
-          if (showSelfFullScreen)
-            Positioned.fill(
-              child: Container(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.black.withValues(alpha: 0.45),
-                      Colors.transparent,
-                      Colors.black.withValues(alpha: 0.65),
-                    ],
+            children: [
+              if (showSelfFullScreen)
+                Positioned.fill(
+                  child: RTCVideoView(
+                    _svc.localRenderer,
+                    objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                    mirror: true,
                   ),
                 ),
-              ),
-            ),
-          SafeArea(
-            child: Column(
-              children: [
-                const Spacer(),
-                if (!showSelfFullScreen) _pulsingAvatar(56),
-                const SizedBox(height: 20),
-                Text(
-                  name,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 26,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '@${_svc.peerUsername}',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.65),
-                    fontSize: 14,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                _statusPill(subtitle),
-                if (accept && _svc.lastError.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 32),
-                    child: Text(
-                      _svc.lastError,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.8),
-                        fontSize: 13,
+              if (showSelfFullScreen)
+                Positioned.fill(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Colors.black.withValues(alpha: 0.45),
+                          Colors.transparent,
+                          Colors.black.withValues(alpha: 0.65),
+                        ],
                       ),
                     ),
                   ),
-                ],
-                const Spacer(),
-                // Outgoing call: mute / video / switch / audio are
-                // live while it rings (v1.1.36) — the local stream
-                // already exists, so these work before answer.
-                // Incoming keeps only Receive / Decline: there is
-                // no local stream yet to mute.
-                if (!accept) ...[
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      ValueListenableBuilder<bool>(
-                        valueListenable: _svc.isMuted,
-                        builder: (_, muted, _) => _roundButton(
-                          icon: muted
-                              ? Icons.mic_off_rounded
-                              : Icons.mic_rounded,
-                          isActive: muted,
-                          size: 48,
-                          onPressed: _svc.toggleMute,
-                        ),
-                      ),
-                      if (_svc.isVideo) ...[
-                        const SizedBox(width: 16),
-                        _roundButton(
-                          icon: videoOn
-                              ? Icons.videocam_rounded
-                              : Icons.videocam_off_rounded,
-                          isActive: !videoOn,
-                          size: 48,
-                          onPressed: _svc.toggleVideo,
-                        ),
-                        const SizedBox(width: 16),
-                        _roundButton(
-                          icon: Icons.cameraswitch_rounded,
-                          size: 48,
-                          spinTurns: _switchTurns,
-                          onPressed: () {
-                            setState(() => _switchTurns += 0.5);
-                            unawaited(_svc.switchCamera());
-                          },
-                        ),
-                      ],
-                      const SizedBox(width: 16),
-                      ValueListenableBuilder<AudioOutput>(
-                        valueListenable: _svc.audioOutput,
-                        builder: (_, output, _) => _roundButton(
-                          icon: _audioIcon(output),
-                          size: 48,
-                          onPressed: _showAudioSheet,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                ],
-                ValueListenableBuilder<bool>(
-                  valueListenable: _svc.accepting,
-                  builder: (_, accepting, _) => Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      if (accept) ...[
-                        _labelledButton(
-                          icon: Icons.call_rounded,
-                          label: accepting ? 'Connecting…' : 'Receive',
-                          background: Colors.green,
-                          busy: accepting,
-                          onPressed: accepting
-                              ? null
-                              : () async {
-                                  final ok = await _svc.acceptIncoming();
-                                  if (!ok && mounted) {
-                                    showInfoSnack(
-                                      context,
-                                      _svc.lastError.isEmpty
-                                          ? 'Could not answer the call.'
-                                          : _svc.lastError,
-                                    );
-                                  }
-                                },
-                        ),
-                        const SizedBox(width: 56),
-                      ],
-                      _labelledButton(
-                        icon: Icons.call_end_rounded,
-                        label: accept ? 'Decline' : 'End',
-                        background: Colors.red,
-                        onPressed: () =>
-                            accept ? _svc.declineIncoming() : _svc.hangup(),
-                      ),
-                    ],
-                  ),
                 ),
-                const SizedBox(height: 36),
-              ],
-            ),
+              SafeArea(
+                child: Column(
+                  children: [
+                    const Spacer(),
+                    if (!showSelfFullScreen) _pulsingAvatar(56),
+                    const SizedBox(height: 20),
+                    Text(
+                      name,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 26,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '@${_svc.peerUsername}',
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.65),
+                        fontSize: 14,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    _statusPill(subtitle),
+                    if (accept && _svc.lastError.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 32),
+                        child: Text(
+                          _svc.lastError,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.8),
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const Spacer(),
+                    // Outgoing call: mute / video / switch / audio are
+                    // live while it rings (v1.1.36) — the local stream
+                    // already exists, so these work before answer.
+                    // Incoming keeps only Receive / Decline: there is
+                    // no local stream yet to mute.
+                    if (!accept) ...[
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          ValueListenableBuilder<bool>(
+                            valueListenable: _svc.isMuted,
+                            builder: (_, muted, _) => _roundButton(
+                              icon: muted
+                                  ? Icons.mic_off_rounded
+                                  : Icons.mic_rounded,
+                              isActive: muted,
+                              size: 48,
+                              onPressed: _svc.toggleMute,
+                            ),
+                          ),
+                          if (_svc.isVideo) ...[
+                            const SizedBox(width: 16),
+                            _roundButton(
+                              icon: videoOn
+                                  ? Icons.videocam_rounded
+                                  : Icons.videocam_off_rounded,
+                              isActive: !videoOn,
+                              size: 48,
+                              onPressed: _svc.toggleVideo,
+                            ),
+                            const SizedBox(width: 16),
+                            _roundButton(
+                              icon: Icons.cameraswitch_rounded,
+                              size: 48,
+                              spinTurns: _switchTurns,
+                              onPressed: () {
+                                setState(() => _switchTurns += 0.5);
+                                unawaited(_svc.switchCamera());
+                              },
+                            ),
+                          ],
+                          const SizedBox(width: 16),
+                          ValueListenableBuilder<AudioOutput>(
+                            valueListenable: _svc.audioOutput,
+                            builder: (_, output, _) => _roundButton(
+                              icon: _audioIcon(output),
+                              size: 48,
+                              onPressed: _showAudioSheet,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 20),
+                    ],
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _svc.accepting,
+                      builder: (_, accepting, _) => Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (accept) ...[
+                            _labelledButton(
+                              icon: Icons.call_rounded,
+                              label: accepting ? 'Connecting…' : 'Receive',
+                              background: Colors.green,
+                              busy: accepting,
+                              onPressed: accepting
+                                  ? null
+                                  : () async {
+                                      final ok = await _svc.acceptIncoming();
+                                      if (!ok && mounted) {
+                                        showInfoSnack(
+                                          context,
+                                          _svc.lastError.isEmpty
+                                              ? 'Could not answer the call.'
+                                              : _svc.lastError,
+                                        );
+                                      }
+                                    },
+                            ),
+                            const SizedBox(width: 56),
+                          ],
+                          _labelledButton(
+                            icon: Icons.call_end_rounded,
+                            label: accept ? 'Decline' : 'End',
+                            background: Colors.red,
+                            onPressed: () =>
+                                accept ? _svc.declineIncoming() : _svc.hangup(),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 36),
+                  ],
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
         );
       },
     );
@@ -878,9 +875,7 @@ class _CallScreenState extends State<CallScreen>
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
-            onTap: () => setState(
-              () => _controlsVisible = !_controlsVisible,
-            ),
+            onTap: () => setState(() => _controlsVisible = !_controlsVisible),
           ),
         ),
         // Name + timer on top.
@@ -893,30 +888,30 @@ class _CallScreenState extends State<CallScreen>
               opacity: _controlsVisible ? 1 : 0,
               duration: const Duration(milliseconds: 250),
               child: Column(
-              children: [
-                const SizedBox(height: 8),
-                if (video)
-                  Text(
-                    name,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                if (connecting) ...[
+                children: [
                   const SizedBox(height: 8),
-                  _statusPill('Connecting…'),
-                ],
-                ValueListenableBuilder<Duration>(
-                  valueListenable: _svc.elapsed,
-                  builder: (_, d, _) => Text(
-                    _format(d),
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.7),
+                  if (video)
+                    Text(
+                      name,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  if (connecting) ...[
+                    const SizedBox(height: 8),
+                    _statusPill('Connecting…'),
+                  ],
+                  ValueListenableBuilder<Duration>(
+                    valueListenable: _svc.elapsed,
+                    builder: (_, d, _) => Text(
+                      _format(d),
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.7),
+                      ),
                     ),
                   ),
-                ),
                 ],
               ),
             ),
@@ -1050,8 +1045,7 @@ class _CallControlButtonState extends State<_CallControlButton> {
           decoration: BoxDecoration(
             color: widget.isActive
                 ? activeBg
-                : widget.background ??
-                    Colors.white.withValues(alpha: 0.15),
+                : widget.background ?? Colors.white.withValues(alpha: 0.15),
             shape: BoxShape.circle,
           ),
           child: Center(

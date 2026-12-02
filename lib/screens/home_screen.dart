@@ -22,6 +22,7 @@ import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
+import 'app_lock_screen.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
 import 'group_create_screen.dart';
@@ -73,6 +74,10 @@ class _HomeScreenState extends State<HomeScreen> {
   int _tab = 0;
   late final List<Widget> _pages;
 
+  /// Bumped on every Settings-tab tap: Settings smoothly scrolls
+  /// back to the top (v1.4.5).
+  final _settingsScrollSignal = ValueNotifier<int>(0);
+
   static const _tabs = [
     // Messenger-style bubble (blue + white bolt when selected —
     // custom _MessengerIcon below, not the plain bubble).
@@ -97,6 +102,7 @@ class _HomeScreenState extends State<HomeScreen> {
         themeController: widget.themeController,
         onLogout: widget.onLogout,
         onAccountGone: widget.onAccountGone,
+        scrollTopSignal: _settingsScrollSignal,
       ),
     ];
   }
@@ -137,7 +143,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final selected = _tab == index;
     final (icon, selectedIcon, label) = _tabs[index];
     return GestureDetector(
-      onTap: () => setState(() => _tab = index),
+      onTap: () {
+        setState(() => _tab = index);
+        // Tapping Settings (re-)opens it at the top (v1.4.5).
+        if (index == 2) _settingsScrollSignal.value++;
+      },
       behavior: HitTestBehavior.opaque,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 250),
@@ -210,6 +220,12 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
   }
+
+  @override
+  void dispose() {
+    _settingsScrollSignal.dispose();
+    super.dispose();
+  }
 }
 
 /// The Chats tab: stories row + username search + real chat list +
@@ -230,7 +246,7 @@ class ChatListPage extends StatefulWidget {
 
 /// Inbox filter pills under the search bar (v1.1.26, People added
 /// v1.4.2): All / People / Group / Request.
-enum _InboxFilter { all, people, group, request }
+enum _InboxFilter { all, people, group, request, hidden }
 
 class _ChatListPageState extends State<ChatListPage> {
   final _searchCtrl = TextEditingController();
@@ -281,6 +297,29 @@ class _ChatListPageState extends State<ChatListPage> {
   // new message lands at the top — glide there instead of jumping.
   final ScrollController _listController = ScrollController();
 
+  // First-open scroll (v1.4.5): the very first time the inbox shows
+  // after an app launch, glide to the top (offset 0, newest chats)
+  // — once only. Leaving the inbox and coming back later in the
+  // same session keeps the scroll position exactly where it was
+  // (the stable list key above makes that possible).
+  bool _didFirstScroll = false;
+
+  /// Glide to the top once, after the first load lays the list out.
+  /// A no-op when already at the top.
+  void _scrollToTopOnce() {
+    if (_didFirstScroll) return;
+    _didFirstScroll = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_listController.hasClients) return;
+      if (_listController.offset <= 0) return;
+      _listController.animateTo(
+        0,
+        duration: const Duration(milliseconds: 400),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
   // Real chats only: accepted + outgoing-pending, from local state.
   List<ChatItem> _chats = <ChatItem>[];
   // Pinned chat ids (long-press a chat to pin/unpin).
@@ -296,7 +335,6 @@ class _ChatListPageState extends State<ChatListPage> {
   // FriendRequestStore — see _deleteChat).
   Set<String> _deletedGroupIds = {};
   bool _showArchived = false;
-  bool _showHidden = false;
   bool _hiddenUnlocked = false;
   // Local display-name overrides, set from inside a chat.
   Map<String, String> _displayNames = {};
@@ -404,7 +442,7 @@ class _ChatListPageState extends State<ChatListPage> {
       builder: (ctx) => AlertDialog(
         title: const Text('Notifications are off'),
         content: const Text(
-          'Buraq can\'t show new-message or incoming-call banners while notifications are off. Turn them on to hear new messages and calls.',
+          'buraq can\'t show new-message or incoming-call banners while notifications are off. Turn them on to hear new messages and calls.',
         ),
         actions: [
           TextButton(
@@ -680,6 +718,7 @@ class _ChatListPageState extends State<ChatListPage> {
       _deletedGroupIds = deletedGroups;
       _chats = chats;
     });
+    _scrollToTopOnce();
     await _loadGroupsInBackground();
     unawaited(_refreshProfiles());
   }
@@ -972,7 +1011,7 @@ class _ChatListPageState extends State<ChatListPage> {
     // one of THEIR messages. Never a new bubble and never a
     // notification — apply it to the saved history in place and
     // update the inbox preview to the tombstone / new text.
-    if (msg.kind == 'delete' || msg.kind == 'edit') {
+    if (msg.kind == 'delete' || msg.kind == 'edit' || msg.kind == 'react') {
       unawaited(_applyRemoteDeleteEdit(msg, chatId, from));
       return;
     }
@@ -1060,6 +1099,18 @@ class _ChatListPageState extends State<ChatListPage> {
       final i = messages.indexWhere((m) => m.id == targetId);
       if (i < 0) return;
       final target = messages[i];
+      if (msg.kind == 'react') {
+        // One emoji per person (v1.4.5): empty emoji clears it.
+        // No inbox preview change — reactions are not messages.
+        final emoji = payload['emoji'] as String? ?? '';
+        if (emoji.isEmpty) {
+          target.reactions.remove(from);
+        } else {
+          target.reactions[from] = emoji;
+        }
+        await ChatStore.instance.save(chatId, messages);
+        return;
+      }
       if (msg.kind == 'delete') {
         target.text = '@$from deleted this message';
         target.deletedBy = from;
@@ -1200,8 +1251,8 @@ class _ChatListPageState extends State<ChatListPage> {
   }
 
   /// Hide: removes the chat from the main list AND from Archived.
-  /// It lives under "Hidden chats", which asks for the app-lock PIN
-  /// when the app lock is turned on.
+  /// It lives in the Hidden filter only, which asks for the
+  /// app-lock PIN when the app lock is turned on.
   Future<void> _toggleHidden(ChatItem chat) async {
     final prefs = await SharedPreferences.getInstance();
     final hidden = Set<String>.of(_hiddenIds);
@@ -1219,71 +1270,39 @@ class _ChatListPageState extends State<ChatListPage> {
     }
   }
 
-  /// Unlock the Hidden section: no app lock set -> just open it;
-  /// app lock on -> ask for its PIN (same PIN as the app lock).
-  Future<void> _unlockHidden() async {
+  /// Hidden filter gate (v1.4.5): tapping the Hidden pill locks
+  /// the app — the full app-lock screen appears, and unlocking
+  /// it opens the Hidden filter. No app lock set -> opens
+  /// directly. Already unlocked this session -> opens at once.
+  /// 3 wrong PIN tries close the app.
+  Future<void> _openHiddenFilter() async {
+    if (_hiddenUnlocked) {
+      setState(() => _filter = _InboxFilter.hidden);
+      return;
+    }
     if (!AppLockService.instance.enabled) {
       setState(() {
         _hiddenUnlocked = true;
-        _showHidden = true;
+        _filter = _InboxFilter.hidden;
       });
       return;
     }
-    final ctrl = TextEditingController();
-    var error = '';
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Hidden chats'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: ctrl,
-                obscureText: true,
-                keyboardType: TextInputType.number,
-                autofocus: true,
-                decoration: const InputDecoration(labelText: 'App lock PIN'),
-                onSubmitted: (_) async {
-                  final good = await AppLockService.instance.verify(
-                    ctrl.text.trim(),
-                  );
-                  if (ctx.mounted) Navigator.pop(ctx, good);
-                },
-              ),
-              if (error.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(error, style: const TextStyle(color: Colors.red)),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                final good = await AppLockService.instance.verify(
-                  ctrl.text.trim(),
-                );
-                if (!good) {
-                  setDialogState(() => error = 'Wrong PIN. Try again.');
-                  return;
-                }
-                if (ctx.mounted) Navigator.pop(ctx, true);
-              },
-              child: const Text('Unlock'),
-            ),
-          ],
+    final ok = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (routeCtx) => AppLockScreen(
+          mode: AppLockMode.unlock,
+          title: 'Hidden chats',
+          onSuccess: () => Navigator.pop(routeCtx, true),
+          maxAttempts: 3,
+          onTooManyAttempts: () => exit(0),
         ),
       ),
     );
     if (ok == true && mounted) {
       setState(() {
         _hiddenUnlocked = true;
-        _showHidden = true;
+        _filter = _InboxFilter.hidden;
       });
     }
   }
@@ -1669,34 +1688,128 @@ class _ChatListPageState extends State<ChatListPage> {
     );
   }
 
+  /// New chat / New group sheet (v1.4.5): rounded top, drag
+  /// handle, two big modern tiles with tinted icon tiles and
+  /// subtitles — each tile slides and fades in one after another.
   void _showNewSheet() {
     showModalBottomSheet<void>(
       context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.chat_bubble_outline_rounded),
-              title: const Text('New chat'),
-              onTap: () {
-                Navigator.pop(ctx);
-                showInviteSheet(context);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.group_rounded),
-              title: const Text('New group'),
-              onTap: () async {
-                Navigator.pop(ctx);
-                final created = await Navigator.push<Map<String, dynamic>>(
-                  context,
-                  MaterialPageRoute(builder: (_) => const GroupCreateScreen()),
-                );
-                if (created != null) _reloadFromStore();
-              },
-            ),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Drag handle.
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Theme.of(ctx).colorScheme.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 40),
+                child: _newSheetTile(
+                  ctx,
+                  icon: Icons.chat_bubble_rounded,
+                  title: 'New chat',
+                  subtitle: 'Start a 1-1 chat with anyone',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    showInviteSheet(context);
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 120),
+                child: _newSheetTile(
+                  ctx,
+                  icon: Icons.group_rounded,
+                  title: 'New group',
+                  subtitle: 'Create a group with your people',
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    final created = await Navigator.push<Map<String, dynamic>>(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const GroupCreateScreen(),
+                      ),
+                    );
+                    if (created != null) _reloadFromStore();
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// One big tile in the New chat / New group sheet: a
+  /// blue-tinted rounded icon tile, title + subtitle, chevron.
+  Widget _newSheetTile(
+    BuildContext ctx, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(ctx).colorScheme;
+    return Material(
+      color: scheme.surfaceContainerHigh,
+      borderRadius: BorderRadius.circular(20),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Row(
+            children: [
+              Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Icon(icon, size: 24, color: scheme.onPrimaryContainer),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant),
+            ],
+          ),
         ),
       ),
     );
@@ -1713,12 +1826,15 @@ class _ChatListPageState extends State<ChatListPage> {
         .toList();
     // Filter pills (v1.1.26): All = everything; People = 1-1 chats
     // only (no groups, no requests); Group = groups only; Request
-    // = incoming requests + sent requests only.
+    // = incoming requests + sent requests only; Hidden = hidden
+    // chats only (from _chats — visibleChats excludes them).
     final filteredChats = switch (_filter) {
       _InboxFilter.group => visibleChats.where((c) => c.isGroup).toList(),
       _InboxFilter.people =>
         visibleChats.where((c) => !c.isGroup && !c.isRequest).toList(),
       _InboxFilter.request => visibleChats.where((c) => c.isRequest).toList(),
+      _InboxFilter.hidden =>
+        _chats.where((c) => _hiddenIds.contains(c.id)).toList(),
       _InboxFilter.all => visibleChats,
     };
     final pinnedChats = filteredChats
@@ -1729,9 +1845,6 @@ class _ChatListPageState extends State<ChatListPage> {
         .toList();
     final archivedChats = _filter == _InboxFilter.all
         ? _chats.where((c) => _archivedIds.contains(c.id)).toList()
-        : <ChatItem>[];
-    final hiddenChats = _filter == _InboxFilter.all
-        ? _chats.where((c) => _hiddenIds.contains(c.id)).toList()
         : <ChatItem>[];
     return Scaffold(
       floatingActionButton: FloatingActionButton(
@@ -1766,7 +1879,7 @@ class _ChatListPageState extends State<ChatListPage> {
                       children: [
                         Expanded(
                           child: Text(
-                            'Buraq',
+                            'buraq',
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
                                   fontWeight: FontWeight.bold,
@@ -1873,9 +1986,15 @@ class _ChatListPageState extends State<ChatListPage> {
                 duration: const Duration(milliseconds: 250),
                 child: ListView(
                   controller: _listController,
-                  key: ValueKey(
-                    'list-${_filter.name}-${_chats.length}-${requests.length}-${_pinnedIds.length}-${_archivedIds.length}-${_hiddenIds.length}',
-                  ),
+                  // Stable key (v1.4.5): only the filter is in the
+                  // key, so the list element — and its scroll
+                  // position — survives new messages, pins and
+                  // archives. The old key changed on every count
+                  // change, which rebuilt the list and reset the
+                  // scroll to the top each time. The filter still
+                  // changes the key, so switching pills keeps its
+                  // AnimatedSwitcher transition.
+                  key: ValueKey('list-${_filter.name}'),
                   padding: const EdgeInsets.only(bottom: 16),
                   children: [
                     // Requests — hidden when empty, and shown only
@@ -1928,6 +2047,18 @@ class _ChatListPageState extends State<ChatListPage> {
                             'No people yet — tap + to message someone.',
                           ),
                         ),
+                    ] else if (_filter == _InboxFilter.hidden) ...[
+                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
+                        const SectionTitle('Hidden'),
+                        ...pinnedChats.map(_chatTile),
+                        ...otherChats.map(_chatTile),
+                      ] else
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                          child: Text(
+                            'No hidden chats — long-press a chat, then Hide.',
+                          ),
+                        ),
                     ] else ...[
                       if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
                         const SectionTitle('Sent requests'),
@@ -1953,27 +2084,6 @@ class _ChatListPageState extends State<ChatListPage> {
                             setState(() => _showArchived = !_showArchived),
                       ),
                       if (_showArchived) ...archivedChats.map(_chatTile),
-                    ],
-                    // Hidden: needs the app-lock PIN when the lock is on.
-                    if (hiddenChats.isNotEmpty) ...[
-                      ListTile(
-                        leading: const Icon(Icons.visibility_off_rounded),
-                        title: Text('Hidden chats (${hiddenChats.length})'),
-                        trailing: Icon(
-                          _hiddenUnlocked && _showHidden
-                              ? Icons.expand_less_rounded
-                              : Icons.lock_rounded,
-                        ),
-                        onTap: () {
-                          if (!_hiddenUnlocked) {
-                            _unlockHidden();
-                          } else {
-                            setState(() => _showHidden = !_showHidden);
-                          }
-                        },
-                      ),
-                      if (_hiddenUnlocked && _showHidden)
-                        ...hiddenChats.map(_chatTile),
                     ],
                     // No "No chats yet" state: Note to self is always
                     // here, so the list is never empty.
@@ -2092,24 +2202,41 @@ class _ChatListPageState extends State<ChatListPage> {
   }
 
   /// Filter pills under the search bar (v1.1.26, People added
-  /// v1.4.2): All / People / Group / Request. Small pills;
-  /// selected = filled primary, unselected = grey surface.
-  /// Tapping one filters the list (see build()).
+  /// v1.4.2, Hidden added v1.4.5): All / People / Group / Request
+  /// / Hidden. Small pills; selected = filled primary, unselected
+  /// = grey surface. Tapping one filters the list (see build());
+  /// Hidden goes through the app-lock gate first.
   Widget _filterPills(ColorScheme scheme) {
     const labels = {
       _InboxFilter.all: 'All',
       _InboxFilter.people: 'People',
       _InboxFilter.group: 'Group',
       _InboxFilter.request: 'Request',
+      _InboxFilter.hidden: 'Hidden',
     };
-    return Row(
-      children: [
-        for (final f in _InboxFilter.values) ...[
-          if (f != _InboxFilter.all) const SizedBox(width: 8),
-          _filterPill(scheme, f, labels[f]!),
+    // Horizontally scrollable (v1.4.5): five pills no longer fit a
+    // narrow phone in one row.
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          for (final f in _InboxFilter.values) ...[
+            if (f != _InboxFilter.all) const SizedBox(width: 8),
+            _filterPill(scheme, f, labels[f]!),
+          ],
         ],
-      ],
+      ),
     );
+  }
+
+  /// A pill tap: Hidden goes through the lock gate, the rest
+  /// switch at once (v1.4.5).
+  void _onFilterTap(_InboxFilter f) {
+    if (f == _InboxFilter.hidden) {
+      unawaited(_openHiddenFilter());
+      return;
+    }
+    setState(() => _filter = f);
   }
 
   Widget _filterPill(ColorScheme scheme, _InboxFilter f, String label) {
@@ -2121,9 +2248,11 @@ class _ChatListPageState extends State<ChatListPage> {
         : f == _InboxFilter.request
         ? FriendRequestStore.instance.incomingList.length +
               _chats.where((c) => c.isRequest).length
+        : f == _InboxFilter.hidden
+        ? _hiddenIds.length
         : 0;
     return GestureDetector(
-      onTap: () => setState(() => _filter = f),
+      onTap: () => _onFilterTap(f),
       behavior: HitTestBehavior.opaque,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),

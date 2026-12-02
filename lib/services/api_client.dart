@@ -441,20 +441,37 @@ class ApiClient {
 
   /// Download-once media (server GET /media/:id). Returns the raw
   /// bytes; the server deletes its copy after this download.
-  Future<List<int>> downloadMedia(String token, String mediaId) async {
-    final res = await _client
-        .get(
-          Uri.parse(
-            '${ApiConfig.baseUrl}/media/$mediaId?token=${Uri.encodeComponent(token)}',
-          ),
-          headers: {'Authorization': 'Bearer $token'},
-        )
-        .timeout(ApiConfig.longTimeout);
-    if (res.statusCode >= 200 && res.statusCode < 300) return res.bodyBytes;
-    throw ApiException(
-      'Could not download media (${res.statusCode}).',
-      kind: ApiErrorKind.serverError,
+  /// Streamed (v1.4.5) so the chat can show live progress:
+  /// [onProgress] is called per chunk with (receivedBytes,
+  /// totalBytes) — total is 0 when the server sends no length.
+  Future<List<int>> downloadMedia(
+    String token,
+    String mediaId, {
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+  }) async {
+    final request = http.Request(
+      'GET',
+      Uri.parse(
+        "${ApiConfig.baseUrl}/media/$mediaId?token=${Uri.encodeComponent(token)}",
+      ),
     );
+    request.headers['Authorization'] = 'Bearer $token';
+    final streamed = await _client.send(request).timeout(ApiConfig.longTimeout);
+    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      throw ApiException(
+        'Could not download media (${streamed.statusCode}).',
+        kind: ApiErrorKind.serverError,
+      );
+    }
+    final total = streamed.contentLength ?? 0;
+    final bytes = <int>[];
+    var received = 0;
+    await for (final chunk in streamed.stream) {
+      bytes.addAll(chunk);
+      received += chunk.length;
+      onProgress?.call(received, total);
+    }
+    return bytes;
   }
 
   // -- low-level helpers -------------------------------------------------

@@ -34,10 +34,19 @@ class AppLockScreen extends StatefulWidget {
     required this.mode,
     required this.onSuccess,
     this.title,
+    this.maxAttempts,
+    this.onTooManyAttempts,
   });
   final AppLockMode mode;
   final VoidCallback onSuccess;
   final String? title;
+
+  /// Attempt cap (v1.4.5, Hidden filter gate): after this many
+  /// wrong PINs in this screen, [onTooManyAttempts] runs instead
+  /// of showing another error — the caller closes the app.
+  /// Null = the normal app-lock behaviour (5 wrong -> 30s lockout).
+  final int? maxAttempts;
+  final VoidCallback? onTooManyAttempts;
 
   @override
   State<AppLockScreen> createState() => _AppLockScreenState();
@@ -52,6 +61,8 @@ class _AppLockScreenState extends State<AppLockScreen> {
   bool _busy = false;
   String? _error;
   int _lockoutLeft = 0;
+  // Wrong PINs in THIS screen (v1.4.5, attempt cap).
+  int _wrongTries = 0;
   Timer? _timer;
   Timer? _autoTimer;
 
@@ -247,11 +258,24 @@ class _AppLockScreenState extends State<AppLockScreen> {
         // then show the error — he can retype at once.
         _passCtrl.clear();
         _refreshLockout();
+        // Attempt cap (v1.4.5, Hidden filter gate): too many
+        // wrong tries ends the screen at once — the caller closes
+        // the app instead of showing another error.
+        if (widget.maxAttempts != null) {
+          _wrongTries += 1;
+          if (_wrongTries >= widget.maxAttempts!) {
+            widget.onTooManyAttempts?.call();
+            return;
+          }
+        }
         final left = AppLockService.instance.lockoutSecondsLeft;
+        final triesLeft = widget.maxAttempts != null
+            ? widget.maxAttempts! - _wrongTries
+            : AppLockService.instance.failsLeft;
         setState(
           () => _error = left > 0
               ? 'Too many wrong tries. Try again in $left seconds.'
-              : 'Wrong Password — ${AppLockService.instance.failsLeft} tries left.',
+              : 'Wrong Password — $triesLeft tries left.',
         );
         // Keep the keyboard up so he can retry typing at once.
         _showKeyboard(_passFocus);
@@ -494,7 +518,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             Text(
-                              'Buraq',
+                              'buraq',
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,

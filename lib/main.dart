@@ -4,6 +4,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/models.dart';
@@ -79,7 +80,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       final chatId = data['chat_id'] as String? ?? '';
       if (chatId.isEmpty) return;
       final sender =
-          data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
+          data['from_name'] as String? ?? data['from'] as String? ?? 'buraq';
       final preview = data['preview'] as String? ?? 'New message';
       await plugin.show(
         id: NotificationService.messageIdForChat(chatId),
@@ -112,7 +113,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       // NotificationService's call id, so a later cancelCall()
       // clears exactly this notification.
       final caller =
-          data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
+          data['from_name'] as String? ?? data['from'] as String? ?? 'buraq';
       final username = data['from'] as String? ?? '';
       final isVideo = data['is_video'] == 'true';
       // Remember when this caller rang (v1.1.35): a 'missed_call'
@@ -155,7 +156,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     } else {
       final chatId = data['chat_id'] as String? ?? '';
       final caller =
-          data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
+          data['from_name'] as String? ?? data['from'] as String? ?? 'buraq';
       final isVideo = data['is_video'] == 'true';
       // Premature missed push? (v1.1.35 — see the 'call' branch
       // above.) A real no-answer miss arrives >= 30 s after the
@@ -364,7 +365,7 @@ class _LoadingApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Buraq',
+      title: 'buraq',
       debugShowCheckedModeBanner: false,
       home: Scaffold(
         backgroundColor: const Color(0xFF1B1B1B),
@@ -372,12 +373,14 @@ class _LoadingApp extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              ClipOval(
-                child: Image.asset(
-                  'assets/app_logo.png',
-                  width: 96,
-                  height: 96,
-                  fit: BoxFit.cover,
+              // Blue 'b' as white on the dark splash (v1.4.5 SVG).
+              SvgPicture.asset(
+                'assets/app_logo.svg',
+                width: 96,
+                height: 96,
+                colorFilter: const ColorFilter.mode(
+                  Colors.white,
+                  BlendMode.srcIn,
                 ),
               ),
               const SizedBox(height: 28),
@@ -526,7 +529,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       valueListenable: themeController,
       builder: (context, settings, _) {
         return MaterialApp(
-          title: 'Buraq',
+          title: 'buraq',
           debugShowCheckedModeBanner: false,
           navigatorKey: navigatorKey,
           theme: themeController.lightTheme(),
