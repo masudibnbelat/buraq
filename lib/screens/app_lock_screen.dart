@@ -59,6 +59,14 @@ class _AppLockScreenState extends State<AppLockScreen> {
   final _confirmFocus = FocusNode();
   bool _obscure = true;
   bool _busy = false;
+  // One success only (v1.4.6): the PIN auto-submits on the last
+  // digit AND the keyboard Go button also submits — a second
+  // submit after a correct PIN called onSuccess twice, which
+  // popped the lock route AND the route under it (Home), leaving
+  // an empty navigator = black screen. Guarded here, so no caller
+  // can ever double-fire a success (it also stops a wrong PIN
+  // from being counted twice towards the attempt cap).
+  bool _successFired = false;
   String? _error;
   int _lockoutLeft = 0;
   // Wrong PINs in THIS screen (v1.4.5, attempt cap).
@@ -205,7 +213,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
   }
 
   Future<void> _submit() async {
-    if (_lockoutLeft > 0) return;
+    if (_lockoutLeft > 0 || _busy || _successFired) return;
     _autoTimer?.cancel();
     final pass = _passCtrl.text;
     // Digits only (the fields also filter input + show a numeric
@@ -251,6 +259,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
       final ok = await AppLockService.instance.verify(pass);
       if (!mounted) return;
       if (ok) {
+        _successFired = true;
         widget.onSuccess();
       } else {
         // Wrong PIN: clear the field FIRST (its listener clears a

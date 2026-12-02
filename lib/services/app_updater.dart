@@ -97,7 +97,34 @@ class AppUpdater {
   /// 24h (manual checks ignore this key).
   static const _lastAutoCheckKey = 'updater_last_auto_check_ms';
 
+  /// Version the user skipped on entry ("Skip update", v1.4.7) —
+  /// the auto-show does not nag again for this version. A newer
+  /// version still shows. Explicit opens from Settings ignore this.
+  static const _skippedVersionKey = 'skipped_update_version_v1';
+
   bool _checkedThisLaunch = false;
+
+  /// True when the user already skipped this exact version on
+  /// entry — the auto-show stays quiet for it.
+  Future<bool> isVersionSkipped(String version) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_skippedVersionKey) == version;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Remember a skipped version (see [isVersionSkipped]).
+  Future<void> markVersionSkipped(String version) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_skippedVersionKey, version);
+    } catch (_) {
+      // Skipping is a nicety — never fail the update flow for it.
+    }
+  }
+
   String? _currentVersion;
 
   /// Why the last check failed (null when it succeeded, even when

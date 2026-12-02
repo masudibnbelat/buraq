@@ -1,104 +1,68 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../services/app_updater.dart';
 import '../widgets/common.dart';
 
-/// In-app update as a SMALL CENTERED DIALOG, not a full page and
-/// not a bottom sheet (v1.1.25): the About card in Settings and the
-/// "Update available" dialog on Home both open this dialog, and the
-/// check + download happen right inside it.
+/// In-app update as a MODERN, SIMPLE centered dialog (v1.4.7
+/// redesign — the old one had a red "Update available" pill and a
+/// single Download button, and looked bad):
+///
+/// * App logo tile on top, "Update available" title, one version
+///   line ("v1.4.6 → v1.4.7 · 12.4 MB"), release notes when there
+///   are any. No pill, no red anywhere.
+/// * Two buttons, always: "Skip update" (dismisses — and, on the
+///   auto-show from Home, records the version so it does not nag
+///   again for it) and "Update" (downloads, then becomes
+///   "Install update").
+/// * While downloading: a slim progress bar with the % and a
+///   Cancel button. While installing: a spinner + "Installing…".
 ///
 /// The dialog opens ONLY when an update is actually available —
 /// never when up to date (the Settings card just shows "Latest
 /// version" then) and never when the check failed.
 ///
-/// Design (v1.1.23): even smaller and cleaner — ONLY the version
-/// check. One status pill (Latest version / Update available /
-/// Checking… / Couldn't check), one compact Installed-vs-Latest
-/// comparison row, and the action. No icon, no title, no
-/// descriptions, no extra text. While downloading, the action
-/// becomes a ROUND progress ring with the % inside it; while
-/// installing, an indeterminate ring. The dialog is small and
-/// content-sized.
-///
 /// States (kept honest, never a lie):
-/// * an update exists → version cards + Download / Install.
-/// * up to date → green "You are up to date." — only when the
+/// * an update exists → logo + versions + Skip / Update.
+/// * up to date → green "You're up to date." — only when the
 ///   latest version was actually fetched and compared (see
 ///   [AppUpdater.lastKnownLatestVersion]); a failed check never
 ///   claims up-to-date, it says "Couldn't check for updates."
-/// * NO release published on GitHub yet (404) → "No update
-///   published yet" in a neutral tone — NOT a red error. Until a
-///   release (tag + APK) is published in the public repo, there is
-///   simply nothing to download, and no code can invent one.
-/// * rate-limited / offline → the plain reason, in the error colour.
+/// * NO release published yet (404) → "No update published yet"
+///   in a neutral tone — NOT a red error. Until a release (tag +
+///   APK) is published, there is simply nothing to download, and
+///   no code can invent one.
+/// * rate-limited / offline → the plain reason, in plain text.
 ///
 /// Dismissing the dialog mid-download is safe: every setState is
 /// guarded by [mounted], and the download future simply finishes
-/// unseen.
-Future<void> showUpdateDialog(BuildContext context, {UpdateInfo? knownUpdate}) {
+/// unseen. Tapping outside does not dismiss it — Skip or Update
+/// is the choice (the Android back button still closes it).
+Future<void> showUpdateDialog(
+  BuildContext context, {
+  UpdateInfo? knownUpdate,
+  ValueChanged<String>? onSkip,
+}) {
   return showDialog<void>(
     context: context,
+    barrierDismissible: false,
     builder: (_) => Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      child: _UpdateDialog(knownUpdate: knownUpdate),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+      child: _UpdateDialog(knownUpdate: knownUpdate, onSkip: onSkip),
     ),
   );
 }
 
-/// The update arrow the user picked (svgrepo "update-arrow",
-/// viewBox 0 0 28 28), drawn as a Flutter [Path]. The SVG commands
-/// were converted by hand — every `c`/`s` smooth-cubic reflection
-/// resolved to absolute control points, verified against the
-/// original path data:
-///
-/// M22,16 → c(22,20.41)(18.414,24)(14,24) → s(9.586,24)(6,20.41)(6,16)
-/// → s(6,11.59)(9.586,8)(14,8) → arrowhead polygon up to (14,4)
-/// → C(7.375,4)(2,9.371)(2,16) → s(2,22.629)(7.375,28)(14,28)
-/// → s(20.625,28)(26,22.629)(26,16) → H22 → close.
-///
-/// The path is drawn scaled into whatever square [size] the painter
-/// gets, filled with [color] (the theme blue at the call site).
-/// Public (v1.1.22) so the Settings About card can reuse the same
-/// artwork in its round icon.
-class UpdateArrowPainter extends CustomPainter {
-  const UpdateArrowPainter(this.color);
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final scale = size.width / 28;
-    canvas.scale(scale, scale);
-    final path = Path()
-      ..moveTo(22, 16)
-      ..cubicTo(22, 20.41, 18.414, 24, 14, 24)
-      ..cubicTo(9.586, 24, 6, 20.41, 6, 16)
-      ..cubicTo(6, 11.59, 9.586, 8, 14, 8)
-      ..lineTo(16.359, 8.027)
-      ..lineTo(15.195, 9.191)
-      ..lineTo(18.023, 12.019)
-      ..lineTo(24.035, 6)
-      ..lineTo(18.023, 0)
-      ..lineTo(15.195, 2.828)
-      ..lineTo(16.375, 4)
-      ..lineTo(14, 4)
-      ..cubicTo(7.375, 4, 2, 9.371, 2, 16)
-      ..cubicTo(2, 22.629, 7.375, 28, 14, 28)
-      ..cubicTo(20.625, 28, 26, 22.629, 26, 16)
-      ..lineTo(22, 16)
-      ..close();
-    canvas.drawPath(path, Paint()..color = color);
-  }
-
-  @override
-  bool shouldRepaint(covariant UpdateArrowPainter old) => old.color != color;
-}
-
 class _UpdateDialog extends StatefulWidget {
-  const _UpdateDialog({this.knownUpdate});
+  const _UpdateDialog({this.knownUpdate, this.onSkip});
   final UpdateInfo? knownUpdate;
+
+  /// Called with the latest version when the user taps "Skip
+  /// update" — the caller records it so the auto-show does not
+  /// nag again for this version. Null = no recording (explicit
+  /// open from Settings always shows).
+  final ValueChanged<String>? onSkip;
 
   @override
   State<_UpdateDialog> createState() => _UpdateDialogState();
@@ -112,6 +76,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   /// the Latest card showed "—" while the sheet still claimed
   /// "You are up to date."
   String? _latestKnown;
+
+  /// Installed version, for the "v1.4.6 → v1.4.7" line.
+  String? _installedVersion;
   bool _checking = false;
   bool _downloading = false;
   double _progress = 0;
@@ -141,6 +108,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
 
   Future<void> _load() async {
     if (_latest == null) await _check();
+    try {
+      final v = await AppUpdater.instance.currentVersion();
+      if (mounted) setState(() => _installedVersion = v);
+    } catch (_) {
+      // Installed version unknown — the version line just shows
+      // the latest version alone.
+    }
   }
 
   Future<void> _check() async {
@@ -199,6 +173,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     }
   }
 
+  /// "Skip update": record the version (auto-show only) and close.
+  void _skip() {
+    final latest = _latest;
+    if (latest != null) widget.onSkip?.call(latest.version);
+    Navigator.pop(context);
+  }
+
   String _sizeLabel(int bytes) {
     if (bytes <= 0) return '';
     return ' · ${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
@@ -210,178 +191,234 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     final latest = _latest;
     final upToDate = _upToDate;
 
-    // Status pill: one short label for the current state — the only
-    // text in the sheet besides the versions themselves. Green for
-    // latest (same green as the Settings About card), red when an
-    // update is available.
-    final IconData pillIcon;
-    final String pillLabel;
-    final Color pillBg;
-    final Color pillFg;
-    if (_checking) {
-      pillIcon = Icons.refresh_rounded;
-      pillLabel = 'Checking…';
-      pillBg = scheme.surfaceContainerHighest;
-      pillFg = scheme.onSurfaceVariant;
-    } else if (latest != null) {
-      pillIcon = Icons.system_update_rounded;
-      pillLabel = 'Update available';
-      pillBg = scheme.errorContainer;
-      pillFg = scheme.onErrorContainer;
-    } else if (upToDate) {
-      pillIcon = Icons.check_circle_rounded;
-      pillLabel = 'Latest version';
-      pillBg = Colors.green.withValues(alpha: 0.14);
-      pillFg = Colors.green;
-    } else if (_noRelease) {
-      pillIcon = Icons.info_outline_rounded;
-      pillLabel = 'No update published yet';
-      pillBg = scheme.surfaceContainerHighest;
-      pillFg = scheme.onSurfaceVariant;
-    } else if (_error != null) {
-      pillIcon = Icons.error_outline_rounded;
-      pillLabel = "Couldn't check for updates";
-      pillBg = scheme.errorContainer;
-      pillFg = scheme.onErrorContainer;
-    } else {
-      pillIcon = Icons.info_outline_rounded;
-      pillLabel = '';
-      pillBg = scheme.surfaceContainerHighest;
-      pillFg = scheme.onSurfaceVariant;
-    }
-
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 360),
+      constraints: const BoxConstraints(maxWidth: 340),
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+        padding: const EdgeInsets.fromLTRB(24, 24, 24, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Status pill, centred — small (v1.4.4): the old pill
-            // read too big. No X button any more — tapping outside
-            // the dialog (or the back button) closes it.
-            Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: pillBg,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_checking)
-                      SizedBox(
-                        width: 12,
-                        height: 12,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: pillFg,
-                        ),
-                      )
-                    else
-                      Icon(pillIcon, size: 14, color: pillFg),
-                    const SizedBox(width: 5),
-                    Text(
-                      pillLabel,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: pillFg,
-                      ),
-                    ),
-                  ],
+            if (_checking && latest == null) ...[
+              const SizedBox(height: 8),
+              const Center(
+                child: SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CircularProgressIndicator(strokeWidth: 3),
                 ),
               ),
-            ),
-            const SizedBox(height: 14),
-            // Just the new version, big and centred — no
-            // Installed-vs-Latest comparison (v1.1.25).
-            if (latest != null)
-              Text(
-                'v${latest.version}',
+              const SizedBox(height: 16),
+              const Text(
+                'Checking for updates…',
                 textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.w800,
-                ),
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
-            const SizedBox(height: 16),
-            // The only action. While downloading, the button
-            // becomes a BIG round progress ring with the % inside
-            // it (v1.4.4: 96 px, was 64); while installing, a
-            // bigger indeterminate ring too.
-            if (latest != null && _downloadedPath == null) ...[
-              if (_downloading)
-                Center(
-                  child: SizedBox(
-                    width: 96,
-                    height: 96,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        SizedBox.expand(
-                          child: CircularProgressIndicator(
-                            value: _progress,
-                            strokeWidth: 6,
-                          ),
-                        ),
-                        Text(
-                          '${(_progress * 100).round()}%',
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              else
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _download,
-                    icon: const Icon(Icons.download_rounded),
-                    label: Text(
-                      'Download ${latest.version}${_sizeLabel(latest.sizeBytes)}',
-                    ),
-                  ),
-                ),
+              const SizedBox(height: 20),
+              _closeButton(),
             ] else if (latest != null) ...[
-              if (_installing)
-                const Center(
-                  child: SizedBox(
+              // Logo tile, centred.
+              Center(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: SvgPicture.asset(
+                    'assets/app_logo.svg',
                     width: 56,
                     height: 56,
-                    child: CircularProgressIndicator(strokeWidth: 5),
-                  ),
-                )
-              else
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _install,
-                    icon: const Icon(Icons.install_mobile_rounded),
-                    label: const Text('Install update'),
                   ),
                 ),
-            ],
-            // Check errors: the plain reason, one short line.
-            if (_error != null) ...[
-              const SizedBox(height: 10),
-              Text(
-                _error!,
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13, color: scheme.error),
               ),
+              const SizedBox(height: 16),
+              // Title — plain text, no pill, no red.
+              const Text(
+                'Update available',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              // Version line: installed → latest (+ size).
+              Text(
+                _installedVersion == null
+                    ? 'v${latest.version}${_sizeLabel(latest.sizeBytes)}'
+                    : 'v$_installedVersion → v${latest.version}${_sizeLabel(latest.sizeBytes)}',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant),
+              ),
+              // Release notes when there are any.
+              if (latest.notes.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  latest.notes,
+                  textAlign: TextAlign.center,
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.45,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 20),
+              // Action area by download state.
+              if (_downloading) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: _progress,
+                    minHeight: 6,
+                    backgroundColor: scheme.surfaceContainerHighest,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'Downloading… ${(_progress * 100).round()}%',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _cancelButton(),
+              ] else if (_downloadedPath != null) ...[
+                if (_installing) ...[
+                  const Center(
+                    child: SizedBox(
+                      width: 28,
+                      height: 28,
+                      child: CircularProgressIndicator(strokeWidth: 3),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    'Installing…',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ] else
+                  _twoButtons(
+                    left: TextButton(
+                      onPressed: _skip,
+                      child: const Text('Skip update'),
+                    ),
+                    right: FilledButton.icon(
+                      onPressed: _install,
+                      icon: const Icon(Icons.install_mobile_rounded, size: 18),
+                      label: const Text('Install update'),
+                    ),
+                  ),
+              ] else ...[
+                _twoButtons(
+                  left: TextButton(
+                    onPressed: _skip,
+                    child: const Text('Skip update'),
+                  ),
+                  right: FilledButton(
+                    onPressed: _download,
+                    child: const Text('Update'),
+                  ),
+                ),
+              ],
+              // Download errors: the plain reason, one short line.
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ] else if (upToDate) ...[
+              const Center(
+                child: Icon(
+                  Icons.check_circle_rounded,
+                  size: 48,
+                  color: Colors.green,
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                "You're up to date.",
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+              ),
+              if (_latestKnown != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'v$_latestKnown',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 20),
+              _closeButton(),
+            ] else ...[
+              const SizedBox(height: 8),
+              const Center(
+                child: Icon(
+                  Icons.info_outline_rounded,
+                  size: 40,
+                  color: Colors.grey,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                _noRelease
+                    ? 'No update published yet.'
+                    : (_error ?? "Couldn't check for updates."),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 20),
+              _closeButton(),
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  /// Two equal buttons in a row: Skip on the left, the action on
+  /// the right.
+  Widget _twoButtons({required Widget left, required Widget right}) {
+    return Row(
+      children: [
+        Expanded(child: left),
+        const SizedBox(width: 8),
+        Expanded(child: right),
+      ],
+    );
+  }
+
+  Widget _closeButton() {
+    return SizedBox(
+      width: double.infinity,
+      child: TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Close'),
+      ),
+    );
+  }
+
+  Widget _cancelButton() {
+    return SizedBox(
+      width: double.infinity,
+      child: TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
       ),
     );
   }

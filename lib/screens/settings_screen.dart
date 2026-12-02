@@ -956,11 +956,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: Row(
                       children: [
-                        // Blue 'b' SVG (v1.4.5): transparent, no oval.
+                        // Blue-tile 'b' SVG (v1.4.6: 56px, was 40).
                         SvgPicture.asset(
                           'assets/app_logo.svg',
-                          width: 40,
-                          height: 40,
+                          width: 56,
+                          height: 56,
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.035)),
                         Expanded(
@@ -1017,7 +1017,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.bold,
-                              color: scheme.error,
+                              color: scheme.primary,
                             ),
                           )
                         else if (_updateUpToDate)

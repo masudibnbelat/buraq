@@ -463,34 +463,20 @@ class _ChatListPageState extends State<ChatListPage> {
     }
   }
 
+  /// Entry update modal (v1.4.7): as soon as the app opens and an
+  /// update is available, the modern update dialog shows at once
+  /// with two buttons — "Skip update" (records the version, so it
+  /// does not nag again for it) and "Update". A skipped version
+  /// never shows again on entry; a newer one still does.
   Future<void> _checkForAppUpdate() async {
     final info = await AppUpdater.instance.checkOncePerLaunch();
     if (info == null || !mounted) return;
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Update available · ${info.version}'),
-        content: Text(
-          info.notes.isEmpty
-              ? 'A new version of Buraq is out. Download and install it from inside the app — no manual download needed.'
-              : info.notes,
-          maxLines: 6,
-          overflow: TextOverflow.ellipsis,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Later'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              showUpdateDialog(context, knownUpdate: info);
-            },
-            child: const Text('Update'),
-          ),
-        ],
-      ),
+    if (await AppUpdater.instance.isVersionSkipped(info.version)) return;
+    if (!mounted) return;
+    showUpdateDialog(
+      context,
+      knownUpdate: info,
+      onSkip: (v) => AppUpdater.instance.markVersionSkipped(v),
     );
   }
 
@@ -1287,13 +1273,20 @@ class _ChatListPageState extends State<ChatListPage> {
       });
       return;
     }
+    // The pop must happen exactly once: a second pop would remove
+    // Home itself and leave a black screen (see AppLockScreen).
+    var popped = false;
     final ok = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
         builder: (routeCtx) => AppLockScreen(
           mode: AppLockMode.unlock,
           title: 'Hidden chats',
-          onSuccess: () => Navigator.pop(routeCtx, true),
+          onSuccess: () {
+            if (popped) return;
+            popped = true;
+            Navigator.pop(routeCtx, true);
+          },
           maxAttempts: 3,
           onTooManyAttempts: () => exit(0),
         ),
@@ -1824,15 +1817,17 @@ class _ChatListPageState extends State<ChatListPage> {
           (c) => !_archivedIds.contains(c.id) && !_hiddenIds.contains(c.id),
         )
         .toList();
-    // Filter pills (v1.1.26): All = everything; People = 1-1 chats
-    // only (no groups, no requests); Group = groups only; Request
-    // = incoming requests + sent requests only; Hidden = hidden
-    // chats only (from _chats — visibleChats excludes them).
+    // Filter pills (v1.1.26, Request reworked v1.4.7): All =
+    // everything except incoming requests; People = 1-1 chats
+    // only (no groups) — INCLUDING requests I sent; Group =
+    // groups only; Request = incoming requests ONLY (cards, not
+    // rows — while a request is unaccepted it shows nowhere
+    // else); Hidden = hidden chats only (from _chats —
+    // visibleChats excludes them).
     final filteredChats = switch (_filter) {
       _InboxFilter.group => visibleChats.where((c) => c.isGroup).toList(),
-      _InboxFilter.people =>
-        visibleChats.where((c) => !c.isGroup && !c.isRequest).toList(),
-      _InboxFilter.request => visibleChats.where((c) => c.isRequest).toList(),
+      _InboxFilter.people => visibleChats.where((c) => !c.isGroup).toList(),
+      _InboxFilter.request => <ChatItem>[],
       _InboxFilter.hidden =>
         _chats.where((c) => _hiddenIds.contains(c.id)).toList(),
       _InboxFilter.all => visibleChats,
@@ -1997,14 +1992,13 @@ class _ChatListPageState extends State<ChatListPage> {
                   key: ValueKey('list-${_filter.name}'),
                   padding: const EdgeInsets.only(bottom: 16),
                   children: [
-                    // Requests — hidden when empty, and shown only
-                    // on All and Request (never under People/Group:
-                    // a request is neither a person-chat nor a group).
-                    // Accepting one removes it here and the chat
-                    // moves into People + All (see _acceptRequest).
+                    // Requests (v1.4.7): incoming requests live ONLY
+                    // under the Request filter — while unaccepted
+                    // they show in neither All nor People. Accepting
+                    // one removes the card and the chat moves into
+                    // People + All (see _acceptRequest).
                     if (requests.isNotEmpty &&
-                        (_filter == _InboxFilter.all ||
-                            _filter == _InboxFilter.request)) ...[
+                        _filter == _InboxFilter.request) ...[
                       const SectionTitle('Requests'),
                       ...requests.map(
                         (r) => AnimatedSize(
@@ -2060,11 +2054,10 @@ class _ChatListPageState extends State<ChatListPage> {
                           ),
                         ),
                     ] else ...[
-                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
-                        const SectionTitle('Sent requests'),
-                        ...pinnedChats.map(_chatTile),
-                        ...otherChats.map(_chatTile),
-                      ] else if (requests.isEmpty)
+                      // Request filter (v1.4.7): rows are empty by
+                      // design — the incoming requests are the cards
+                      // above. Only the empty state lives here.
+                      if (requests.isEmpty)
                         const Padding(
                           padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
                           child: Text('No requests.'),
@@ -2244,10 +2237,9 @@ class _ChatListPageState extends State<ChatListPage> {
     final count = f == _InboxFilter.group
         ? _chats.where((c) => c.isGroup).length
         : f == _InboxFilter.people
-        ? _chats.where((c) => !c.isGroup && !c.isRequest).length
+        ? _chats.where((c) => !c.isGroup).length
         : f == _InboxFilter.request
-        ? FriendRequestStore.instance.incomingList.length +
-              _chats.where((c) => c.isRequest).length
+        ? FriendRequestStore.instance.incomingList.length
         : f == _InboxFilter.hidden
         ? _hiddenIds.length
         : 0;
@@ -2258,7 +2250,11 @@ class _ChatListPageState extends State<ChatListPage> {
         duration: const Duration(milliseconds: 200),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         decoration: BoxDecoration(
-          color: selected ? scheme.primary : scheme.surfaceContainerHighest,
+          // Darker blue for the selected pill (v1.4.7) — the theme
+          // blue looked too light here.
+          color: selected
+              ? const Color(0xFF1D4ED8)
+              : scheme.surfaceContainerHighest,
           borderRadius: BorderRadius.circular(20),
         ),
         child: Text(

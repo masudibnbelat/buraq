@@ -1,203 +1,238 @@
-# Signal Clone — Flutter Frontend + Live API (v0.2.0)
+<p align="center">
+  <img src="assets/app_logo.svg" width="120" alt="buraq logo">
+</p>
 
-Free, fast, lightweight Signal alternative — Android app + website
-(Flutter Web, runs in the browser). No desktop app. App UI is English
-only, as in the plan.
+<h1 align="center">buraq</h1>
 
-## Live API
+<p align="center">
+  <b>Free, fast, lightweight messaging — Android app + website.</b><br>
+  No ads. No paid features. English only.
+</p>
 
-Base URL (single place to change it): `lib/config/api_config.dart`
+<p align="center">
+  <img src="https://img.shields.io/badge/version-1.4.7-blue" alt="version 1.4.7">
+  <img src="https://img.shields.io/badge/flutter-3.50-02569B" alt="Flutter 3.50">
+  <img src="https://img.shields.io/badge/android-minSdk%2026-3DDC84" alt="Android minSdk 26">
+  <img src="https://img.shields.io/badge/free-forever-brightgreen" alt="Free forever">
+</p>
 
-```dart
-static const String baseUrl = 'https://buraq-server-mnj7.onrender.com';
-```
+---
 
-Live server: Axum (Rust) on Render free tier. WebSocket: `wss://buraq-server-mnj7.onrender.com/ws?token=...`
+## What is buraq
 
-**Render sleep warning:** Render free sleeps after ~15 min idle. The
-first request after a sleep can take ~50 s to wake the server. The app
-uses a 60 s timeout and shows "server waking up…" instead of failing
-straight away — just try again after a minute if it times out.
+buraq is a free messaging app for Android and the web. Chat one-to-one
+or in groups, share photos, videos, voice messages and files, call
+with voice or video, post stories, and keep private chats behind a
+PIN — all in a small, fast app that runs well on low-end phones.
 
-**Change the server for local testing** (edit `baseUrl` in
-`lib/config/api_config.dart`):
-- Android emulator: `http://10.0.2.2:3000`
-- Real phone on the same Wi-Fi: `http://<your-PC-IP>:3000`
-- This PC / web: `http://localhost:3000`
+| | |
+|---|---|
+| 💬 **Chats** | 1-1 and group chats, friend requests, invite link + QR |
+| 📷 **Media** | Photos, videos, voice messages, documents, drawings, photo editor |
+| 📞 **Calls** | Voice and video calls, earpiece / speaker / Bluetooth |
+| ❤️ **Reactions** | React to any message — both sides see it, with counts |
+| ✏️ **Edit & delete** | Edit a sent message, or delete it for everyone |
+| ⏳ **Delete message** | Messages that delete themselves after a time you pick |
+| 📖 **Stories** | Photo, video and text stories with audience control |
+| 🔒 **App lock** | 4-digit PIN lock for the whole app |
+| 🙈 **Hidden chats** | Hide a chat — it only shows in the Hidden filter, behind your PIN |
+| 📝 **Note to self** | Your private notes, on this phone only |
+| 🌗 **Themes** | Light and dark, instant switch |
 
-### What is now REAL (live server)
+> End-to-end encryption is on the roadmap and not yet enabled —
+> messages are relayed through buraq's own service. Do not treat
+> chats as private against the service yet.
 
-- Register / login — `POST /register`, `POST /login`; token persisted
-  with shared_preferences (30 days, server-side). Register returns the
-  12-word recovery phrase once, shown on the recovery screen.
-- Recovery — `POST /recovery/start` (username + DOB = identification
-  only) and `POST /recovery/confirm` (12-word phrase = only proof;
-  new password works 24h later, server-enforced).
-- Username check — `GET /users/:username/exists` and `/public-key`
-  (exact username only) on the search screen and the home screen's
-  "Live chat" starter.
-- Live 1-1 messaging — WebSocket `/ws`: send `{"type":"send",...}`,
-  receive `message` frames, `sent`/`queued` acks, `typing`. Incoming
-  messages arrive live; offline envelopes are delivered on connect.
-- Server health check on the home screen (live / waking up / offline).
+---
 
-### What is still MOCK
+## Screenshots
 
-- **E2EE — NOT enabled yet.** The envelope is base64(plaintext) until
-  the Phase 3 Rust crypto core (X3DH + Double Ratchet) is built. The
-  chat screen shows an amber warning: "E2EE not yet enabled —
-  messages are relayed, not yet end-to-end encrypted." Do not treat
-  live messages as private yet.
-- Stories, calls, screen/camera share, drawing, photo editor, voice
-  recording, scheduled send (stays pending on this phone), media
-  upload/download, app lock, app icon/name change, QR code.
-- The chat list's "Demo chats (offline mock)" are local demo data,
-  shown when the server is unreachable. Live chats are started from
-  the home screen's "Live chat" box or the search screen's live check.
+| Inbox | Chat | Call | Settings |
+|---|---|---|---|
+| <img src="docs/images/inbox.png" width="200" alt="Inbox"> | <img src="docs/images/chat.png" width="200" alt="Chat"> | <img src="docs/images/call.png" width="200" alt="Video call"> | <img src="docs/images/settings.png" width="200" alt="Settings"> |
 
-### What is still to come (later phases)
+---
 
-- Phase 2 — Media: real compress + chunked upload, real voice
-  recording, real scheduled send (WorkManager + AlarmManager)
-- Phase 3 — Real E2EE: Rust crypto core, WebRTC/LiveKit calls,
-  screen/camera share over LiveKit (video-only track for camera
-  share — no mic, no audio track), smooth-video rules (hardware
-  encoding, adaptive bitrate, 480p default / 720p max)
-- Phase 4–6 — Stories (24h encrypted blob), group chat, website as a
-  linked device (QR, Android is primary), username change, recovery
-  with 24-hour delay, custom app lock, themes, performance tests
+## User guide
 
-> **Identity:** Display name: **Buraq** · Project name: **buraq** ·
-> Package: **com.buraq.app** (renamed from the placeholder in v1.1.28;
-> changing it again makes the phone treat it as a different app).
+### Install the app
 
-## How to run (on your PC)
+1. **Get the APK** — download the latest release APK, or install the
+   APK file shared with you.
+2. **Allow the install** — if Android asks, allow *Install unknown
+   apps* for the browser or file manager you downloaded it with,
+   then tap **Install**.
+3. **Open buraq** — tap the blue **b** icon on your home screen.
+
+### Create your account
+
+1. Tap **Register**.
+2. Pick a **username** and a **password** (at least 4 characters
+   each). Usernames are lowercase letters, digits, dots and
+   underscores.
+3. **Save your 12-word recovery phrase** somewhere safe — on paper,
+   not in a chat. It is the only way back into your account if you
+   forget your password.
+4. Tap **Login** with your username and password next time.
+
+> An account that is not used for a month is deleted automatically.
+
+### Start a chat
+
+1. Tap the blue **+** button → **New chat**.
+2. Share your invite link or QR code, or search for someone by
+   username and tap **Send request**.
+3. Your first message is a friend request — the chat starts when
+   they accept it or reply to you.
+
+| <img src="docs/images/inbox.png" width="220" alt="Inbox"> |
+|---|
+
+### Send messages
+
+- Type and send — or hold the mic button for a voice message.
+- Tap **+** to send a photo, video, document or drawing. Photos
+  and videos are compressed before sending, and uploads show live
+  progress (amount + speed).
+- **Long-press a message** to react with an emoji, edit it, delete
+  it for everyone, delete it for yourself, or forward it.
+- **Swipe a message** to reply to it.
+- Tap a PDF or other file to download it, then open it with any
+  app on your phone that can read it.
+
+| <img src="docs/images/chat.png" width="220" alt="Chat"> |
+|---|
+
+### Voice and video calls
+
+1. Open a chat and tap the **phone** or **video** icon at the top.
+2. While it rings you see **Ringing…** and hear the calling sound.
+3. During a call you can mute, switch the camera, and pick
+   earpiece, speaker or Bluetooth.
+
+| <img src="docs/images/call.png" width="220" alt="Video call"> |
+|---|
+
+### Groups and stories
+
+- **New group:** **+** → **New group** — name it, add people by
+  username (0 is fine, the group is just you).
+- **Story:** tap **Your story** on the inbox, pick a photo, video
+  or text, and choose who can see it — Public, Friends or Specific
+  contacts.
+
+### App lock and hidden chats
+
+1. Go to **Settings → App lock** and set a 4-digit PIN. From then
+   on the app asks for the PIN when it opens.
+2. **Hide a chat:** long-press any chat → **Hide chat**. It
+   disappears from All, People and Groups.
+3. **Open it again:** tap the **Hidden** filter pill. The app lock
+   appears — enter your PIN and the Hidden filter opens.
+4. **Unhide:** long-press the chat in the Hidden filter →
+   **Unhide chat**. It returns to All.
+5. **3 wrong PINs** on the Hidden filter close the app. 5 wrong
+   PINs on the app lock freeze it for 30 seconds.
+
+### Settings
+
+| <img src="docs/images/settings.png" width="220" alt="Settings"> |
+|---|
+
+- **Theme:** light or dark, switches instantly and stays.
+- **About:** shows your version and whether an update is available.
+- **Contact developer:** email the developer straight from
+  Settings.
+
+### If a message is slow
+
+If the app was idle for a while, the first message can take up to
+a minute — just try again. Everything else is offline-first:
+photos, videos and voice messages you already received stay on
+your phone and open without a connection.
+
+---
+
+## Developer guide
+
+### Requirements
+
+- **Flutter 3.50.1** (Dart 3.14) — `flutter --version` to check
+- **Android SDK 36** + **JDK 17** for the APK
+- **Git**
+- Chrome for the web build
+
+### Install and run — step by step
 
 ```bash
-cd signal-flutter-frontend
+# 1. Open the project folder
+cd buraq
+
+# 2. Install packages
 flutter pub get
-flutter run            # Android phone / emulator, or Chrome for web
-flutter run -d chrome  # website in the browser
+
+# 3. Run on a connected phone / emulator
+flutter run
+
+# 4. Or run in the browser
+flutter run -d chrome
+
+# 5. Static check (must be clean: 0 errors, 0 warnings)
+flutter analyze
 ```
 
-Builds:
+### Build a release
 
 ```bash
-flutter build apk --split-per-abi   # small APKs, one per CPU type
-flutter build web                   # website, serve the build/web folder
-flutter analyze                     # static check
-flutter test                        # (no tests yet in this frontend build)
+# Small APKs, one per CPU type, obfuscated
+flutter build apk --split-per-abi --obfuscate --split-debug-info=debug-info/
+
+# Website
+flutter build web
 ```
 
-Requirements: Flutter SDK 3.22+ (Dart 3.4+), Android SDK for the APK,
-Chrome for the web build. The live server is already deployed at
-https://buraq-server-mnj7.onrender.com — no server to run locally.
-For local testing, run the Axum server (`cargo run` in
-buraq-server) and point `lib/config/api_config.dart` at it.
+The APKs land in `build/app/outputs/flutter-apk/`.
 
-## Screen map
+### Notes for developers
 
-| Screen | File | What works (mock) |
-|---|---|---|
-| Splash / Welcome + Onboarding | `lib/screens/welcome_screen.dart` | 3 onboarding pages |
-| Login / Register | `lib/screens/auth_screen.dart` | Username + password only; username rules 5–32 chars, lowercase/digits/dot/underscore, not starting with a digit. DOB optional, identification only |
-| Recovery phrase | `lib/screens/recovery_screen.dart` | 12 words shown + confirm; recovery flow. DOB is NEVER proof — phrase only, 24h delay |
-| Chat list / Inbox | `lib/screens/home_screen.dart` | Search, story row, pinned, unread badges, disappearing timer icon |
-| Chat | `lib/screens/chat_screen.dart` | Bubbles, reply, react, edit (48h, "Edited"), unsend (24h), delete for me, cancel sending, typing indicator, read receipts, per-chat disappearing time, scheduled messages, screen/camera share entry points |
-| Drawing | `lib/screens/drawing_screen.dart` | Blank canvas, pen/brush, eraser, undo/redo, colours, white/black background, text/emoji — send flattens to an image message |
-| Photo editor | `lib/screens/photo_editor_screen.dart` | Draw, text, emoji/sticker, crop (Free/1:1/4:5/16:9), rotate, brightness — before sending |
-| Voice message | `lib/widgets/voice_recorder.dart` | Hold to record, lock, cancel, waveform, speeds 1x/1.5x/2x |
-| Stories | `lib/screens/story_screen.dart` | Viewer + add story, 24h, viewer list (owner only), reply to private chat |
-| Find people / Invite | `lib/screens/search_screen.dart` | Exact-username search only, friend requests, message requests, invite link / QR placeholder |
-| Calls | `lib/screens/calls_screen.dart` | Call list, audio/video call screen (mock), group up to 8 |
-| Settings | `lib/screens/settings_screen.dart` | Theme Light/Dark/AMOLED/System + 8 accents + custom HEX seed, app lock PIN + biometric (mock), app icon + preset app name (Android-only), notification privacy, cache limits |
-| Profile | `lib/screens/profile_screen.dart` | Display name, username (30-day change rule), QR, safety number placeholder |
+- The app is **English only** — keep every user-facing string in
+  English.
+- The video compression plugin is **vendored** under
+  `plugins/video_compress/` — the published package is abandoned
+  and breaks the build. Do not replace it with the store version.
+- Release builds use R8 (`minifyEnabled` + `shrinkResources`) and
+  split-per-ABI; do not add ABI filters to `build.gradle.kts` —
+  that conflicts with the split and fails the build.
+- The app name inside the app is lowercase **buraq**.
 
-Themes live in `lib/theme/app_theme.dart` (`ThemeController`, a single
-`ValueNotifier` — no state-management package). Per-chat accent is in
-the chat screen only (`chatScheme`), never sent to the other side.
-Mock data lives in `lib/data/mock_data.dart` and `lib/models/models.dart`.
-
-## What is mock vs what comes later
-
-**Still mock in this build:**
-
-- E2EE, stories, calls, screen/camera share, drawing, photo editor,
-  voice recording/playback, scheduled messages (they stay "Scheduled"
-  — nothing is actually sent later yet), media upload/download
-- App lock, biometric, app icon/name change, QR code
-- "Demo chats (offline mock)" in the chat list (local demo data)
-
-**Real now (see "Live API" above):** register, login, recovery,
-username check, WebSocket live messaging, server health check.
-
-**Still to come (later phases):** Phase 2 media + scheduled send,
-Phase 3 real E2EE + calls, Phase 4–6 stories, group chat, linked
-device, username change — as listed under "Live API" above.
-
-Zero-cost rule (plan page 10): no paid service anywhere. Where a paid
-service would be easy, the free/self-hosted path is coded instead.
-
-## Responsive
-
-Breakpoints (in `lib/widgets/responsive.dart`): phone <600px,
-tablet 600–900px, wide web >900px. Targets: 360x640 (small phone),
-768x1024 (tablet), 1280x800 (wide web).
-
-What was fixed (layout only — no feature or design change):
-
-- Centred content on wide screens: welcome/auth/recovery 560–600px,
-  chat list / settings / search / profile / stories / calls 720px,
-  chat messages and input 800px. On phones everything fills the width.
-- Chat bubbles capped at 560px (were 75% of the full screen — ~960px
-  on a 1280px web window); image/video previews scale with the bubble.
-- Chat AppBar: audio-call button moves into the overflow menu below
-  400px; leading/avatar shrink. Input row: schedule button hides below
-  380px (long-press send still schedules), so attach + field + mic +
-  send fit a 360px phone.
-- Voice waveform adapts its bar count to the space available; the
-  recording bar drops its lock button/timer when narrow.
-- Drawing toolbar: colour dots scroll horizontally, Send shrinks to
-  fit; brush-size label moved below the slider; background/clear move
-  to the overflow menu below 400px. Photo editor preview capped at
-  720px, tool buttons scroll horizontally.
-- Call controls scroll horizontally (5 buttons), story viewer title
-  and profile safety-number chip use ellipsis/scale-down, share-screen
-  camera chips wrap, react sheet scrolls horizontally, system-message
-  chips wrap inside a capped width.
-
-## Performance budget (plan page 11 — core requirement)
-
-Target: 2–3 GB RAM Android, minSdk 26.
-
-- APK **< 30 MB** target (`--split-per-abi`, `--split-debug-info` on release)
-- Cold start **< 2 s** target on a low-end phone
-- Idle RAM **< 150 MB** target, chat scroll 60 FPS
-- Rules followed here: `ListView.builder` everywhere (lazy lists),
-  no heavy packages (Flutter SDK only), no heavy animations, plain
-  `StatefulWidget` / `ValueNotifier` state, thumbnail cache limits
-  (memory 50 MB / disk 200 MB) in Settings.
-
-## Project structure
+### Project structure
 
 ```
-signal-flutter-frontend/
-├── pubspec.yaml            # http + web_socket_channel + shared_preferences
+buraq/
+├── pubspec.yaml            # version, packages, assets
+├── assets/                 # app logo (SVG), ring sounds, stickers
+├── docs/images/            # screenshots used by this README
+├── plugins/
+│   └── video_compress/     # vendored video compression plugin
 ├── lib/
-│   ├── main.dart           # MaterialApp, theme wiring, real login gate
-│   ├── config/api_config.dart   # baseUrl — change the server here
-│   ├── services/
-│   │   ├── api_client.dart      # REST: register/login/exists/recovery/health
-│   │   ├── auth_service.dart    # token session (shared_preferences)
-│   │   └── chat_service.dart    # WebSocket relay client
+│   ├── main.dart           # app start, theme wiring, login gate
+│   ├── models/models.dart  # ChatMessage, ChatItem, …
+│   ├── services/           # login session, chat relay client,
+│   │                       # media upload/download, app lock, …
 │   ├── theme/app_theme.dart
-│   ├── models/models.dart
-│   ├── data/mock_data.dart # offline demo chats only
-│   ├── widgets/common.dart
-│   ├── widgets/voice_recorder.dart
-│   └── screens/            # welcome, auth, recovery, home, chat,
-│                           # drawing, photo_editor, share, story,
-│                           # search, calls, settings, profile
+│   ├── widgets/common.dart # shared avatar, buttons, animations
+│   ├── widgets/responsive.dart
+│   └── screens/            # welcome, auth, home, chat, calls,
+│                           # settings, profile, stories, …
 ├── android/                # Android only (minSdk 26)
 └── web/                    # Flutter Web
 ```
+
+---
+
+## Free forever
+
+buraq is free — no paid service anywhere in the app. Where a paid
+service would be the easy choice, the free path is coded instead.
+
+*Made with Flutter.*

@@ -2051,10 +2051,15 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   /// True while this message's file is still compressing / uploading
-  /// (v1.4.2): my media with no server media id yet and a live
-  /// uploadProgress value.
+  /// (v1.4.2, fixed v1.4.7): my media with no server media id yet
+  /// and a live uploadProgress value. The sentinels are -2 =
+  /// compressing, 0..1 = uploading — but -1 means NOT uploading,
+  /// and `>= -2` wrongly caught it, so every own text / sticker
+  /// bubble showed "Compressing…" forever.
   bool _isUploading(ChatMessage m) =>
-      m.isMine && m.mediaId == null && m.uploadProgress >= -2;
+      m.isMine &&
+      m.mediaId == null &&
+      (m.uploadProgress == -2 || m.uploadProgress >= 0);
 
   /// Small dark chip with the file size (and duration for video),
   /// overlaid on a media bubble corner (v1.4.2).
@@ -2261,20 +2266,24 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ),
             ),
-          // Audio call sits next to video call, always visible.
-          IconButton(
-            icon: const Icon(Icons.call_rounded),
-            tooltip: 'Audio call',
-            onPressed: () => _startCall(false),
-          ),
-          IconButton(
-            icon: const Icon(Icons.videocam_rounded),
-            tooltip: 'Video call',
-            onPressed: () => _startCall(true),
-          ),
+          // Audio + video call, always visible — except Note to
+          // self (v1.4.7): you cannot call yourself, so the two
+          // buttons are hidden there.
+          if (!_isNote) ...[
+            IconButton(
+              icon: const Icon(Icons.call_rounded),
+              tooltip: 'Audio call',
+              onPressed: () => _startCall(false),
+            ),
+            IconButton(
+              icon: const Icon(Icons.videocam_rounded),
+              tooltip: 'Video call',
+              onPressed: () => _startCall(true),
+            ),
+          ],
           // No 3-dot menu here any more (v1.1.14): Rename and
           // Disappearing messages live on the person's Profile
-          // page instead. Call buttons stay.
+          // page instead. Call buttons stay (except Note to self).
         ],
       ),
       body: Column(
