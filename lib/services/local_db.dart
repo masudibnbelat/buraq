@@ -40,10 +40,12 @@ class LocalDb {
   // v2 adds outbox.view_once (view-once voice). v3 adds
   // outbox.waveform (voice waveform). v4 adds contacts + profiles
   // (the SQLite-first inbox). v5 adds profiles.avatar_path (the
-  // saved photo file, so inbox avatars work offline).
+  // saved photo file, so inbox avatars work offline). v6 adds
+  // outbox reply columns (v1.4.30) so a reply queued offline
+  // still carries its quote when the outbox flushes.
   // onUpgrade below migrates phones that already have an older
   // database.
-  static const _dbVersion = 5;
+  static const _dbVersion = 6;
 
   /// Max messages loaded for one chat in a single call. ChatScreen
   /// pages older messages in on demand — this cap is the RAM guard.
@@ -82,6 +84,11 @@ class LocalDb {
           'file_name TEXT, '
           'view_once INTEGER NOT NULL DEFAULT 0, '
           'waveform TEXT NOT NULL DEFAULT \'\', '
+          'reply_to TEXT, '
+          'reply_sender TEXT, '
+          'reply_mine INTEGER NOT NULL DEFAULT 0, '
+          'reply_kind TEXT, '
+          'reply_id TEXT, '
           'created_at INTEGER NOT NULL)',
         );
         await db.execute(
@@ -152,6 +159,17 @@ class LocalDb {
           // (onCreate above) already has it, and a <v4 phone gets
           // the table from the branch above first.
           await db.execute('ALTER TABLE profiles ADD COLUMN avatar_path TEXT');
+        }
+        if (oldVersion < 6) {
+          // v6: reply quote columns on the outbox (v1.4.30). Rows
+          // queued before this version simply have null quotes.
+          await db.execute('ALTER TABLE outbox ADD COLUMN reply_to TEXT');
+          await db.execute('ALTER TABLE outbox ADD COLUMN reply_sender TEXT');
+          await db.execute(
+            'ALTER TABLE outbox ADD COLUMN reply_mine INTEGER NOT NULL DEFAULT 0',
+          );
+          await db.execute('ALTER TABLE outbox ADD COLUMN reply_kind TEXT');
+          await db.execute('ALTER TABLE outbox ADD COLUMN reply_id TEXT');
         }
       },
     );
@@ -237,6 +255,21 @@ class LocalDb {
     await db.delete('messages', where: 'id = ?', whereArgs: [id]);
   }
 
+  /// Batch delete (v1.4.29): disappearing-message pruning and
+  /// duplicate-system-row cleanup remove rows for real — the old
+  /// code only dropped them from the in-memory list and then
+  /// called save(), which only INSERTs/REPLACEs and never deletes,
+  /// so pruned rows came back on the next load.
+  Future<void> deleteMessages(List<String> ids) async {
+    if (ids.isEmpty) return;
+    final db = await _database;
+    final batch = db.batch();
+    for (final id in ids) {
+      batch.delete('messages', where: 'id = ?', whereArgs: [id]);
+    }
+    await batch.commit(noResult: true);
+  }
+
   /// Update one message's delivery status in place (ticks), without
   /// rewriting the whole chat. Returns false when the row is gone
   /// (e.g. disappearing-messages already deleted it).
@@ -290,6 +323,11 @@ class LocalDb {
       'file_name': message.fileName,
       'view_once': message.viewOnce ? 1 : 0,
       'waveform': encodeWaveform(message.waveform),
+      'reply_to': message.replyTo,
+      'reply_sender': message.replySenderName,
+      'reply_mine': message.replySenderIsMine ? 1 : 0,
+      'reply_kind': message.replyKind,
+      'reply_id': message.replyId,
       'created_at': message.createdAt.millisecondsSinceEpoch,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
@@ -312,6 +350,11 @@ class LocalDb {
             fileName: r['file_name'] as String?,
             viewOnce: (r['view_once'] as num?)?.toInt() == 1,
             waveform: decodeWaveform(r['waveform'] as String?),
+            replyTo: r['reply_to'] as String?,
+            replySenderName: r['reply_sender'] as String?,
+            replySenderIsMine: (r['reply_mine'] as num?)?.toInt() == 1,
+            replyKind: r['reply_kind'] as String?,
+            replyId: r['reply_id'] as String?,
             createdAt: DateTime.fromMillisecondsSinceEpoch(
               (r['created_at'] as num).toInt(),
             ),
@@ -621,6 +664,13 @@ class OutboxMessage {
     this.fileName,
     this.viewOnce = false,
     this.waveform = const [],
+    // Reply quote (v1.4.30) — carried through the flush so an
+    // offline reply still quotes on the other phone.
+    this.replyTo,
+    this.replySenderName,
+    this.replySenderIsMine = false,
+    this.replyKind,
+    this.replyId,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -634,5 +684,10 @@ class OutboxMessage {
   final String? fileName;
   final bool viewOnce;
   final List<double> waveform;
+  final String? replyTo;
+  final String? replySenderName;
+  final bool replySenderIsMine;
+  final String? replyKind;
+  final String? replyId;
   final DateTime createdAt;
 }

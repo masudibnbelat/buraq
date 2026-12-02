@@ -57,6 +57,33 @@ class ChatStore {
     await LocalDb.instance.deleteMessage(id);
   }
 
+  Future<void> deleteMessages(List<String> ids) async {
+    await LocalDb.instance.deleteMessages(ids);
+  }
+
+  /// Delete disappearing messages that have expired and return the
+  /// messages that remain (v1.4.29 — the single shared prune used
+  /// by ChatScreen AND Home, so both screens agree on what still
+  /// exists). System rows (call history, "accepted your request")
+  /// never expire. The old ChatScreen prune only removed rows from
+  /// its in-memory list and then called save(), which only
+  /// INSERTs/REPLACEs — the expired rows stayed in SQLite and the
+  /// contacts-table preview kept showing their text on Home, while
+  /// the chat itself showed nothing: exactly the "notification
+  /// gece?" mismatch (message 9h old, disappearing timer 1h).
+  Future<List<ChatMessage>> pruneExpired(String chatId, int secs) async {
+    final all = await load(chatId);
+    if (secs <= 0) return all;
+    final cutoff = DateTime.now().subtract(Duration(seconds: secs));
+    final expired = all
+        .where((m) => m.kind != MessageKind.system && m.time.isBefore(cutoff))
+        .toList();
+    if (expired.isNotEmpty) {
+      await LocalDb.instance.deleteMessages(expired.map((m) => m.id).toList());
+    }
+    return all.where((m) => !expired.contains(m)).toList();
+  }
+
   Future<void> clear(String chatId) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_key(chatId));

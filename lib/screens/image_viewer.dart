@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:gal/gal.dart';
 import 'package:video_player/video_player.dart';
 
@@ -157,8 +158,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               if (v == 'save') _save();
               if (v == 'forward') _forward();
             },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
+            itemBuilder: (context) => [
+              const PopupMenuItem(
                 value: 'save',
                 child: Row(
                   children: [
@@ -172,9 +173,18 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 value: 'forward',
                 child: Row(
                   children: [
-                    Icon(Icons.forward_rounded, size: 20),
-                    SizedBox(width: 12),
-                    Text('Forward'),
+                    // v1.4.30: same custom forward arrow as the chat
+                    // bubbles (assets/forward_arrow.svg, currentColor).
+                    SvgPicture.asset(
+                      'assets/forward_arrow.svg',
+                      height: 20,
+                      colorFilter: ColorFilter.mode(
+                        Theme.of(context).colorScheme.onSurface,
+                        BlendMode.srcIn,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    const Text('Forward'),
                   ],
                 ),
               ),

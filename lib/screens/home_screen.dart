@@ -772,24 +772,47 @@ class _ChatListPageState extends State<ChatListPage> {
     // than the contacts row's time, the preview follows it, so a
     // call-history row written straight to ChatStore (connected /
     // missed call) can never leave a stale preview behind.
+    // (v1.4.29): prune disappearing messages FIRST, and drop a
+    // preview whose text is no longer in the history at all —
+    // that is a message that expired inside the chat while the
+    // contacts row kept its text (the "notification gece?"
+    // mismatch: 9h-old text, 1h disappearing timer, inside the
+    // chat only system rows were left). Groups are pruned here
+    // too; their preview is rebuilt below by
+    // _loadGroupsInBackground from the same pruned store.
     for (var i = 0; i < chats.length; i++) {
       final c = chats[i];
-      if (c.isGroup) continue;
       final isPlaceholder =
           c.lastMessage == 'Tap to open chat' ||
           c.lastMessage == 'Request sent — waiting for a reply' ||
           c.lastMessage.isEmpty;
       try {
-        final msgs = await ChatStore.instance.load(c.id);
+        final secs = prefs.getInt('chat_disappearing_secs_${c.id}') ?? 0;
+        final msgs = secs > 0
+            ? await ChatStore.instance.pruneExpired(c.id, secs)
+            : await ChatStore.instance.load(c.id);
+        if (c.isGroup) continue;
         if (msgs.isNotEmpty) {
           final m = msgs.last;
-          if (isPlaceholder || m.time.isAfter(c.time)) {
+          // 'New message' is the preview for a text-less (media)
+          // arrival — it matches a media row, not a text row.
+          final inHistory =
+              msgs.any(
+                (x) =>
+                    (x.text.isNotEmpty ? x.text : x.kind.name) == c.lastMessage,
+              ) ||
+              (c.lastMessage == 'New message' && m.text.isEmpty);
+          if (isPlaceholder || m.time.isAfter(c.time) || !inHistory) {
             chats[i] = _withLast(
               c,
               m.text.isNotEmpty ? m.text : m.kind.name,
               m.time,
             );
           }
+        } else if (!isPlaceholder) {
+          // Everything expired: the preview must not keep
+          // showing the deleted text.
+          chats[i] = _withLast(c, 'Tap to open chat', c.time);
         }
       } catch (_) {}
     }
@@ -1100,10 +1123,11 @@ class _ChatListPageState extends State<ChatListPage> {
     }
     if (msg.kind == 'accept') {
       store.markAccepted(from);
+      // Deterministic fallback id (v1.4.29): the old timestamp
+      // id minted a new row on every re-delivery, and never
+      // matched the open chat's row — same accept, twice.
       final row = ChatMessage(
-        id: msg.id.isEmpty
-            ? 'accept${DateTime.now().millisecondsSinceEpoch}'
-            : msg.id,
+        id: msg.id.isEmpty ? 'accept-$from' : msg.id,
         chatId: chatId,
         text: '@$from accepted your request',
         isMine: false,

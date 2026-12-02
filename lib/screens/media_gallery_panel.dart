@@ -17,6 +17,19 @@ import 'package:video_player/video_player.dart';
 /// v1.4.2: newest first, always — the Recents album plus an
 /// explicit sort by creation date, so the latest photos/videos
 /// come first and older ones follow.
+/// v1.4.25: the v1.4.2 Dart sort did NOT actually do that. The
+/// panel asked for the album with NO filter option, so the
+/// native MediaStore query had no ORDER BY at all (just
+/// `LIMIT 60 OFFSET 0`) and page 0 came back in whatever order
+/// the store returned — oldest first on the user's phone. The
+/// Dart sort only reordered those same 60 oldest rows, so the
+/// newest photo sat on a later page and never showed first.
+/// Fixed at the source: the album is now requested with an
+/// explicit newest-first order (DATE_ADDED desc, then
+/// DATE_MODIFIED desc), so page 0 IS the newest 60. The Dart
+/// sort stays as a safety net, keyed on the later of the
+/// creation / modified date (a just-saved or shared image can
+/// have an old creation date but a new modified date).
 /// v1.4.4: MULTI-SELECT for photos too (videos already had it):
 /// tap a photo and it is selected (numbered badge, in grid
 /// order); tap again to deselect. The bottom bar shows Preview
@@ -60,6 +73,14 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
 
   bool get _isVideo => widget.type == RequestType.video;
 
+  /// The moment an asset counts as "latest" in the gallery:
+  /// the later of its creation and modified dates.
+  static DateTime _latestOf(AssetEntity e) {
+    final created = e.createDateTime;
+    final modified = e.modifiedDateTime;
+    return modified.isAfter(created) ? modified : created;
+  }
+
   /// The selection in grid order (newest first), not tap order.
   List<AssetEntity> get _selectedInOrder =>
       _assets.where((e) => _selected.contains(e)).toList();
@@ -95,9 +116,21 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
       return;
     }
     // Recents only: the latest photos/videos, not one album.
+    // Newest first AT THE QUERY, not after paging: without an
+    // explicit order the native query has no ORDER BY, so page 0
+    // comes back oldest-first and no amount of Dart-side sorting
+    // of that page can bring the newest photo to the front.
+    // createDate = DATE_ADDED on Android (when the file entered
+    // the gallery), updateDate = DATE_MODIFIED as tiebreak.
     final albums = await PhotoManager.getAssetPathList(
       type: widget.type,
       onlyAll: true,
+      filterOption: FilterOptionGroup(
+        orders: const [
+          OrderOption(type: OrderOptionType.createDate, asc: false),
+          OrderOption(type: OrderOptionType.updateDate, asc: false),
+        ],
+      ),
     );
     if (!mounted) return;
     if (albums.isEmpty) {
@@ -117,9 +150,13 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
     if (!mounted) return;
     setState(() {
       _assets.addAll(page);
-      // Newest first, always: the album order is not guaranteed,
-      // so sort by creation date explicitly on every page.
-      _assets.sort((a, b) => b.createDateTime.compareTo(a.createDateTime));
+      // Safety net only (the native query already returns
+      // newest first): keep the whole list newest-first, keyed
+      // on the later of creation / modified date — a photo
+      // saved or shared just now can carry an old creation
+      // date but a new modified date, and it still counts as
+      // the latest photo in the gallery.
+      _assets.sort((a, b) => _latestOf(b).compareTo(_latestOf(a)));
       _page++;
       _hasMore = page.length == _pageSize;
       _loadingMore = false;

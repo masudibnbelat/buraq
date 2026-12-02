@@ -25,6 +25,13 @@ class LiveMessage {
     this.groupId,
     this.viewOnce = false,
     this.waveform = const [],
+    // Reply quote (v1.4.30): travels in the envelope, like the
+    // text itself — the server forwards envelopes opaquely.
+    this.replyTo,
+    this.replySenderName,
+    this.replySenderIsMine = false,
+    this.replyKind,
+    this.replyId,
   });
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
@@ -49,6 +56,13 @@ class LiveMessage {
 
   /// Voice waveform levels (0..1) for the bubble's waveform.
   final List<double> waveform;
+
+  /// Reply quote, when this message replies to another one.
+  final String? replyTo;
+  final String? replySenderName;
+  final bool replySenderIsMine;
+  final String? replyKind;
+  final String? replyId;
 }
 
 /// A real delivery receipt from the server / recipient — never
@@ -210,6 +224,15 @@ class ChatService {
 
   /// User ids that are typing right now.
   Stream<String> get typingFrom => _typingController.stream;
+
+  /// Presence changes broadcast by the server (v1.4.31): one map
+  /// per connect/disconnect — {'username', 'online': bool,
+  /// 'last_seen_at': unix seconds or null}. An old server never
+  /// sends it; the chat header then falls back to polling the
+  /// presence endpoint, so nothing depends on it arriving.
+  final StreamController<Map<String, dynamic>> _presenceController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  Stream<Map<String, dynamic>> get presence => _presenceController.stream;
 
   /// Recovery warnings the server sends on connect.
   Stream<String> get warnings => _warningsController.stream;
@@ -446,6 +469,11 @@ class ChatService {
     String? chatId,
     bool viewOnce = false,
     List<double> waveform = const [],
+    String? replyTo,
+    String? replySenderName,
+    bool replySenderIsMine = false,
+    String? replyKind,
+    String? replyId,
   }) {
     final id = clientMsgId ?? newClientMsgId();
     final fullChatId = chatId ?? 'live-$toUsername';
@@ -462,6 +490,11 @@ class ChatService {
         viewOnce,
         waveform,
         fullChatId,
+        replyTo: replyTo,
+        replySenderName: replySenderName,
+        replySenderIsMine: replySenderIsMine,
+        replyKind: replyKind,
+        replyId: replyId,
       ),
     );
     if (_channel == null || !connected.value) return id;
@@ -476,6 +509,11 @@ class ChatService {
         fileName: fileName,
         viewOnce: viewOnce,
         waveform: waveform,
+        replyTo: replyTo,
+        replySenderName: replySenderName,
+        replySenderIsMine: replySenderIsMine,
+        replyKind: replyKind,
+        replyId: replyId,
       );
     } catch (_) {
       // The socket died between the check and the write — the
@@ -495,8 +533,13 @@ class ChatService {
     String? fileName,
     bool viewOnce,
     List<double> waveform,
-    String? chatId,
-  ) {
+    String? chatId, {
+    String? replyTo,
+    String? replySenderName,
+    bool replySenderIsMine = false,
+    String? replyKind,
+    String? replyId,
+  }) {
     return LocalDb.instance.enqueue(
       OutboxMessage(
         clientMsgId: id,
@@ -512,6 +555,11 @@ class ChatService {
         fileName: fileName,
         viewOnce: viewOnce,
         waveform: waveform,
+        replyTo: replyTo,
+        replySenderName: replySenderName,
+        replySenderIsMine: replySenderIsMine,
+        replyKind: replyKind,
+        replyId: replyId,
       ),
     );
   }
@@ -526,6 +574,11 @@ class ChatService {
     String? fileName,
     bool viewOnce = false,
     List<double> waveform = const [],
+    String? replyTo,
+    String? replySenderName,
+    bool replySenderIsMine = false,
+    String? replyKind,
+    String? replyId,
   }) {
     final envelope = base64Encode(
       utf8.encode(
@@ -540,6 +593,13 @@ class ChatService {
           // never reads this, so no server change is needed.
           if (viewOnce) 'view_once': true,
           if (waveform.isNotEmpty) 'waveform': encodeWaveform(waveform),
+          // Reply quote (v1.4.30): without these the other phone
+          // never saw a quote at all — replyTo was local-only.
+          if (replyTo != null) 'reply_to': replyTo,
+          if (replySenderName != null) 'reply_sender': replySenderName,
+          if (replySenderIsMine) 'reply_mine': true,
+          if (replyKind != null) 'reply_kind': replyKind,
+          if (replyId != null) 'reply_id': replyId,
         }),
       ),
     );
@@ -576,6 +636,11 @@ class ChatService {
           fileName: row.fileName,
           viewOnce: row.viewOnce,
           waveform: row.waveform,
+          replyTo: row.replyTo,
+          replySenderName: row.replySenderName,
+          replySenderIsMine: row.replySenderIsMine,
+          replyKind: row.replyKind,
+          replyId: row.replyId,
         );
       } catch (_) {
         return; // stop here — retry the rest on the next reconnect.
@@ -774,6 +839,11 @@ class ChatService {
             groupId: decoded.$7,
             viewOnce: decoded.$8,
             waveform: decoded.$9,
+            replyTo: decoded.$10,
+            replySenderName: decoded.$11,
+            replySenderIsMine: decoded.$12,
+            replyKind: decoded.$13,
+            replyId: decoded.$14,
           ),
         );
         // Confirm receipt so the server deletes its stored copy,
@@ -807,6 +877,16 @@ class ChatService {
       case 'typing':
         final from = data['from'] as String?;
         if (from != null) _typingController.add(from);
+      case 'presence':
+        // Server broadcast on connect/disconnect (v1.4.31):
+        // {'username', 'online': bool, 'last_seen_at': unix|null}.
+        // The chat header listens and flips Online / Last seen
+        // at once; a frame naming anyone else is ignored there.
+        _presenceController.add({
+          'username': data['username'] as String? ?? '',
+          'online': data['online'] as bool? ?? false,
+          'last_seen_at': data['last_seen_at'],
+        });
       case 'signal':
         final payload = data['payload'];
         if (payload is Map<String, dynamic>) {
@@ -840,8 +920,10 @@ class ChatService {
   }
 
   /// Returns (fromUsername, kind, text, mediaId, mediaKind, fileName,
-  /// groupId, viewOnce, waveform). Old plain envelopes fall back to
-  /// ('', 'message', plaintext, null, null, null, null, false, []).
+  /// groupId, viewOnce, waveform, replyTo, replySender, replyMine,
+  /// replyKind, replyId). Old plain envelopes fall back to
+  /// ('', 'message', plaintext, null, null, null, null, false, [],
+  /// null, null, false, null, null).
   (
     String,
     String,
@@ -852,6 +934,11 @@ class ChatService {
     String?,
     bool,
     List<double>,
+    String?,
+    String?,
+    bool,
+    String?,
+    String?,
   )
   _decodeEnvelope(String envelope) {
     try {
@@ -868,9 +955,29 @@ class ChatService {
           j['group_id'] as String?,
           j['view_once'] as bool? ?? false,
           decodeWaveform(j['waveform'] as String?),
+          j['reply_to'] as String?,
+          j['reply_sender'] as String?,
+          j['reply_mine'] as bool? ?? false,
+          j['reply_kind'] as String?,
+          j['reply_id'] as String?,
         );
       }
-      return ('', 'message', raw, null, null, null, null, false, const []);
+      return (
+        '',
+        'message',
+        raw,
+        null,
+        null,
+        null,
+        null,
+        false,
+        const [],
+        null,
+        null,
+        false,
+        null,
+        null,
+      );
     } catch (_) {
       try {
         return (
@@ -883,6 +990,11 @@ class ChatService {
           null,
           false,
           const [],
+          null,
+          null,
+          false,
+          null,
+          null,
         );
       } catch (_) {
         return (
@@ -895,6 +1007,11 @@ class ChatService {
           null,
           false,
           const [],
+          null,
+          null,
+          false,
+          null,
+          null,
         );
       }
     }
@@ -938,6 +1055,7 @@ class ChatService {
     _receiptController.close();
     _peerOfflineController.close();
     _peerRingingController.close();
+    _presenceController.close();
     connected.dispose();
   }
 }

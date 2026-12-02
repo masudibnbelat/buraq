@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 367 236">
+  <!-- Buraq forward arrow, recreated from the user's black PNG (v1.4.30):
+       a bent shaft (stem up from bottom-left, curving right) plus two
+       chevrons ">>" at the right. Traced from the PNG's alpha mask
+       (silhouette IoU 0.95 vs the original). fill/stroke use
+       currentColor so the icon follows the theme colour and stays
+       visible in both light and dark mode — never hard-coded black. -->
+  <path fill="currentColor" d="M0 222 L0 113 A64.5 64.5 0 0 1 56 56 L286 56 L286 82 L56 82 A31 31 0 0 0 25 113 L25 222 A12.5 12.5 0 0 1 0 222 Z"/>
+  <g fill="none" stroke="currentColor" stroke-width="25" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M235 12 L286 68 L233 125"/>
+    <path d="M300 12 L352 68 L300 125"/>
+  </g>
+</svg>

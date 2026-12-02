@@ -62,6 +62,21 @@ final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 /// envelope and re-delivers it on the next socket connect; the
 /// message itself arrives through that envelope when the app opens.
 /// FCM here only knocks (shows the notification). Never throws.
+/// Sender display name out of an FCM data map (v1.4.23): the
+/// server sends `from_user` (FCM rejects the reserved key `from`
+/// — every push 400'd on 2026-12-02); `from` is kept as a fallback
+/// for pushes already in flight from an older server.
+String _fcmSenderName(Map<String, dynamic> data) =>
+    data['from_name'] as String? ??
+    data['from_user'] as String? ??
+    data['from'] as String? ??
+    'buraq';
+
+/// Sender username out of an FCM data map (v1.4.23): same
+/// `from_user`-first, `from`-fallback rule as [_fcmSenderName].
+String _fcmSenderUsername(Map<String, dynamic> data) =>
+    data['from_user'] as String? ?? data['from'] as String? ?? '';
+
 @pragma('vm:entry-point')
 Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
@@ -80,8 +95,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     if (type == 'message') {
       final chatId = data['chat_id'] as String? ?? '';
       if (chatId.isEmpty) return;
-      final sender =
-          data['from_name'] as String? ?? data['from'] as String? ?? 'buraq';
+      final sender = _fcmSenderName(data);
       final preview = data['preview'] as String? ?? 'New message';
       await plugin.show(
         id: NotificationService.messageIdForChat(chatId),
@@ -113,9 +127,8 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       // CallService incoming flow shows CallScreen. Id 1002 is
       // NotificationService's call id, so a later cancelCall()
       // clears exactly this notification.
-      final caller =
-          data['from_name'] as String? ?? data['from'] as String? ?? 'buraq';
-      final username = data['from'] as String? ?? '';
+      final caller = _fcmSenderName(data);
+      final username = _fcmSenderUsername(data);
       final isVideo = data['is_video'] == 'true';
       // Remember when this caller rang (v1.1.35): a 'missed_call'
       // push arriving within ~25 s of it was sent at offer time,
@@ -156,8 +169,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       );
     } else {
       final chatId = data['chat_id'] as String? ?? '';
-      final caller =
-          data['from_name'] as String? ?? data['from'] as String? ?? 'buraq';
+      final caller = _fcmSenderName(data);
       final isVideo = data['is_video'] == 'true';
       // Premature missed push? (v1.1.35 — see the 'call' branch
       // above.) A real no-answer miss arrives >= 30 s after the
@@ -167,7 +179,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       var premature = false;
       try {
         final prefs = await SharedPreferences.getInstance();
-        final from = data['from'] as String? ?? '';
+        final from = _fcmSenderUsername(data);
         final at = prefs.getInt('last_call_push_$from');
         if (at != null && DateTime.now().millisecondsSinceEpoch - at < 25000) {
           premature = true;

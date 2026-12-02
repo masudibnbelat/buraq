@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -103,6 +104,11 @@ class ChatScreen extends StatefulWidget {
       mediaKind: msg.mediaKind,
       viewOnce: msg.viewOnce,
       waveform: msg.waveform,
+      replyTo: msg.replyTo,
+      replySenderName: msg.replySenderName,
+      replySenderIsMine: msg.replySenderIsMine,
+      replyKind: msg.replyKind,
+      replyId: msg.replyId,
     );
   }
 
@@ -110,10 +116,25 @@ class ChatScreen extends StatefulWidget {
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
-class _ChatScreenState extends State<ChatScreen> {
+class _ChatScreenState extends State<ChatScreen>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   List<ChatMessage> _messages = <ChatMessage>[];
   final _input = TextEditingController();
   final _scroll = ScrollController();
+  // Keyboard image/GIF insertion + clipboard image paste
+  // (v1.4.26, channel "burak/clipboard" in MainActivity.kt):
+  // Gboard's GIF button and its clipboard images arrive via
+  // InputConnection.commitContent, which Flutter only offers
+  // when the field declares a contentInsertionConfiguration —
+  // without it the keyboard says "app does not support images
+  // here". The long-press Paste menu cannot read an image
+  // through Flutter's Clipboard API (text only), so the
+  // "Paste image" menu item reads it through this channel.
+  static const _clipboardChannel = MethodChannel('burak/clipboard');
+  // Gboard sometimes fires the same commitContent twice — a
+  // repeat of the same URI within 3s is ignored.
+  String? _lastInsertedUri;
+  DateTime? _lastInsertedAt;
   // True while the composer has text — drives the + / send button.
   bool _hasText = false;
   // True while a voice recording is running — the composer hides
@@ -123,6 +144,13 @@ class _ChatScreenState extends State<ChatScreen> {
   // Local display-name override for this chat (null = username).
   String? _displayName;
   ChatMessage? _replying;
+
+  // Tap-to-jump (v1.4.30): one GlobalKey per loaded bubble so
+  // tapping a reply quote scrolls to the original message.
+  final Map<String, GlobalKey> _bubbleKeys = <String, GlobalKey>{};
+  // Id of the message a quote jump just landed on — its bubble
+  // gets a primary ring until the timer below clears it.
+  String? _jumpHighlight;
   bool _typing = false;
 
   /// Who is typing right now (group chats: "X is typing…").
@@ -163,6 +191,18 @@ class _ChatScreenState extends State<ChatScreen> {
   /// stale ChatItem values must not override them.
   bool _peerAvatarLoaded = false;
 
+  /// Presence (v1.4.31, 1-1 chats only): is the peer online right
+  /// now, and when were they last seen? Seeded from the ChatItem
+  /// (usually offline), then refreshed from GET /presence on open
+  /// and live from the server's presence broadcasts. A null
+  /// _peerLastSeen means "never seen" — the header shows no
+  /// subtitle rather than a wrong time.
+  bool _peerOnline = false;
+  DateTime? _peerLastSeen;
+  StreamSubscription<Map<String, dynamic>>? _presenceSub;
+  Timer? _presenceTimer;
+  late final AnimationController _presencePulse;
+
   /// Message ids whose timestamp row is expanded (tap a bubble to
   /// toggle). Timestamps are hidden by default — only the tick row
   /// shows until the user taps.
@@ -192,6 +232,10 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    // Realtime on return from background (v1.4.29): a message
+    // that arrived while this chat was backgrounded must appear
+    // without leaving and reopening the chat.
+    WidgetsBinding.instance.addObserver(this);
     // This chat is open on screen — Home uses this to decide
     // whether an incoming message needs a notification.
     ChatService.currentOpenChatId = widget.chat.id;
@@ -214,6 +258,42 @@ class _ChatScreenState extends State<ChatScreen> {
     _peerHasAvatar =
         widget.chat.avatarUrl != null || widget.chat.avatarPath != null;
     if (!_isNote && !_isGroup) _loadPeerAvatar();
+    // Presence (v1.4.31, 1-1 only): seed from the ChatItem, fetch
+    // the live value, then follow the server's broadcasts. The
+    // pulse controller drives the blue online dot in the header.
+    _peerOnline = widget.chat.online;
+    _presencePulse = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1600),
+    )..repeat();
+    if (!_isNote && !_isGroup) {
+      _loadPresence();
+      _presenceSub = ChatService.instance.presence.listen((p) {
+        if (!mounted) return;
+        if (p['username'] != widget.chat.username) return;
+        final online = p['online'] as bool? ?? false;
+        final ts = p['last_seen_at'];
+        setState(() {
+          _peerOnline = online;
+          if (ts is num) {
+            _peerLastSeen = DateTime.fromMillisecondsSinceEpoch(
+              ts.toInt() * 1000,
+              isUtc: true,
+            ).toLocal();
+          } else if (!online) {
+            // An offline broadcast with no stamp keeps the last
+            // known time instead of inventing one.
+          }
+        });
+      });
+      // Re-poll while open: the broadcast covers connect /
+      // disconnect, this covers a missed frame and keeps the
+      // "Last seen …" text fresh as minutes pass.
+      _presenceTimer = Timer.periodic(
+        const Duration(seconds: 60),
+        (_) => _loadPresence(),
+      );
+    }
     // Call-history rows (connected / missed) land here live, with
     // the same dedup by id as the envelope path below.
     _callHistorySub = CallService.instance.callHistoryRows.listen((row) {
@@ -258,6 +338,134 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       } catch (_) {}
     }
+  }
+
+  /// Presence fetch (v1.4.31, 1-1 only): GET /users/:username/
+  /// presence. Silent on failure — an old server (no endpoint) or
+  /// a dead network just leaves the header without a subtitle
+  /// instead of showing a wrong time.
+  Future<void> _loadPresence() async {
+    if (_isNote || _isGroup) return;
+    try {
+      final data = await ApiClient().getPresence(widget.chat.username);
+      if (!mounted) return;
+      final online = data['online'] as bool? ?? false;
+      final ts = data['last_seen_at'];
+      setState(() {
+        _peerOnline = online;
+        if (ts is num) {
+          _peerLastSeen = DateTime.fromMillisecondsSinceEpoch(
+            ts.toInt() * 1000,
+            isUtc: true,
+          ).toLocal();
+        }
+      });
+    } catch (_) {}
+  }
+
+  /// Header subtitle for 1-1 chats (v1.4.31): "Online" while the
+  /// peer is connected, otherwise "Last seen 11:37 PM". Null when
+  /// there is nothing true to show (never seen) — the header then
+  /// shows the name alone, as before.
+  String? get _presenceLabel {
+    if (_isNote || _isGroup) return null;
+    if (_peerOnline) return 'Online';
+    final seen = _peerLastSeen;
+    if (seen == null) return null;
+    return 'Last seen ${_formatLastSeen(seen)}';
+  }
+
+  /// WhatsApp-style last-seen time: today "11:37 PM", yesterday
+  /// "yesterday, 11:37 PM", older "2 Dec, 11:37 PM" (year added
+  /// when it is not this year). 12-hour clock, like the
+  /// screenshot the user sent.
+  String _formatLastSeen(DateTime t) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(t.year, t.month, t.day);
+    final diffDays = today.difference(day).inDays;
+    var h = t.hour % 12;
+    if (h == 0) h = 12;
+    final ampm = t.hour < 12 ? 'AM' : 'PM';
+    final clock = '$h:${t.minute.toString().padLeft(2, '0')} $ampm';
+    if (diffDays == 0) return clock;
+    if (diffDays == 1) return 'yesterday, $clock';
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final date = '${t.day} ${months[t.month - 1]}';
+    if (t.year == now.year) return '$date, $clock';
+    return '$date ${t.year}, $clock';
+  }
+
+  /// Active dot on the header DP (v1.4.31, 1-1 only): a BLUE dot
+  /// with a gentle expanding pulse while the peer is online, and
+  /// a grey dot at reduced opacity (no pulse) while they are not.
+  /// The UserAvatar's own green dot is not used here — this one
+  /// is the colour and behaviour the user asked for.
+  Widget _presenceDotWidget() {
+    if (_isNote || _isGroup) return const SizedBox.shrink();
+    final primary = Theme.of(context).colorScheme.primary;
+    if (!_peerOnline) {
+      return Container(
+        width: 13,
+        height: 13,
+        decoration: BoxDecoration(
+          color: Colors.grey.withValues(alpha: 0.55),
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            width: 2,
+          ),
+        ),
+      );
+    }
+    return AnimatedBuilder(
+      animation: _presencePulse,
+      builder: (context, child) {
+        final t = _presencePulse.value;
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            Container(
+              width: 13 + 12 * t,
+              height: 13 + 12 * t,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: primary.withValues(alpha: 0.6 * (1 - t)),
+                  width: 2,
+                ),
+              ),
+            ),
+            child!,
+          ],
+        );
+      },
+      child: Container(
+        width: 13,
+        height: 13,
+        decoration: BoxDecoration(
+          color: primary,
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            width: 2,
+          ),
+        ),
+      ),
+    );
   }
 
   /// The peer's profile photo for the header avatar (v1.1.35).
@@ -338,25 +546,65 @@ class _ChatScreenState extends State<ChatScreen> {
     final secs = prefs.getInt('chat_disappearing_secs_${widget.chat.id}') ?? 0;
     if (!mounted) return;
     setState(() => _disappearingSecs = secs);
-    _pruneDisappearing();
+    // Nothing loaded yet here — the real prune runs in
+    // _loadPersisted; this only arms timers for rows already in
+    // memory (none on first open).
+    unawaited(_pruneDisappearing());
   }
 
   /// Delete messages older than the timer, and arm a timer for the rest.
-  void _pruneDisappearing() {
+  /// Uses the shared [ChatStore.pruneExpired] (v1.4.29) so expired
+  /// rows are really deleted from SQLite — the old version only
+  /// dropped them from this list and then called save(), which
+  /// never deletes, so they came back on the next load and Home
+  /// kept showing them as the inbox preview.
+  Future<void> _pruneDisappearing() async {
     if (_disappearingSecs <= 0) return;
-    final cutoff = DateTime.now().subtract(
-      Duration(seconds: _disappearingSecs),
+    final before = _messages.length;
+    final remaining = await ChatStore.instance.pruneExpired(
+      widget.chat.id,
+      _disappearingSecs,
     );
-    final expired = _messages
-        .where((m) => m.kind != MessageKind.system && m.time.isBefore(cutoff))
-        .toList();
-    if (expired.isNotEmpty) {
-      setState(() => _messages.removeWhere((m) => expired.contains(m)));
-      _persist();
+    if (!mounted) return;
+    if (remaining.length != before) {
+      setState(() => _messages = remaining);
+      _syncContactPreview();
     }
     for (final m in List.of(_messages)) {
       _scheduleDisappearing(m);
     }
+  }
+
+  /// Keep the Home inbox preview in the contacts table in sync
+  /// with what this chat actually still shows (v1.4.29): when the
+  /// last message disappears, the preview must fall back to the
+  /// newest remaining message instead of showing the deleted text
+  /// forever. Unread counts are untouched (delta 0).
+  void _syncContactPreview() {
+    final owner = AuthService.instance.username;
+    if (owner == null || owner.isEmpty) return;
+    unawaited(() async {
+      if (_messages.isEmpty) {
+        final existing = await LocalDb.instance.getContact(
+          owner,
+          widget.chat.id,
+        );
+        await LocalDb.instance.updateLastMessage(
+          owner,
+          widget.chat.id,
+          text: 'Tap to open chat',
+          time: existing?.lastTime ?? DateTime.now(),
+        );
+        return;
+      }
+      final m = _messages.last;
+      await LocalDb.instance.updateLastMessage(
+        owner,
+        widget.chat.id,
+        text: m.text.isNotEmpty ? m.text : m.kind.name,
+        time: m.time,
+      );
+    }());
   }
 
   void _scheduleDisappearing(ChatMessage m) {
@@ -376,7 +624,13 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!mounted) return;
     final i = _messages.indexWhere((m) => m.id == id);
     if (i < 0) return;
+    final wasLast = i == _messages.length - 1;
     setState(() => _messages.removeAt(i));
+    // Delete the row for real (v1.4.29) — save() alone never
+    // deletes, so a timer-fired removal used to come back on
+    // the next open.
+    unawaited(ChatStore.instance.deleteMessage(id));
+    if (wasLast) _syncContactPreview();
     _persist();
   }
 
@@ -400,16 +654,33 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_isGroup && widget.chat.groupId != null) {
       _groupMeta = await GroupMeta.load(widget.chat.groupId!);
     }
-    final loaded = await ChatStore.instance.load(widget.chat.id);
+    var loaded = await ChatStore.instance.load(widget.chat.id);
     final total = await ChatStore.instance.count(widget.chat.id);
     if (loaded.isNotEmpty) {
+      // Dedup (v1.4.29): older builds saved the same "accepted
+      // your request" system row twice — Home used the envelope
+      // id, the open chat used a length-based id — so some chats
+      // show it twice (see the user's screenshot). Collapse
+      // identical system rows, keeping the earliest, and delete
+      // the duplicates from the store for real.
+      final seenSystem = <String>{};
+      final dupIds = <String>[];
+      for (final m in loaded) {
+        if (m.kind == MessageKind.system) {
+          if (!seenSystem.add(m.text)) dupIds.add(m.id);
+        }
+      }
+      if (dupIds.isNotEmpty) {
+        unawaited(ChatStore.instance.deleteMessages(dupIds));
+        loaded = loaded.where((m) => !dupIds.contains(m.id)).toList();
+      }
       if (mounted) {
         setState(() {
           _messages = loaded;
           _totalCount = total;
         });
       }
-      _pruneDisappearing();
+      unawaited(_pruneDisappearing());
       _scrollToBottom();
       // Retry pending media downloads (v1.1.35, offline-first): a
       // message that arrived while this chat was closed — or while
@@ -555,13 +826,28 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       if (msg.kind == 'accept') {
         FriendRequestStore.instance.markAccepted(widget.chat.username);
+        // Deterministic id (v1.4.29): the old length-based id
+        // ('sys<N>') never matched the row Home saved with the
+        // envelope id, so the same accept showed twice. A
+        // re-delivered accept now replaces the same row instead
+        // of adding another one.
+        final acceptId = msg.id.isNotEmpty
+            ? msg.id
+            : 'accept-${widget.chat.username}';
+        final acceptText = '@${widget.chat.username} accepted your request';
+        final already = _messages.any(
+          (m) =>
+              m.id == acceptId ||
+              (m.kind == MessageKind.system && m.text == acceptText),
+        );
+        setState(() => _outgoingPending = false);
+        if (already) return;
         setState(() {
-          _outgoingPending = false;
           _messages.add(
             ChatMessage(
-              id: 'sys${_messages.length}',
+              id: acceptId,
               chatId: widget.chat.id,
-              text: '@${widget.chat.username} accepted your request',
+              text: acceptText,
               isMine: false,
               time: DateTime.now(),
               kind: MessageKind.system,
@@ -834,7 +1120,65 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   @override
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Back from background: merge anything that landed in the
+    // store while this chat was away (Home saves every arrival).
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshFromStore());
+      // Presence may have flipped while away — refresh it too.
+      _loadPresence();
+    }
+  }
+
+  /// Merge the store into the open list (v1.4.29): append messages
+  /// that arrived while backgrounded, drop rows that expired or
+  /// were deleted elsewhere, and refresh edited/deleted text in
+  /// place. No scroll jump unless new messages arrive at the
+  /// bottom while the user is already there.
+  Future<void> _refreshFromStore() async {
+    if (!mounted) return;
+    final fresh = await ChatStore.instance.pruneExpired(
+      widget.chat.id,
+      _disappearingSecs,
+    );
+    if (!mounted) return;
+    final known = _messages.map((m) => m.id).toSet();
+    final added = fresh.where((m) => !known.contains(m.id)).toList();
+    final removedIds = _messages
+        .where((m) => !fresh.any((f) => f.id == m.id))
+        .map((m) => m.id)
+        .toSet();
+    var changed = added.isNotEmpty || removedIds.isNotEmpty;
+    for (final f in fresh) {
+      final i = _messages.indexWhere((m) => m.id == f.id);
+      if (i >= 0) {
+        final m = _messages[i];
+        if (m.text != f.text ||
+            m.status != f.status ||
+            m.deletedBy != f.deletedBy) {
+          m.text = f.text;
+          m.status = f.status;
+          m.deletedBy = f.deletedBy;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) return;
+    setState(() {
+      _messages.removeWhere((m) => removedIds.contains(m.id));
+      _messages.addAll(added);
+      _messages.sort((a, b) => a.time.compareTo(b.time));
+    });
+    for (final m in added) {
+      _scheduleDisappearing(m);
+    }
+    if (added.isNotEmpty) _scrollToBottom();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (ChatService.currentOpenChatId == widget.chat.id) {
       ChatService.currentOpenChatId = null;
     }
@@ -844,6 +1188,9 @@ class _ChatScreenState extends State<ChatScreen> {
     _typingSub?.cancel();
     _signalSub?.cancel();
     _callHistorySub?.cancel();
+    _presenceSub?.cancel();
+    _presenceTimer?.cancel();
+    _presencePulse.dispose();
     // Do NOT dispose _live: ChatService is a shared singleton — the
     // Home screen still needs the connection after this screen pops.
     for (final t in _disappearingTimers.values) {
@@ -942,6 +1289,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (schedule) {
       // Scheduled send is local-only — the server has no
       // scheduled-send endpoint yet; it stays pending on this phone.
+      final quote = _replying == null ? null : _replyFieldsOf(_replying!);
       setState(() {
         _messages.add(
           ChatMessage(
@@ -950,7 +1298,11 @@ class _ChatScreenState extends State<ChatScreen> {
             text: text,
             isMine: true,
             time: DateTime.now(),
-            replyTo: _replying?.text,
+            replyTo: quote?.text,
+            replySenderName: quote?.senderName,
+            replySenderIsMine: quote?.senderIsMine ?? false,
+            replyKind: quote?.kind,
+            replyId: quote?.id,
             isScheduled: true,
             scheduledFor: when,
           ),
@@ -985,10 +1337,20 @@ class _ChatScreenState extends State<ChatScreen> {
     // Groups: text goes to the server, which fans it out to every
     // other member (live over their socket, or stored for delivery).
     if (_isGroup) {
+      final quote = _replying == null ? null : _replyFieldsOf(_replying!);
       final token = AuthService.instance.token;
       if (token != null && widget.chat.groupId != null) {
         try {
-          await ApiClient().sendGroupMessage(token, widget.chat.groupId!, text);
+          await ApiClient().sendGroupMessage(
+            token,
+            widget.chat.groupId!,
+            text,
+            replyTo: quote?.text,
+            replySenderName: quote?.senderName,
+            replySenderIsMine: quote?.senderIsMine ?? false,
+            replyKind: quote?.kind,
+            replyId: quote?.id,
+          );
         } catch (_) {
           if (mounted) {
             showInfoSnack(
@@ -1006,7 +1368,11 @@ class _ChatScreenState extends State<ChatScreen> {
             text: text,
             isMine: true,
             time: DateTime.now(),
-            replyTo: _replying?.text,
+            replyTo: quote?.text,
+            replySenderName: quote?.senderName,
+            replySenderIsMine: quote?.senderIsMine ?? false,
+            replyKind: quote?.kind,
+            replyId: quote?.id,
           ),
         );
         _input.clear();
@@ -1029,11 +1395,17 @@ class _ChatScreenState extends State<ChatScreen> {
     // once, offline it is queued in the SQLite outbox as Pending
     // and flushed in order on reconnect (ChatService). The bubble
     // shows immediately either way — never a lost message.
+    final quote = _replying == null ? null : _replyFieldsOf(_replying!);
     final liveId = _live?.send(
       toUsername: widget.chat.username,
       text: text,
       kind: isRequest ? 'request' : 'message',
       chatId: widget.chat.id,
+      replyTo: quote?.text,
+      replySenderName: quote?.senderName,
+      replySenderIsMine: quote?.senderIsMine ?? false,
+      replyKind: quote?.kind,
+      replyId: quote?.id,
     );
     if (isRequest && liveId != null) {
       await store.markOutgoing(widget.chat.username);
@@ -1047,7 +1419,11 @@ class _ChatScreenState extends State<ChatScreen> {
           text: text,
           isMine: true,
           time: DateTime.now(),
-          replyTo: _replying?.text,
+          replyTo: quote?.text,
+          replySenderName: quote?.senderName,
+          replySenderIsMine: quote?.senderIsMine ?? false,
+          replyKind: quote?.kind,
+          replyId: quote?.id,
           // Pending until the server's `sent` / `queued` ack arrives
           // (or the outbox flushes it) — the tick is real, not assumed.
           isSending: true,
@@ -1091,6 +1467,112 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 3. the envelope goes out with the media id.
   /// Note to self / groups skip the upload (local-only by design)
   /// but still get the compression.
+  /// Keyboard image/GIF insertion (v1.4.26): Gboard's GIF button
+  /// (and an image tapped in Gboard's clipboard) calls
+  /// commitContent with the image bytes and/or a content:// URI.
+  /// The bytes go through the normal [_sendMedia] path (kind
+  /// image), so upload, offline-pending and group rules are
+  /// identical to sending a gallery photo.
+  Future<void> _onKeyboardContentInserted(
+    KeyboardInsertedContent content,
+  ) async {
+    if (!mounted) return;
+    if (!content.mimeType.toLowerCase().startsWith('image/')) return;
+    final now = DateTime.now();
+    if (_lastInsertedUri == content.uri &&
+        _lastInsertedAt != null &&
+        now.difference(_lastInsertedAt!).inSeconds < 3) {
+      return;
+    }
+    _lastInsertedUri = content.uri;
+    _lastInsertedAt = now;
+    Uint8List? bytes = content.hasData ? content.data : null;
+    // Gboard GIFs usually carry the bytes; a bare content:// URI
+    // (no bytes) is read through the native channel instead.
+    bytes ??= await _readContentUri(content.uri);
+    if (bytes == null || bytes.isEmpty) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not insert that image.');
+      }
+      return;
+    }
+    await _sendInsertedImage(bytes, content.mimeType);
+  }
+
+  /// Long-press menu "Paste image" (v1.4.26): Flutter's Clipboard
+  /// API only returns text, so an image copied to the clipboard
+  /// is read through the native channel and sent the same way as
+  /// a keyboard insert. No image on the clipboard → a plain note.
+  Future<void> _pasteClipboardImage() async {
+    if (!mounted) return;
+    Map<String, dynamic>? res;
+    try {
+      res = await _clipboardChannel.invokeMapMethod<String, dynamic>(
+        'getClipboardImage',
+      );
+    } catch (_) {
+      res = null;
+    }
+    final bytes = res?['data'] as Uint8List?;
+    final mime = res?['mime'] as String? ?? 'image/png';
+    if (bytes == null || bytes.isEmpty) {
+      if (mounted) {
+        showInfoSnack(context, 'No image in the clipboard.');
+      }
+      return;
+    }
+    await _sendInsertedImage(bytes, mime);
+  }
+
+  /// Write inserted/pasted image bytes to app files and send them
+  /// as a normal image message (same path as a gallery photo).
+  Future<void> _sendInsertedImage(Uint8List bytes, String mimeType) async {
+    if (!mounted) return;
+    final ext = _extensionForMime(mimeType);
+    final dir = await getApplicationDocumentsDirectory();
+    final name = 'keyboard_${DateTime.now().millisecondsSinceEpoch}.$ext';
+    final file = File('${dir.path}/media/$name');
+    await file.create(recursive: true);
+    await file.writeAsBytes(bytes);
+    if (!mounted) return;
+    await _sendMedia(
+      kind: MessageKind.image,
+      filePath: file.path,
+      fileName: name,
+    );
+  }
+
+  static String _extensionForMime(String mimeType) {
+    switch (mimeType.toLowerCase()) {
+      case 'image/gif':
+        return 'gif';
+      case 'image/jpeg':
+      case 'image/jpg':
+        return 'jpg';
+      case 'image/webp':
+        return 'webp';
+      case 'image/bmp':
+        return 'bmp';
+      case 'image/tiff':
+        return 'tif';
+      case 'image/png':
+      default:
+        return 'png';
+    }
+  }
+
+  /// Read a content:// URI (keyboard insert without bytes) through
+  /// the native channel. Returns null when it cannot be read.
+  Future<Uint8List?> _readContentUri(String uri) async {
+    try {
+      return await _clipboardChannel.invokeMethod<Uint8List>('readContentUri', {
+        'uri': uri,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _sendMedia({
     required MessageKind kind,
     required String filePath,
@@ -1119,6 +1601,10 @@ class _ChatScreenState extends State<ChatScreen> {
         kind == MessageKind.drawing;
     // The bubble goes in FIRST so the user sees it (and its progress
     // ring) while compression + upload run underneath.
+    // Media never carried the reply before (v1.4.30 fix): replying
+    // with a photo left the quote off the bubble and the reply bar
+    // stuck in the composer.
+    final quote = _replying == null ? null : _replyFieldsOf(_replying!);
     final placeholder = ChatMessage(
       id: tempId,
       chatId: widget.chat.id,
@@ -1133,6 +1619,11 @@ class _ChatScreenState extends State<ChatScreen> {
       durationSec: durationSec,
       viewOnce: viewOnce,
       waveform: waveform,
+      replyTo: quote?.text,
+      replySenderName: quote?.senderName,
+      replySenderIsMine: quote?.senderIsMine ?? false,
+      replyKind: quote?.kind,
+      replyId: quote?.id,
       // -2 = compressing (indeterminate ring); -1 = not uploading.
       uploadProgress: isCompressible && isLive ? -2 : -1,
       // Pending until the server acks the envelope. An offline
@@ -1149,6 +1640,7 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() {
       if (isRequest) _outgoingPending = true;
       _messages.add(placeholder);
+      _replying = null;
     });
     _scheduleDisappearing(placeholder);
     _persist();
@@ -1156,8 +1648,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
     // 1. Compress in place. The preview is the same picture, so the
     // swap is silent; only the file behind it gets smaller.
+    // GIFs are NEVER compressed (v1.4.26): MediaCompress re-encodes
+    // to lossy WebP, which keeps only the first frame and kills the
+    // animation — a keyboard GIF must stay a GIF to animate in the
+    // bubble (Image.file animates GIF bytes natively).
     var sendPath = filePath;
-    if (isCompressible) {
+    final isGif = filePath.toLowerCase().endsWith('.gif');
+    if (isCompressible && !isGif) {
       final File? compressed = kind == MessageKind.video
           ? await MediaCompress.compressVideo(File(filePath))
           : await MediaCompress.compressImage(File(filePath));
@@ -1209,6 +1706,11 @@ class _ChatScreenState extends State<ChatScreen> {
             viewOnce: viewOnce,
             waveform: waveform,
             clientMsgId: tempId,
+            replyTo: placeholder.replyTo,
+            replySenderName: placeholder.replySenderName,
+            replySenderIsMine: placeholder.replySenderIsMine,
+            replyKind: placeholder.replyKind,
+            replyId: placeholder.replyId,
           );
           if (isRequest && liveId != null) {
             await store.markOutgoing(widget.chat.username);
@@ -1303,6 +1805,11 @@ class _ChatScreenState extends State<ChatScreen> {
         fileName: m.fileName,
         viewOnce: m.viewOnce,
         waveform: m.waveform,
+        replyTo: m.replyTo,
+        replySenderName: m.replySenderName,
+        replySenderIsMine: m.replySenderIsMine,
+        replyKind: m.replyKind,
+        replyId: m.replyId,
       );
       if (isRequest) await store.markOutgoing(widget.chat.username);
       if (!mounted) return;
@@ -1323,6 +1830,11 @@ class _ChatScreenState extends State<ChatScreen> {
           durationSec: m.durationSec,
           viewOnce: m.viewOnce,
           waveform: m.waveform,
+          replyTo: m.replyTo,
+          replySenderName: m.replySenderName,
+          replySenderIsMine: m.replySenderIsMine,
+          replyKind: m.replyKind,
+          replyId: m.replyId,
           isSending: true,
           status: MessageStatus.pending,
           clientMsgId: liveId,
@@ -1528,6 +2040,11 @@ class _ChatScreenState extends State<ChatScreen> {
         viewOnce: true,
         viewOnceOpened: true,
         waveform: m.waveform,
+        replyTo: m.replyTo,
+        replySenderName: m.replySenderName,
+        replySenderIsMine: m.replySenderIsMine,
+        replyKind: m.replyKind,
+        replyId: m.replyId,
       ),
     );
   }
@@ -1616,7 +2133,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// Message selection (v1.4.2): long-press (or double-tap) a bubble
   /// selects it — the composer hides and an emoji row + an action
-  /// bar (Edit / Delete for both / Delete for me) takes its place.
+  /// bar (Edit / Delete / Copy) takes its place.
   /// There is no popup menu any more: React lives in the emoji row,
   /// Reply is a swipe, Forward is the small icon beside every bubble.
   void _selectMessage(ChatMessage m) {
@@ -1701,7 +2218,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// the same line, so it is visible who deleted it. The 'delete'
   /// envelope rides the normal relay (server stores it for an
   /// offline peer, no server change needed). Groups: no cross-phone
-  /// delete yet, so the button is hidden there.
+  /// delete yet, so the row is disabled in the delete modal there.
   Future<void> _deleteForBoth(ChatMessage m) async {
     if (!m.isMine || _isGroup || _isNote) return;
     final me = AuthService.instance.username ?? '';
@@ -1740,6 +2257,33 @@ class _ChatScreenState extends State<ChatScreen> {
     if (mounted) showInfoSnack(context, 'Deleted for you only.');
   }
 
+  /// Delete chooser (v1.4.24): the selection bar has ONE Delete
+  /// button now; tapping it opens this modal with exactly two
+  /// rows — "Delete for everyone" and "Delete for me". The sheet
+  /// slides up and its rows stagger in (see
+  /// [_DeleteOptionsSheet]); dismissing it slides it back down.
+  /// Delete for everyone is only offered for my own 1-1 messages
+  /// (the row is shown disabled otherwise, with the reason).
+  /// The 'delete' frame rides ChatService.send, which enqueues it
+  /// in the SQLite outbox first — so deleting while offline still
+  /// reaches the other phone on reconnect (the server stores the
+  /// envelope for an offline peer, as for edits).
+  Future<void> _showDeleteOptions(ChatMessage m) async {
+    final canDeleteBoth = m.isMine && !_isGroup && !_isNote;
+    final result = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _DeleteOptionsSheet(canDeleteBoth: canDeleteBoth),
+    );
+    if (!mounted) return;
+    if (result == 'everyone') {
+      await _deleteForBoth(m);
+    } else if (result == 'me') {
+      await _deleteForMe(m);
+    }
+  }
+
   /// Copy the selected text message (v1.4.12): the long-press bar
   /// had no Copy at all. Text only — media/stickers have no text
   /// to copy.
@@ -1768,6 +2312,11 @@ class _ChatScreenState extends State<ChatScreen> {
       kind: 'message',
       clientMsgId: m.clientMsgId ?? m.id,
       chatId: widget.chat.id,
+      replyTo: m.replyTo,
+      replySenderName: m.replySenderName,
+      replySenderIsMine: m.replySenderIsMine,
+      replyKind: m.replyKind,
+      replyId: m.replyId,
     );
     if (mounted) showInfoSnack(context, 'Retrying…');
   }
@@ -2079,6 +2628,10 @@ class _ChatScreenState extends State<ChatScreen> {
   /// and sent over the live socket like any message; offline it
   /// queues in the outbox like any text message.
   Future<void> _sendSticker(String sticker) async {
+    // Stickers never cleared the reply bar before (v1.4.30 fix):
+    // replying to a message with a sticker left "Replying to…"
+    // stuck in the composer.
+    final quote = _replying == null ? null : _replyFieldsOf(_replying!);
     if (_isNote) {
       setState(() {
         _messages.add(
@@ -2089,8 +2642,14 @@ class _ChatScreenState extends State<ChatScreen> {
             isMine: true,
             time: DateTime.now(),
             kind: MessageKind.sticker,
+            replyTo: quote?.text,
+            replySenderName: quote?.senderName,
+            replySenderIsMine: quote?.senderIsMine ?? false,
+            replyKind: quote?.kind,
+            replyId: quote?.id,
           ),
         );
+        _replying = null;
       });
       _scheduleDisappearing(_messages.last);
       _persist();
@@ -2105,6 +2664,11 @@ class _ChatScreenState extends State<ChatScreen> {
             token,
             widget.chat.groupId!,
             sticker,
+            replyTo: quote?.text,
+            replySenderName: quote?.senderName,
+            replySenderIsMine: quote?.senderIsMine ?? false,
+            replyKind: quote?.kind,
+            replyId: quote?.id,
           );
         } catch (_) {}
       }
@@ -2117,8 +2681,14 @@ class _ChatScreenState extends State<ChatScreen> {
             isMine: true,
             time: DateTime.now(),
             kind: MessageKind.sticker,
+            replyTo: quote?.text,
+            replySenderName: quote?.senderName,
+            replySenderIsMine: quote?.senderIsMine ?? false,
+            replyKind: quote?.kind,
+            replyId: quote?.id,
           ),
         );
+        _replying = null;
       });
       _scheduleDisappearing(_messages.last);
       _persist();
@@ -2135,6 +2705,11 @@ class _ChatScreenState extends State<ChatScreen> {
       kind: isRequest ? 'request' : 'message',
       mediaKind: 'sticker',
       chatId: widget.chat.id,
+      replyTo: quote?.text,
+      replySenderName: quote?.senderName,
+      replySenderIsMine: quote?.senderIsMine ?? false,
+      replyKind: quote?.kind,
+      replyId: quote?.id,
     );
     if (isRequest && liveId != null) {
       await store.markOutgoing(widget.chat.username);
@@ -2149,11 +2724,17 @@ class _ChatScreenState extends State<ChatScreen> {
           isMine: true,
           time: DateTime.now(),
           kind: MessageKind.sticker,
+          replyTo: quote?.text,
+          replySenderName: quote?.senderName,
+          replySenderIsMine: quote?.senderIsMine ?? false,
+          replyKind: quote?.kind,
+          replyId: quote?.id,
           isSending: true,
           status: MessageStatus.pending,
           clientMsgId: liveId,
         ),
       );
+      _replying = null;
     });
     _scheduleDisappearing(_messages.last);
     _persist();
@@ -2390,7 +2971,13 @@ class _ChatScreenState extends State<ChatScreen> {
         // Back button (48) + avatar (32/36) = 84 max. The old 72/88
         // was too narrow, so Flutter drew the red OVERFLOWED strip
         // over the avatar on small phones.
-        leadingWidth: narrow ? 88 : 96,
+        // v1.4.29: titleSpacing 0 — the default 16px gap plus the
+        // leading slack left a big empty gap between the DP and
+        // the name; the name now sits close to the avatar.
+        // v1.4.31: the DP grew (radius 20/22), so the leading
+        // width grew with it (back 48 + avatar 40/44 + slack).
+        titleSpacing: 0,
+        leadingWidth: narrow ? 92 : 98,
         leading: Row(
           children: [
             BackButton(
@@ -2431,18 +3018,32 @@ class _ChatScreenState extends State<ChatScreen> {
                               ProfileScreen(username: widget.chat.username),
                         ),
                       ),
-                child: UserAvatar(
-                  name: _titleName,
-                  color: widget.chat.avatarColor,
-                  radius: narrow ? 16 : 18,
-                  online: widget.chat.online,
-                  // The peer's real photo when there is one (v1.1.35):
-                  // the saved file wins (offline), else the network
-                  // URL; the initial letter is only the fallback.
-                  imageUrl: headerAvatarUrl,
-                  imageFile: headerAvatarPath != null
-                      ? File(headerAvatarPath)
-                      : null,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    UserAvatar(
+                      name: _titleName,
+                      color: widget.chat.avatarColor,
+                      // v1.4.31: the DP is a bit bigger (was 16/18).
+                      radius: narrow ? 20 : 22,
+                      // The presence dot is drawn below (blue pulse
+                      // / grey), not UserAvatar's green one.
+                      online: false,
+                      // The peer's real photo when there is one
+                      // (v1.1.35): the saved file wins (offline),
+                      // else the network URL; the initial letter is
+                      // only the fallback.
+                      imageUrl: headerAvatarUrl,
+                      imageFile: headerAvatarPath != null
+                          ? File(headerAvatarPath)
+                          : null,
+                    ),
+                    Positioned(
+                      right: 0,
+                      bottom: 0,
+                      child: _presenceDotWidget(),
+                    ),
+                  ],
                 ),
               ),
           ],
@@ -2471,6 +3072,22 @@ class _ChatScreenState extends State<ChatScreen> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
+              // Presence (v1.4.31, 1-1 only): "Online" in the app
+              // blue, or "Last seen 11:37 PM" in the muted colour,
+              // under the name — WhatsApp-style. Nothing shows
+              // when the peer was never seen (no wrong time).
+              if (!_isNote && !_isGroup && _presenceLabel != null)
+                Text(
+                  _presenceLabel!,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: _peerOnline
+                        ? Theme.of(context).colorScheme.primary
+                        : Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               // 1-1 chats show ONLY the display name — the username
               // lives on the profile page, not under the title.
               if (_isNote || _isGroup)
@@ -2713,7 +3330,15 @@ class _ChatScreenState extends State<ChatScreen> {
                                   label: _isGroup ? _typingUser : null,
                                 );
                               }
-                              return _bubble(_messages[mi], bubbleMine);
+                              return Container(
+                                // Tap-to-jump target (v1.4.30): the
+                                // quote box scrolls to this key.
+                                key: _bubbleKeys.putIfAbsent(
+                                  _messages[mi].id,
+                                  () => GlobalKey(),
+                                ),
+                                child: _bubble(_messages[mi], bubbleMine),
+                              );
                             },
                           ),
                     // Emoji reactions, centred on the screen
@@ -2734,6 +3359,9 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ),
           ),
+          // Replying bar (v1.4.30): same WhatsApp-style quote as
+          // the bubble — coloured left border, bold sender name,
+          // quoted text — instead of the plain "Replying to:" line.
           if (_replying != null)
             Container(
               width: double.infinity,
@@ -2741,13 +3369,7 @@ class _ChatScreenState extends State<ChatScreen> {
               color: Theme.of(context).colorScheme.surfaceContainerHighest,
               child: Row(
                 children: [
-                  Expanded(
-                    child: Text(
-                      'Replying to: ${_replying!.text}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
+                  Expanded(child: _composerQuote(_replying!)),
                   IconButton(
                     icon: const Icon(Icons.close_rounded, size: 18),
                     onPressed: () => setState(() => _replying = null),
@@ -2755,10 +3377,10 @@ class _ChatScreenState extends State<ChatScreen> {
                 ],
               ),
             ),
-          // Message selected (v1.4.2, v1.4.4): the composer hides
-          // and the selection bar takes its place — Edit / Delete
-          // / Delete for me. The emoji row floats in the middle
-          // of the screen (see the Stack around the list).
+          // Message selected (v1.4.2, v1.4.4, v1.4.24): the
+          // composer hides and the selection bar takes its place
+          // — Edit / Delete / Copy. The emoji row floats in the
+          // middle of the screen (see the Stack around the list).
           if (_selected != null)
             _selectionBar(scheme)
           else
@@ -2822,6 +3444,45 @@ class _ChatScreenState extends State<ChatScreen> {
                                       ),
                                       onChanged: (_) => _onTyping(),
                                       onSubmitted: (_) => _send(),
+                                      // Keyboard GIF/image insertion
+                                      // (v1.4.26): without this the
+                                      // keyboard refuses images with
+                                      // "app does not support images
+                                      // here". The default mime list
+                                      // covers png/bmp/jpg/tiff/gif/
+                                      // jpeg/webp. Inserts go through
+                                      // _onKeyboardContentInserted.
+                                      contentInsertionConfiguration:
+                                          ContentInsertionConfiguration(
+                                            onContentInserted:
+                                                _onKeyboardContentInserted,
+                                          ),
+                                      // Long-press menu gains a
+                                      // "Paste image" item (v1.4.26):
+                                      // Flutter's Clipboard only
+                                      // returns text, so a copied
+                                      // image is pasted through the
+                                      // native channel instead. The
+                                      // default items are kept as-is.
+                                      contextMenuBuilder:
+                                          (context, editableTextState) {
+                                            return AdaptiveTextSelectionToolbar.buttonItems(
+                                              anchors: editableTextState
+                                                  .contextMenuAnchors,
+                                              buttonItems: [
+                                                ...editableTextState
+                                                    .contextMenuButtonItems,
+                                                ContextMenuButtonItem(
+                                                  label: 'Paste image',
+                                                  onPressed: () {
+                                                    editableTextState
+                                                        .hideToolbar();
+                                                    _pasteClipboardImage();
+                                                  },
+                                                ),
+                                              ],
+                                            );
+                                          },
                                     ),
                                   ),
                                 // The image icon lived here AND in
@@ -2954,70 +3615,74 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   /// Selection bar (v1.4.2, restyled v1.4.4, colors/labels
-  /// v1.4.10): replaces the composer while a message is selected.
-  /// Only the action row now — Edit (my text only, GREEN bg +
-  /// white icon/text) | "Everyone" (delete for both, delete icon,
-  /// RED bg) | "Only me" (delete for me, delete icon, DARK YELLOW
-  /// bg). There is no X button any more (tapping outside, or Back,
-  /// closes the selection), and the emoji row lives in the middle
-  /// of the screen instead of here.
+  /// v1.4.10, reworked v1.4.24): replaces the composer while a
+  /// message is selected. Action order is now Edit | Delete |
+  /// Copy (Delete opens the [_showDeleteOptions] modal with
+  /// "Delete for everyone" / "Delete for me"). The bar itself
+  /// animates in on every selection — fade + slight slide up +
+  /// scale (250ms ease-out, keyed by message id so re-selecting
+  /// a different message replays it). There is no X button any
+  /// more (tapping outside, or Back, closes the selection), and
+  /// the emoji row lives in the middle of the screen instead of
+  /// here. Group chats keep the Pin button after Copy.
   Widget _selectionBar(ColorScheme scheme) {
     final m = _selected!;
     final canEdit = m.isMine && m.kind == MessageKind.text;
-    final canDeleteBoth = m.isMine && !_isGroup && !_isNote;
     final deleteStyle = FilledButton.styleFrom(
       backgroundColor: scheme.error,
       foregroundColor: scheme.onError,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
     );
-    // Dark yellow (same as the Request pill) for "Only me".
-    final deleteForMeStyle = FilledButton.styleFrom(
-      backgroundColor: const Color(0xFFB45309),
-      foregroundColor: Colors.white,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
-    );
-    // Green for Edit: green bg, white icon + label.
+    // Green for Edit / Copy: green bg, white icon + label.
     final editStyle = FilledButton.styleFrom(
       backgroundColor: const Color(0xFF388E3C),
       foregroundColor: Colors.white,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
     );
     return SafeArea(
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 800),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
-            child: Row(
-              children: [
-                if (canEdit)
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: FilledButton.icon(
-                        onPressed: () => _editMessage(m),
-                        icon: const Icon(Icons.edit_rounded, size: 18),
-                        label: const Text(
-                          'Edit',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+      child: TweenAnimationBuilder<double>(
+        key: ValueKey('sel-${m.id}'),
+        tween: Tween<double>(begin: 0, end: 1),
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+        builder: (ctx, t, child) => Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, 10 * (1 - t)),
+            child: Transform.scale(scale: 0.96 + 0.04 * t, child: child),
+          ),
+        ),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 800),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+              child: Row(
+                children: [
+                  if (canEdit)
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: FilledButton.icon(
+                          onPressed: () => _editMessage(m),
+                          icon: const Icon(Icons.edit_rounded, size: 18),
+                          label: const Text(
+                            'Edit',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          style: editStyle,
                         ),
-                        style: editStyle,
                       ),
                     ),
-                  ),
-                if (canDeleteBoth)
                   Expanded(
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 4),
                       child: FilledButton.icon(
-                        onPressed: () => _deleteForBoth(m),
-                        icon: const Icon(
-                          Icons.delete_forever_rounded,
-                          size: 18,
-                        ),
+                        onPressed: () => _showDeleteOptions(m),
+                        icon: const Icon(Icons.delete_rounded, size: 18),
                         label: const Text(
-                          'Everyone',
+                          'Delete',
                           style: TextStyle(fontSize: 12),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -3026,57 +3691,42 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                     ),
                   ),
-                if (m.kind == MessageKind.text && m.text.isNotEmpty)
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: FilledButton.icon(
-                        onPressed: () => _copyMessage(m),
-                        icon: const Icon(Icons.copy_rounded, size: 18),
-                        label: const Text(
-                          'Copy',
-                          style: TextStyle(fontSize: 12),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                  if (m.kind == MessageKind.text && m.text.isNotEmpty)
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: FilledButton.icon(
+                          onPressed: () => _copyMessage(m),
+                          icon: const Icon(Icons.copy_rounded, size: 18),
+                          label: const Text(
+                            'Copy',
+                            style: TextStyle(fontSize: 12),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          style: editStyle,
                         ),
-                        style: editStyle,
                       ),
                     ),
-                  ),
-                if (_isGroup)
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: FilledButton.icon(
-                        onPressed: () => _togglePin(m),
-                        icon: const Icon(Icons.push_pin_rounded, size: 18),
-                        label: const Text(
-                          'Pin',
-                          style: TextStyle(fontSize: 12),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                  if (_isGroup)
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: FilledButton.icon(
+                          onPressed: () => _togglePin(m),
+                          icon: const Icon(Icons.push_pin_rounded, size: 18),
+                          label: const Text(
+                            'Pin',
+                            style: TextStyle(fontSize: 12),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          style: editStyle,
                         ),
-                        style: editStyle,
                       ),
                     ),
-                  ),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: FilledButton.icon(
-                      onPressed: () => _deleteForMe(m),
-                      icon: const Icon(Icons.delete_outline_rounded, size: 18),
-                      label: const Text(
-                        'Only me',
-                        style: TextStyle(fontSize: 12),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      style: deleteForMeStyle,
-                    ),
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -3116,6 +3766,404 @@ class _ChatScreenState extends State<ChatScreen> {
       onPressed: () => _downloadIncoming(m),
       icon: const Icon(Icons.download_rounded, size: 18),
       label: const Text('Tap to download'),
+    );
+  }
+
+  // --- Emoji-only messages, WhatsApp-style (v1.4.27) -------------
+  // WhatsApp shows an emoji-only message BIG with no bubble: one
+  // emoji huge, 2-3 large, 4+ back to normal text in a bubble.
+  // Detection walks the runes so ZWJ families (👨‍👩‍👧), skin tones
+  // (👍🏽), flags (🇧🇩), keycaps (1️⃣) and VS16 hearts (❤️) each
+  // count as ONE emoji; any letter, digit or punctuation fails.
+  static bool _isEmojiBase(int r) =>
+      (r >= 0x1F000 && r <= 0x1FAFF) ||
+      (r >= 0x2600 && r <= 0x26FF) ||
+      (r >= 0x2700 && r <= 0x27BF) ||
+      (r >= 0x2B00 && r <= 0x2BFF) ||
+      (r >= 0x2300 && r <= 0x23FF) ||
+      r == 0x203C ||
+      r == 0x2049 ||
+      r == 0x00A9 ||
+      r == 0x00AE ||
+      r == 0x3030 ||
+      r == 0x303D ||
+      r == 0x3297 ||
+      r == 0x3299;
+
+  static bool _isRegional(int r) => r >= 0x1F1E6 && r <= 0x1F1FF;
+  static bool _isSkinTone(int r) => r >= 0x1F3FB && r <= 0x1F3FF;
+  static bool _isKeycapBase(int r) =>
+      (r >= 0x30 && r <= 0x39) || r == 0x23 || r == 0x2A;
+
+  /// Number of emojis if [text] is emoji-only (spaces between
+  /// emojis allowed), else null.
+  static int? _emojiOnlyCount(String text) {
+    final runes = text.trim().runes.toList();
+    if (runes.isEmpty) return null;
+    var clusters = 0;
+    var inCluster = false;
+    var clusterValid = false;
+    var pendingRegional = false;
+    var prevWasZwj = false;
+    for (var i = 0; i < runes.length; i++) {
+      final r = runes[i];
+      if (r == 0x20 || r == 0x0A || r == 0x09) {
+        if (inCluster && !clusterValid) return null;
+        inCluster = false;
+        pendingRegional = false;
+        prevWasZwj = false;
+        continue;
+      }
+      if (r == 0xFE0F || _isSkinTone(r)) {
+        if (!inCluster) return null;
+        clusterValid = true;
+        prevWasZwj = false;
+        continue;
+      }
+      if (r == 0x20E3) {
+        if (!inCluster) return null;
+        clusterValid = true;
+        prevWasZwj = false;
+        continue;
+      }
+      if (r == 0x200D) {
+        if (!inCluster || !clusterValid) return null;
+        prevWasZwj = true;
+        continue;
+      }
+      if (_isRegional(r)) {
+        if (prevWasZwj) {
+          prevWasZwj = false;
+          pendingRegional = true;
+          continue;
+        }
+        if (pendingRegional) {
+          pendingRegional = false;
+          clusterValid = true;
+          continue;
+        }
+        if (inCluster && !clusterValid) return null;
+        clusters++;
+        inCluster = true;
+        clusterValid = false;
+        pendingRegional = true;
+        continue;
+      }
+      if (_isEmojiBase(r)) {
+        if (prevWasZwj) {
+          prevWasZwj = false;
+          clusterValid = true;
+          continue;
+        }
+        if (inCluster && !clusterValid) return null;
+        clusters++;
+        inCluster = true;
+        clusterValid = true;
+        pendingRegional = false;
+        continue;
+      }
+      if (_isKeycapBase(r)) {
+        // Keycap: digit/#/* + 20E3, with an optional FE0F in
+        // between (1️⃣ is 1 + FE0F + 20E3).
+        final next = i + 1 < runes.length ? runes[i + 1] : -1;
+        final next2 = i + 2 < runes.length ? runes[i + 2] : -1;
+        if (next == 0x20E3 || (next == 0xFE0F && next2 == 0x20E3)) {
+          if (inCluster && !clusterValid) return null;
+          clusters++;
+          inCluster = true;
+          clusterValid = false;
+          continue;
+        }
+        return null;
+      }
+      return null;
+    }
+    if (!inCluster || !clusterValid || prevWasZwj || pendingRegional) {
+      return null;
+    }
+    return clusters;
+  }
+
+  /// The message text as shown in the bubble, without the group
+  /// "@sender: " prefix — that prefix is not part of the message.
+  String _emojiOnlySource(ChatMessage m) {
+    final t = _groupDisplayText(m);
+    if (!_isGroup) return t;
+    final idx = t.indexOf(': ');
+    return idx >= 0 ? t.substring(idx + 2) : t;
+  }
+
+  /// WhatsApp scale: 1 emoji huge, 2 large, 3 medium.
+  static double _bigEmojiFontSize(int count) => count == 1
+      ? 72
+      : count == 2
+      ? 56
+      : 40;
+
+  /// Reply-quote fields for the message being replied to (v1.4.30).
+  /// Group messages carry their sender as an '@user: text' prefix
+  /// (see [ChatScreen.messageFromLive]) — the prefix is stripped
+  /// here so the quote shows the sender's name and the plain text.
+  /// The returned values are what gets stored on the reply and
+  /// sent in the envelope / group body, so the OTHER phone renders
+  /// the same quote box.
+  ({
+    String text,
+    String? senderName,
+    bool senderIsMine,
+    String kind,
+    String? id,
+  })
+  _replyFieldsOf(ChatMessage q) {
+    var text = q.text;
+    String? senderName;
+    if (_isGroup && !q.isMine && text.startsWith('@')) {
+      final cut = text.indexOf(': ');
+      if (cut > 1) {
+        senderName = text.substring(1, cut);
+        text = text.substring(cut + 2);
+      }
+    }
+    senderName ??= q.isMine
+        ? AuthService.instance.username
+        : (_displayName ?? widget.chat.username);
+    return (
+      text: text,
+      senderName: senderName,
+      senderIsMine: q.isMine,
+      kind: q.kind.name,
+      id: q.id,
+    );
+  }
+
+  /// Colour of a quote's left border + sender name, WhatsApp-style:
+  /// my quotes in primary blue, the other side's in green.
+  Color _quoteNameColor(bool senderIsMine) => senderIsMine
+      ? Theme.of(context).colorScheme.primary
+      : const Color(0xFF66BB6A);
+
+  /// Tap a quote -> scroll to the original message (v1.4.30). The
+  /// original may not be loaded (pagination cap) — then a plain
+  /// note says so instead of jumping nowhere.
+  void _jumpToMessage(String id) {
+    final ctx = _bubbleKeys[id]?.currentContext;
+    if (ctx == null) {
+      showInfoSnack(
+        context,
+        'Original message is not loaded — tap "Load earlier messages".',
+      );
+      return;
+    }
+    unawaited(
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 300),
+        alignment: 0.5,
+        curve: Curves.easeInOut,
+      ),
+    );
+    setState(() => _jumpHighlight = id);
+    Future.delayed(const Duration(milliseconds: 1200), () {
+      if (mounted && _jumpHighlight == id) {
+        setState(() => _jumpHighlight = null);
+      }
+    });
+  }
+
+  /// WhatsApp-style reply quote box (v1.4.30): a distinct box at
+  /// the top of the reply bubble — darker/tinted background, a
+  /// thick coloured left border, the quoted sender's name in bold
+  /// coloured text ("You" for my own messages), then the quoted
+  /// text (max 3 lines). Quoted media shows a small thumbnail
+  /// when the file is on this phone, else an icon + media label.
+  /// Tapping the box jumps to the original message.
+  Widget _replyQuoteBox(ChatMessage m, Color fg) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final senderIsMine = m.replySenderIsMine;
+    final nameColor = _quoteNameColor(senderIsMine);
+    // The other side's name: the peer's display-name override
+    // when the quote is from this 1-1 chat's peer.
+    final name = senderIsMine
+        ? 'You'
+        : (m.replySenderName == widget.chat.username
+              ? (_displayName ?? widget.chat.username)
+              : m.replySenderName);
+    final quoteBg = m.isMine
+        ? Colors.white.withValues(alpha: 0.14)
+        : isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : Colors.black.withValues(alpha: 0.06);
+    final kind = m.replyKind ?? 'text';
+    final quotedText = kind == 'text'
+        ? (m.replyTo ?? '')
+        : _quoteMediaLabel(kind, m.replyTo);
+    // Thumbnail of the quoted message when its file is on this
+    // phone (my own sent media, or already-downloaded media).
+    Widget? thumb;
+    if (m.replyId != null) {
+      ChatMessage? original;
+      for (final x in _messages) {
+        if (x.id == m.replyId) {
+          original = x;
+          break;
+        }
+      }
+      final file = original?.filePath;
+      if (original != null &&
+          (original.kind == MessageKind.image ||
+              original.kind == MessageKind.drawing) &&
+          file != null &&
+          File(file).existsSync()) {
+        thumb = ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: Image.file(
+            File(file),
+            width: 40,
+            height: 40,
+            fit: BoxFit.cover,
+          ),
+        );
+      } else if (kind != 'text') {
+        thumb = Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: fg.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Icon(
+            _quoteMediaIcon(kind),
+            size: 20,
+            color: fg.withValues(alpha: 0.7),
+          ),
+        );
+      }
+    }
+    return GestureDetector(
+      onTap: m.replyId == null ? null : () => _jumpToMessage(m.replyId!),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          color: quoteBg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border(left: BorderSide(color: nameColor, width: 4)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (name != null)
+                    Text(
+                      name,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: nameColor,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  Text(
+                    quotedText,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: fg.withValues(alpha: 0.75),
+                    ),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            if (thumb != null) ...[const SizedBox(width: 8), thumb],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Media label for a quoted non-text message (WhatsApp shows
+  /// "📷 Photo" etc.). A caption, when there is one, follows it —
+  /// except stickers, whose text is just an asset ref.
+  String _quoteMediaLabel(String kind, String? caption) {
+    if (kind == 'sticker') return 'Sticker';
+    final label = switch (kind) {
+      'image' => '📷 Photo',
+      'video' => '🎥 Video',
+      'voice' => '🎤 Voice message',
+      'document' => '📄 Document',
+      'drawing' => '✏️ Drawing',
+      _ => '',
+    };
+    if (caption != null && caption.trim().isNotEmpty) {
+      return label.isEmpty ? caption : '$label · $caption';
+    }
+    return label.isEmpty ? 'Message' : label;
+  }
+
+  IconData _quoteMediaIcon(String kind) => switch (kind) {
+    'image' || 'drawing' => Icons.photo_rounded,
+    'video' => Icons.videocam_rounded,
+    'voice' => Icons.mic_rounded,
+    'document' => Icons.description_rounded,
+    'sticker' => Icons.emoji_emotions_rounded,
+    _ => Icons.chat_bubble_rounded,
+  };
+
+  /// Composer "replying to" bar content (v1.4.30): the same quote
+  /// style as the bubble — sender name in the quote colour, quoted
+  /// text (or media label) below it, one line each.
+  Widget _composerQuote(ChatMessage q) {
+    final fields = _replyFieldsOf(q);
+    final nameColor = _quoteNameColor(fields.senderIsMine);
+    final name = fields.senderIsMine
+        ? 'You'
+        : (fields.senderName == widget.chat.username
+              ? (_displayName ?? widget.chat.username)
+              : fields.senderName);
+    final text = fields.kind == 'text'
+        ? fields.text
+        : _quoteMediaLabel(fields.kind, fields.text);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(8),
+        border: Border(left: BorderSide(color: nameColor, width: 4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (name != null)
+            Text(
+              name,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: nameColor,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13,
+              color: Theme.of(
+                context,
+              ).colorScheme.onSurface.withValues(alpha: 0.75),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -3165,9 +4213,17 @@ class _ChatScreenState extends State<ChatScreen> {
     final align = m.isMine ? Alignment.centerRight : Alignment.centerLeft;
     // Signal colours: own bubble = accent blue, other side = dark grey
     // (#262626) in dark mode.
+    // Emoji-only text messages (v1.4.27): 1-3 emojis render BIG
+    // with no bubble, WhatsApp-style. 4+ emojis stay normal text
+    // in a bubble. Only plain text kind qualifies — media, voice,
+    // stickers and tombstones keep their own rendering.
+    final emojiCount = m.kind == MessageKind.text
+        ? _emojiOnlyCount(_emojiOnlySource(m))
+        : null;
+    final isBigEmoji = emojiCount != null && emojiCount <= 3;
     // Stickers have no bubble — the sticker image sits on the
-    // chat background, like other messengers.
-    final bg = m.kind == MessageKind.sticker
+    // chat background, like other messengers. Big emoji too.
+    final bg = m.kind == MessageKind.sticker || isBigEmoji
         ? Colors.transparent
         : m.isMine
         ? bubbleMine
@@ -3312,16 +4368,23 @@ class _ChatScreenState extends State<ChatScreen> {
                         maxWidth: Responsive.bubbleMaxWidth(context),
                       ),
                       margin: const EdgeInsets.symmetric(vertical: 4),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
+                      // Big emoji sits bare on the chat background —
+                      // no bubble padding squeezing it (v1.4.27).
+                      padding: isBigEmoji
+                          ? EdgeInsets.zero
+                          : const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
                       decoration: BoxDecoration(
                         color: bg,
                         borderRadius: BorderRadius.circular(16),
                         // Selected message (v1.4.2): a primary ring so the
                         // emoji row + action bar clearly belong to it.
-                        border: _selected == m
+                        // A quote jump landing (v1.4.30) gets the same
+                        // ring for a moment, so the original is easy
+                        // to spot.
+                        border: _selected == m || _jumpHighlight == m.id
                             ? Border.all(
                                 color: Theme.of(context).colorScheme.primary,
                                 width: 2,
@@ -3332,16 +4395,13 @@ class _ChatScreenState extends State<ChatScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (m.replyTo != null)
-                            Text(
-                              '↩ ${m.replyTo!}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: fg.withOpacity(0.75),
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                          // WhatsApp-style reply quote (v1.4.30):
+                          // tinted box, coloured left border, bold
+                          // sender name, quoted text (max 3 lines),
+                          // tap jumps to the original message. The
+                          // old one-line '↩ text' is gone.
+                          if (m.replyTo != null || m.replyKind != null)
+                            _replyQuoteBox(m, fg),
                           if (m.isScheduled)
                             Chip(
                               label: Text(
@@ -3547,12 +4607,19 @@ class _ChatScreenState extends State<ChatScreen> {
                                   // Group nicknames (v1.4.12): the stored
                                   // text keeps "@username: …", the bubble
                                   // shows the nickname where one is set.
-                                  _groupDisplayText(m),
+                                  // Big emoji (v1.4.27): the bare emoji
+                                  // text only — no "@sender: " prefix.
+                                  isBigEmoji
+                                      ? _emojiOnlySource(m)
+                                      : _groupDisplayText(m),
                                   style: TextStyle(
                                     color: fg,
-                                    fontSize: m.kind == MessageKind.sticker
+                                    fontSize: isBigEmoji
+                                        ? _bigEmojiFontSize(emojiCount)
+                                        : m.kind == MessageKind.sticker
                                         ? 56
                                         : 15,
+                                    height: isBigEmoji ? 1.15 : null,
                                   ),
                                 ),
                               ),
@@ -3615,6 +4682,61 @@ class _ChatScreenState extends State<ChatScreen> {
                                   _tickIcon(m, fg),
                                 ],
                               ],
+                            )
+                          else if (isBigEmoji)
+                            // WhatsApp-style (v1.4.27): time + tick in a
+                            // small pill under the big emoji — the time
+                            // is always visible here, not hidden until
+                            // tapped like in a normal text bubble.
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Align(
+                                alignment: m.isMine
+                                    ? Alignment.centerRight
+                                    : Alignment.centerLeft,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: m.isMine
+                                        ? bubbleMine
+                                        : Theme.of(context).brightness ==
+                                              Brightness.dark
+                                        ? const Color(0xFF262626)
+                                        : Theme.of(
+                                            context,
+                                          ).colorScheme.surfaceContainerHighest,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (m.edited)
+                                        Text(
+                                          'Edited',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: fg.withOpacity(0.7),
+                                          ),
+                                        ),
+                                      if (m.edited) const SizedBox(width: 4),
+                                      Text(
+                                        TimeFormat.clockLabel(m.time),
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: fg.withOpacity(0.85),
+                                        ),
+                                      ),
+                                      if (m.isMine) ...[
+                                        const SizedBox(width: 4),
+                                        _tickIcon(m, fg),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
                             )
                           else
                             // Ticks are REAL only (see MessageStatus): pending =
@@ -3696,12 +4818,18 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Forward row is gone, so this is how a message is forwarded.
   Widget _forwardIcon(ChatMessage m) {
     return IconButton(
-      icon: Icon(
-        Icons.forward_rounded,
-        size: 20,
-        color: Theme.of(
-          context,
-        ).colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+      // v1.4.30: the user's own curved forward arrow, recreated as a
+      // theme-aware SVG (assets/forward_arrow.svg, fill/stroke =
+      // currentColor) — same size/colour as the old Material icon, so
+      // it stays visible in light AND dark mode (never hard-coded
+      // black, which vanished in dark mode).
+      icon: SvgPicture.asset(
+        'assets/forward_arrow.svg',
+        height: 20,
+        colorFilter: ColorFilter.mode(
+          Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+          BlendMode.srcIn,
+        ),
       ),
       tooltip: 'Forward',
       padding: EdgeInsets.zero,
@@ -4046,4 +5174,165 @@ class _AttachmentTile {
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+}
+
+/// Delete chooser sheet (v1.4.24): exactly two rows — "Delete
+/// for everyone" and "Delete for me". The bottom sheet itself
+/// slides up (and back down on dismiss) via showModalBottomSheet;
+/// the two rows stagger in on top of that — each fades + slides
+/// up slightly, the second ~120ms after the first (one 300ms
+/// ease-out controller, Interval per row). Short and simple, no
+/// heavy motion, and the tap itself is never delayed: the row
+/// pops its result the moment it is tapped.
+class _DeleteOptionsSheet extends StatefulWidget {
+  const _DeleteOptionsSheet({required this.canDeleteBoth});
+
+  final bool canDeleteBoth;
+
+  @override
+  State<_DeleteOptionsSheet> createState() => _DeleteOptionsSheetState();
+}
+
+class _DeleteOptionsSheetState extends State<_DeleteOptionsSheet>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 300),
+    )..forward();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Widget _staggeredRow(int index, Widget child) {
+    final start = 0.1 + index * 0.2;
+    final interval = Interval(
+      start,
+      (start + 0.55).clamp(0.0, 1.0),
+      curve: Curves.easeOut,
+    );
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (ctx, _) {
+        final t = interval.transform(_controller.value);
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, 12 * (1 - t)),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _option({
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required bool enabled,
+    required VoidCallback? onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return Opacity(
+      opacity: enabled ? 1 : 0.45,
+      child: ListTile(
+        onTap: onTap,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        leading: Container(
+          width: 44,
+          height: 44,
+          decoration: BoxDecoration(
+            color: iconColor.withValues(alpha: 0.12),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(icon, color: iconColor, size: 22),
+        ),
+        title: Text(
+          title,
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            color: scheme.onSurface,
+          ),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: TextStyle(color: scheme.onSurfaceVariant),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 20),
+      child: SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 40,
+              height: 4,
+              margin: const EdgeInsets.only(bottom: 12),
+              decoration: BoxDecoration(
+                color: scheme.outlineVariant,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Text(
+              'Delete message',
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 8),
+            _staggeredRow(
+              0,
+              _option(
+                icon: Icons.delete_forever_rounded,
+                iconColor: scheme.error,
+                title: 'Delete for everyone',
+                subtitle: widget.canDeleteBoth
+                    ? 'This message will be removed for everyone.'
+                    : 'Only your own 1-1 messages can be deleted for everyone.',
+                enabled: widget.canDeleteBoth,
+                onTap: widget.canDeleteBoth
+                    ? () => Navigator.pop(context, 'everyone')
+                    : null,
+              ),
+            ),
+            _staggeredRow(
+              1,
+              _option(
+                icon: Icons.delete_outline_rounded,
+                iconColor: scheme.onSurfaceVariant,
+                title: 'Delete for me',
+                subtitle: 'This message will be removed for you only.',
+                enabled: true,
+                onTap: () => Navigator.pop(context, 'me'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

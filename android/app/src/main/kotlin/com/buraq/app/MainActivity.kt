@@ -2,6 +2,7 @@
 package com.buraq.app
 
 import android.app.PictureInPictureParams
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.AssetFileDescriptor
@@ -296,6 +297,29 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        // Clipboard image read (channel "burak/clipboard",
+        // v1.4.26): Flutter's Clipboard API only returns text, so
+        // an image copied to the clipboard (or a keyboard insert
+        // that arrives as a bare content:// URI with no bytes)
+        // is read here through ClipboardManager / ContentResolver.
+        // Both calls answer null when there is no image or it
+        // cannot be read, and never throw to Dart. Images over
+        // 20 MB are refused rather than read into memory.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/clipboard")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getClipboardImage" -> {
+                        result.success(readClipboardImage())
+                    }
+                    "readContentUri" -> {
+                        val uri = call.argument<String>("uri")
+                        result.success(
+                            if (uri == null) null else readContentUriBytes(uri),
+                        )
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         // Ongoing-call foreground service (channel "burak/call",
         // v1.4.12). CallService starts it when a call's
         // PeerConnection is built and stops it on hangup / remote
@@ -441,6 +465,46 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             stopRingtonePlayers()
             false
+        }
+    }
+
+    // Clipboard image read (v1.4.26, channel "burak/clipboard").
+    // Returns {"mime": ..., "data": bytes} for the first image on
+    // the clipboard, or null when there is none / it cannot be
+    // read. Gboard puts a copied image (or GIF) on the clipboard
+    // as a content:// URI with an image/* mime type; plain text
+    // clips and non-image URIs return null so Dart can show the
+    // "No image in the clipboard." note instead of sending junk.
+    private fun readClipboardImage(): Map<String, Any>? {
+        return try {
+            val clipboard =
+                getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip ?: return null
+            if (clip.itemCount == 0) return null
+            val desc = clip.description
+            val mime = desc.getMimeType(0)
+                ?: return null
+            if (!mime.startsWith("image/")) return null
+            val uri = clip.getItemAt(0).uri ?: return null
+            val bytes = readContentUriBytes(uri.toString()) ?: return null
+            mapOf("mime" to mime, "data" to bytes)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // Read a content:// URI through the ContentResolver (keyboard
+    // inserts that arrive without bytes, and clipboard images).
+    // Returns null when the URI cannot be opened or is over 20 MB.
+    private fun readContentUriBytes(uriString: String): ByteArray? {
+        return try {
+            val uri = Uri.parse(uriString)
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val bytes = stream.readBytes()
+                if (bytes.size > 20 * 1024 * 1024) null else bytes
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 

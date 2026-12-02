@@ -88,6 +88,7 @@ class FcmService {
         await NotificationService.instance.showMessage(
           senderName:
               data['from_name'] as String? ??
+              data['from_user'] as String? ??
               data['from'] as String? ??
               'buraq',
           preview: data['preview'] as String? ?? 'New message',
@@ -100,11 +101,11 @@ class FcmService {
         // CallScreen when the socket connects. The FCM push is
         // only sent when the peer was offline, so this never
         // doubles the socket-path ring.
-        final username = data['from'] as String? ?? '';
+        final username =
+            data['from_user'] as String? ?? data['from'] as String? ?? '';
         if (username.isEmpty) return;
         await NotificationService.instance.showIncomingCall(
-          callerName:
-              data['from_name'] as String? ?? username,
+          callerName: data['from_name'] as String? ?? username,
           callerUsername: username,
           isVideo: data['is_video'] == 'true',
         );
@@ -116,7 +117,8 @@ class FcmService {
         // caller — never show a missed notification over the
         // ringing screen. The end paths write the real missed row
         // when the call actually ends unanswered.
-        final from = data['from'] as String? ?? '';
+        final from =
+            data['from_user'] as String? ?? data['from'] as String? ?? '';
         if (from.isNotEmpty &&
             CallService.instance.isRingingIncomingFrom(from)) {
           return;
@@ -124,6 +126,7 @@ class FcmService {
         await NotificationService.instance.showMessage(
           senderName:
               data['from_name'] as String? ??
+              data['from_user'] as String? ??
               data['from'] as String? ??
               'buraq',
           preview:
@@ -143,7 +146,8 @@ class FcmService {
   static String? payloadFor(RemoteMessage message) {
     final data = message.data;
     if (data['type'] == 'call') {
-      final username = data['from'] as String? ?? '';
+      final username =
+          data['from_user'] as String? ?? data['from'] as String? ?? '';
       if (username.isEmpty) return null;
       return 'incoming_call:$username';
     }

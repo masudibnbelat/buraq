@@ -154,6 +154,15 @@ class ApiClient {
     return _get('/users/${Uri.encodeComponent(username)}/profile');
   }
 
+  /// Presence (v1.4.31): {"username", "online": bool,
+  /// "last_seen_at": unix seconds or null}. 404 when the username
+  /// does not exist. `online` uses the server's delivery freshness
+  /// rule (socket + a frame within 60s); `last_seen_at` is when
+  /// their socket last disconnected (null = never seen online).
+  Future<Map<String, dynamic>> getPresence(String username) async {
+    return _get('/users/${Uri.encodeComponent(username)}/presence');
+  }
+
   /// Direct avatar image URL for a username (404 when they have none).
   ///
   /// Cache-busting (v1.1.18, tightened v1.4.12): `?v=<version>_<slot>`.
@@ -275,11 +284,24 @@ class ApiClient {
   Future<Map<String, dynamic>> sendGroupMessage(
     String token,
     String groupId,
-    String text,
-  ) async {
+    String text, {
+    String? replyTo,
+    String? replySenderName,
+    bool replySenderIsMine = false,
+    String? replyKind,
+    String? replyId,
+  }) async {
+    // Reply quote (v1.4.30, server 0.6.10): the server puts these
+    // fields into every member's envelope, like the text itself.
+    final body = <String, dynamic>{'text': text};
+    if (replyTo != null) body['reply_to'] = replyTo;
+    if (replySenderName != null) body['reply_sender'] = replySenderName;
+    if (replySenderIsMine) body['reply_mine'] = true;
+    if (replyKind != null) body['reply_kind'] = replyKind;
+    if (replyId != null) body['reply_id'] = replyId;
     return _post(
       '/groups/$groupId/messages',
-      {'text': text},
+      body,
       token: token,
       timeout: ApiConfig.longTimeout,
     );

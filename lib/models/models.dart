@@ -36,6 +36,14 @@ class ChatMessage {
     this.isScheduled = false,
     this.scheduledFor,
     this.replyTo,
+    // WhatsApp-style reply quote (v1.4.30): replyTo alone was only
+    // the quoted TEXT — no sender, no kind, no id, and it never
+    // travelled to the other phone. These travel in the envelope
+    // (1-1) / group message body and are persisted with the message.
+    this.replySenderName,
+    this.replySenderIsMine = false,
+    this.replyKind,
+    this.replyId,
     this.durationSec = 0,
     this.playbackSpeed = 1.0,
     Map<String, String>? reactions,
@@ -108,6 +116,23 @@ class ChatMessage {
   bool isScheduled;
   DateTime? scheduledFor;
   final String? replyTo;
+
+  /// Quoted sender's display name/username (null = unknown, e.g.
+  /// replies from before v1.4.30 that only stored the text).
+  final String? replySenderName;
+
+  /// True when the quoted message was written by me — the quote
+  /// header shows "You" instead of a name.
+  final bool replySenderIsMine;
+
+  /// Kind of the quoted message ('text' | 'image' | 'video' |
+  /// 'voice' | 'document' | 'drawing' | 'sticker'). Non-text
+  /// quotes show a media label (+ thumbnail when the file is on
+  /// this phone) instead of raw text.
+  final String? replyKind;
+
+  /// Id of the quoted message — tapping the quote jumps to it.
+  final String? replyId;
   final int durationSec;
   double playbackSpeed;
 
@@ -174,6 +199,10 @@ class ChatMessage {
     'isScheduled': isScheduled,
     'scheduledFor': scheduledFor?.toIso8601String(),
     'replyTo': replyTo,
+    'replySenderName': replySenderName,
+    'replySenderIsMine': replySenderIsMine,
+    'replyKind': replyKind,
+    'replyId': replyId,
     'durationSec': durationSec,
     'reactions': reactions,
     'filePath': filePath,
@@ -215,6 +244,10 @@ class ChatMessage {
           ? null
           : DateTime.tryParse(j['scheduledFor'] as String),
       replyTo: j['replyTo'] as String?,
+      replySenderName: j['replySenderName'] as String?,
+      replySenderIsMine: j['replySenderIsMine'] as bool? ?? false,
+      replyKind: j['replyKind'] as String?,
+      replyId: j['replyId'] as String?,
       durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
       reactions: _reactionsFromJson(j['reactions']),
       filePath: j['filePath'] as String?,
