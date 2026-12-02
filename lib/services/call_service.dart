@@ -15,6 +15,9 @@ import 'notification_service.dart';
 
 enum CallStatus { idle, calling, incoming, connected, ended }
 
+/// Audio output route (v1.1.36): earpiece / speaker / Bluetooth.
+enum AudioOutput { earpiece, speaker, bluetooth }
+
 /// 1-1 voice/video calls (Phase 3, WebRTC).
 ///
 /// Signaling rides the existing WebSocket: the server relays `signal`
@@ -117,6 +120,25 @@ class CallService {
 
   final ValueNotifier<bool> isMuted = ValueNotifier(false);
   final ValueNotifier<bool> isSpeakerOn = ValueNotifier(false);
+
+  /// Audio output route (v1.1.36): earpiece / speaker / bluetooth.
+  /// The old code only had a speaker on/off bool — there was no way
+  /// to pick Bluetooth at all. The UI shows this as one button that
+  /// opens a sheet with the three choices.
+  final ValueNotifier<AudioOutput> audioOutput =
+      ValueNotifier(AudioOutput.earpiece);
+
+  /// True when a Bluetooth audio device was seen in the last
+  /// enumerateDevices() scan (v1.1.36). The sheet shows it so the
+  /// user can tell before tapping Bluetooth.
+  final ValueNotifier<bool> bluetoothAvailable = ValueNotifier(false);
+
+  /// Camera on/off (v1.1.36): false = my video track is disabled,
+  /// the peer sees a frozen/black frame and my PiP shows
+  /// "Camera off". The track is NOT stopped, so turning it back on
+  /// is instant and needs no renegotiation.
+  final ValueNotifier<bool> isVideoOn = ValueNotifier(true);
+
   final ValueNotifier<Duration> elapsed = ValueNotifier(Duration.zero);
 
   final RTCVideoRenderer localRenderer = RTCVideoRenderer();
@@ -666,6 +688,9 @@ class CallService {
     _peerRangViaPush = false;
     peerRinging.value = false;
     _mediaError = '';
+    isVideoOn.value = true;
+    audioOutput.value = AudioOutput.earpiece;
+    bluetoothAvailable.value = false;
     unawaited(_stopRing());
     // The pre-answer camera (if it ever started) goes off here:
     // decline / timeout / auto-reset must never leave it running.
@@ -909,12 +934,90 @@ class CallService {
     isMuted.value = muted;
   }
 
-  Future<void> toggleSpeaker() async {
-    final on = !isSpeakerOn.value;
+  /// Camera on/off (v1.1.36, video calls only). Disables the video
+  /// track instead of stopping it, so toggling back on is instant.
+  /// No-op on a voice call (no video track exists).
+  void toggleVideo() {
+    final tracks = _localStream?.getVideoTracks() ?? <MediaStreamTrack>[];
+    if (tracks.isEmpty) return;
+    final on = !isVideoOn.value;
+    for (final track in tracks) {
+      track.enabled = on;
+    }
+    isVideoOn.value = on;
+  }
+
+  /// Scan the audio outputs and remember whether Bluetooth is
+  /// around (v1.1.36). Best-effort: on Android enumerateDevices
+  /// often only lists the default, so an empty list never means
+  /// "no Bluetooth" — it just means "not seen". Returns the raw
+  /// list for the sheet to show.
+  Future<List<MediaDeviceInfo>> refreshAudioOutputs() async {
     try {
-      await Helper.setSpeakerphoneOn(on);
+      final outputs = await Helper.audiooutputs;
+      bluetoothAvailable.value = outputs.any(
+        (d) =>
+            d.label.toLowerCase().contains('bluetooth') ||
+            d.label.toLowerCase().contains('bt ') ||
+            d.deviceId.toLowerCase().contains('bluetooth'),
+      );
+      return outputs;
+    } catch (_) {
+      return <MediaDeviceInfo>[];
+    }
+  }
+
+  /// Pick the audio route (v1.1.36). Android has no direct
+  /// "route to Bluetooth" call in flutter_webrtc, so Bluetooth is:
+  /// 1. selectAudioOutput() on a Bluetooth deviceId when the
+  /// enumerate scan actually found one, then
+  /// 2. setSpeakerphoneOnButPreferBluetooth() as the fallback —
+  /// the native audio manager then prefers a connected Bluetooth
+  /// headset and falls back to speaker otherwise.
+  /// [isSpeakerOn] stays in sync so old callers still work.
+  Future<void> setAudioOutput(AudioOutput output) async {
+    try {
+      switch (output) {
+        case AudioOutput.earpiece:
+          await Helper.setSpeakerphoneOn(false);
+          isSpeakerOn.value = false;
+        case AudioOutput.speaker:
+          await Helper.setSpeakerphoneOn(true);
+          isSpeakerOn.value = true;
+        case AudioOutput.bluetooth:
+          var routed = false;
+          try {
+            final outputs = await Helper.audiooutputs;
+            bluetoothAvailable.value = outputs.any(
+              (d) =>
+                  d.label.toLowerCase().contains('bluetooth') ||
+                  d.deviceId.toLowerCase().contains('bluetooth'),
+            );
+            for (final d in outputs) {
+              if (d.label.toLowerCase().contains('bluetooth')) {
+                await Helper.selectAudioOutput(d.deviceId);
+                routed = true;
+                break;
+              }
+            }
+          } catch (_) {}
+          if (!routed) {
+            try {
+              await Helper.setSpeakerphoneOnButPreferBluetooth();
+            } catch (_) {}
+          }
+          isSpeakerOn.value = false;
+      }
     } catch (_) {}
-    isSpeakerOn.value = on;
+    audioOutput.value = output;
+  }
+
+  /// Speaker toggle kept for old callers: on = speaker, off =
+  /// earpiece. The sheet (setAudioOutput) is the full control.
+  Future<void> toggleSpeaker() async {
+    await setAudioOutput(
+      isSpeakerOn.value ? AudioOutput.earpiece : AudioOutput.speaker,
+    );
   }
 
   Future<void> switchCamera() async {
@@ -1098,7 +1201,10 @@ class CallService {
       }
     }
     isMuted.value = false;
+    isVideoOn.value = true;
     isSpeakerOn.value = isVideo;
+    audioOutput.value =
+        isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
     if (isVideo) {
       try {
         await Helper.setSpeakerphoneOn(true);
@@ -1444,6 +1550,9 @@ class CallService {
     } catch (_) {}
     isMuted.value = false;
     isSpeakerOn.value = false;
+    isVideoOn.value = true;
+    audioOutput.value = AudioOutput.earpiece;
+    bluetoothAvailable.value = false;
     elapsed.value = Duration.zero;
   }
 }

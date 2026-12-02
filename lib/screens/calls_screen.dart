@@ -36,6 +36,13 @@ class _CallScreenState extends State<CallScreen>
   String? _peerAvatarUrl;
   bool _peerHasAvatar = false;
 
+  /// Tap the video area to hide / show the top bar + controls
+  /// (v1.1.36, WhatsApp-style). Hidden controls ignore taps.
+  bool _controlsVisible = true;
+
+  /// Camera-switch spin: half a turn per tap, animated (v1.1.36).
+  double _switchTurns = 0;
+
   @override
   void initState() {
     super.initState();
@@ -135,30 +142,37 @@ class _CallScreenState extends State<CallScreen>
     return '$m:$s';
   }
 
+  /// Round call button with smooth animations (v1.1.36): a press
+  /// shrinks it to 88% and springs back, the background colour
+  /// cross-fades when the state flips (muted / camera off), and the
+  /// icon itself cross-fades + scales instead of snapping.
+  /// [isActive] = the "off / on" state (muted, camera off) — shown
+  /// as a solid white button with a black icon so it reads at a
+  /// glance. [spinTurns] rotates the icon (camera switch).
   Widget _roundButton({
     required IconData icon,
     required VoidCallback? onPressed,
     Color? background,
     Color? iconColor,
     double size = 56,
+    bool isActive = false,
+    Color? activeBackground,
+    double spinTurns = 0,
   }) {
-    return SizedBox(
-      width: size,
-      height: size,
-      child: Material(
-        color: background ?? Colors.white.withValues(alpha: 0.15),
-        shape: const CircleBorder(),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onPressed,
-          child: Icon(icon, color: iconColor ?? Colors.white, size: 26),
-        ),
-      ),
+    return _CallControlButton(
+      icon: icon,
+      onPressed: onPressed,
+      background: background,
+      iconColor: iconColor,
+      size: size,
+      isActive: isActive,
+      activeBackground: activeBackground,
+      spinTurns: spinTurns,
     );
   }
 
   /// A round call button with a label underneath it, so the action
-  /// is readable at a glance (Receive / Decline / End).
+  /// is readable at a glance (Receive / Decline / End / Mute ...).
   Widget _labelledButton({
     required IconData icon,
     required String label,
@@ -177,6 +191,251 @@ class _CallScreenState extends State<CallScreen>
         ),
         const SizedBox(height: 8),
         Text(label, style: const TextStyle(color: Colors.white, fontSize: 13)),
+      ],
+    );
+  }
+
+  /// Small control button + label for the in-call grid
+  /// (Mute / Video / Switch / Speaker ...).
+  Widget _controlWithLabel({
+    required IconData icon,
+    required String label,
+    required VoidCallback? onPressed,
+    bool isActive = false,
+    double spinTurns = 0,
+  }) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _roundButton(
+          icon: icon,
+          onPressed: onPressed,
+          size: 56,
+          isActive: isActive,
+          spinTurns: spinTurns,
+        ),
+        const SizedBox(height: 6),
+        Text(
+          label,
+          style: TextStyle(
+            color: Colors.white.withValues(alpha: 0.85),
+            fontSize: 12,
+          ),
+        ),
+      ],
+    );
+  }
+
+  IconData _audioIcon(AudioOutput output) {
+    switch (output) {
+      case AudioOutput.speaker:
+        return Icons.volume_up_rounded;
+      case AudioOutput.bluetooth:
+        return Icons.bluetooth_rounded;
+      case AudioOutput.earpiece:
+        return Icons.phone_iphone_rounded;
+    }
+  }
+
+  String _audioLabel(AudioOutput output) {
+    switch (output) {
+      case AudioOutput.speaker:
+        return 'Speaker';
+      case AudioOutput.bluetooth:
+        return 'Bluetooth';
+      case AudioOutput.earpiece:
+        return 'Earpiece';
+    }
+  }
+
+  /// Audio-output sheet (v1.1.36): Earpiece / Speaker / Bluetooth.
+  /// Refreshes the device scan first so the Bluetooth row can say
+  /// whether a device was actually found.
+  Future<void> _showAudioSheet() async {
+    final outputs = await _svc.refreshAudioOutputs();
+    if (!mounted) return;
+    final current = _svc.audioOutput.value;
+    String? btName;
+    for (final d in outputs) {
+      if (d.label.toLowerCase().contains('bluetooth')) {
+        btName = d.label;
+        break;
+      }
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF242424),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 12),
+            Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.3),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Audio output',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            _audioSheetRow(
+              sheetContext: sheetContext,
+              icon: Icons.phone_iphone_rounded,
+              title: 'Earpiece',
+              subtitle: 'Phone earpiece',
+              selected: current == AudioOutput.earpiece,
+              onTap: () => _svc.setAudioOutput(AudioOutput.earpiece),
+            ),
+            _audioSheetRow(
+              sheetContext: sheetContext,
+              icon: Icons.volume_up_rounded,
+              title: 'Speaker',
+              subtitle: 'Loudspeaker',
+              selected: current == AudioOutput.speaker,
+              onTap: () => _svc.setAudioOutput(AudioOutput.speaker),
+            ),
+            _audioSheetRow(
+              sheetContext: sheetContext,
+              icon: Icons.bluetooth_rounded,
+              title: 'Bluetooth',
+              subtitle: btName ??
+                  (_svc.bluetoothAvailable.value
+                      ? 'Bluetooth device found'
+                      : 'No Bluetooth device found — connects automatically when one pairs'),
+              selected: current == AudioOutput.bluetooth,
+              onTap: () => _svc.setAudioOutput(AudioOutput.bluetooth),
+            ),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _audioSheetRow({
+    required BuildContext sheetContext,
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return ListTile(
+      leading: Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: selected
+              ? Theme.of(context).colorScheme.primary
+              : Colors.white.withValues(alpha: 0.12),
+          shape: BoxShape.circle,
+        ),
+        child: Icon(
+          icon,
+          color: Colors.white,
+          size: 22,
+        ),
+      ),
+      title: Text(
+        title,
+        style: const TextStyle(color: Colors.white, fontSize: 15),
+      ),
+      subtitle: Text(
+        subtitle,
+        style: TextStyle(
+          color: Colors.white.withValues(alpha: 0.6),
+          fontSize: 12,
+        ),
+      ),
+      trailing: selected
+          ? Icon(
+              Icons.check_rounded,
+              color: Theme.of(context).colorScheme.primary,
+            )
+          : null,
+      onTap: () {
+        onTap();
+        Navigator.of(sheetContext).pop();
+      },
+    );
+  }
+
+  /// The in-call controls (v1.1.36): row 1 is Mute, Video on/off
+  /// + Camera switch (video only) and the Audio-output button;
+  /// row 2 is the big red End button, centred on its own. Every
+  /// button animates (press scale + icon cross-fade, see
+  /// [_CallControlButton]).
+  Widget _buildInCallControls({required bool video}) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            ValueListenableBuilder<bool>(
+              valueListenable: _svc.isMuted,
+              builder: (_, muted, _) => _controlWithLabel(
+                icon: muted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                label: muted ? 'Unmute' : 'Mute',
+                isActive: muted,
+                onPressed: _svc.toggleMute,
+              ),
+            ),
+            if (video) ...[
+              const SizedBox(width: 20),
+              ValueListenableBuilder<bool>(
+                valueListenable: _svc.isVideoOn,
+                builder: (_, videoOn, _) => _controlWithLabel(
+                  icon: videoOn
+                      ? Icons.videocam_rounded
+                      : Icons.videocam_off_rounded,
+                  label: videoOn ? 'Video' : 'Video off',
+                  isActive: !videoOn,
+                  onPressed: _svc.toggleVideo,
+                ),
+              ),
+              const SizedBox(width: 20),
+              _controlWithLabel(
+                icon: Icons.cameraswitch_rounded,
+                label: 'Switch',
+                spinTurns: _switchTurns,
+                onPressed: () {
+                  setState(() => _switchTurns += 0.5);
+                  unawaited(_svc.switchCamera());
+                },
+              ),
+            ],
+            const SizedBox(width: 20),
+            ValueListenableBuilder<AudioOutput>(
+              valueListenable: _svc.audioOutput,
+              builder: (_, output, _) => _controlWithLabel(
+                icon: _audioIcon(output),
+                label: _audioLabel(output),
+                onPressed: _showAudioSheet,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        _labelledButton(
+          icon: Icons.call_end_rounded,
+          label: 'End',
+          background: Colors.red,
+          onPressed: () => _svc.hangup(),
+        ),
       ],
     );
   }
@@ -377,14 +636,20 @@ class _CallScreenState extends State<CallScreen>
     // while it rings — but only once the pre-answer preview is
     // live (CallService starts the front camera on the offer).
     // Until then the avatar shows, exactly as before.
-    final showSelfFullScreen =
-        _svc.isVideo &&
-        _svc.renderersReady &&
-        _svc.hasLocalVideo &&
-        (!accept || _svc.preAnswerPreviewReady);
-    return Container(
-      decoration: const BoxDecoration(gradient: _bgGradient),
-      child: Stack(
+    // Rebuilds when the camera is turned off/on mid-ring, so the
+    // full-screen self view swaps for the avatar at once (v1.1.36).
+    return ValueListenableBuilder<bool>(
+      valueListenable: _svc.isVideoOn,
+      builder: (_, videoOn, _) {
+        final showSelfFullScreen =
+            _svc.isVideo &&
+            videoOn &&
+            _svc.renderersReady &&
+            _svc.hasLocalVideo &&
+            (!accept || _svc.preAnswerPreviewReady);
+        return Container(
+          decoration: const BoxDecoration(gradient: _bgGradient),
+          child: Stack(
         children: [
           if (showSelfFullScreen)
             Positioned.fill(
@@ -449,6 +714,60 @@ class _CallScreenState extends State<CallScreen>
                   ),
                 ],
                 const Spacer(),
+                // Outgoing call: mute / video / switch / audio are
+                // live while it rings (v1.1.36) — the local stream
+                // already exists, so these work before answer.
+                // Incoming keeps only Receive / Decline: there is
+                // no local stream yet to mute.
+                if (!accept) ...[
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      ValueListenableBuilder<bool>(
+                        valueListenable: _svc.isMuted,
+                        builder: (_, muted, _) => _roundButton(
+                          icon: muted
+                              ? Icons.mic_off_rounded
+                              : Icons.mic_rounded,
+                          isActive: muted,
+                          size: 48,
+                          onPressed: _svc.toggleMute,
+                        ),
+                      ),
+                      if (_svc.isVideo) ...[
+                        const SizedBox(width: 16),
+                        _roundButton(
+                          icon: videoOn
+                              ? Icons.videocam_rounded
+                              : Icons.videocam_off_rounded,
+                          isActive: !videoOn,
+                          size: 48,
+                          onPressed: _svc.toggleVideo,
+                        ),
+                        const SizedBox(width: 16),
+                        _roundButton(
+                          icon: Icons.cameraswitch_rounded,
+                          size: 48,
+                          spinTurns: _switchTurns,
+                          onPressed: () {
+                            setState(() => _switchTurns += 0.5);
+                            unawaited(_svc.switchCamera());
+                          },
+                        ),
+                      ],
+                      const SizedBox(width: 16),
+                      ValueListenableBuilder<AudioOutput>(
+                        valueListenable: _svc.audioOutput,
+                        builder: (_, output, _) => _roundButton(
+                          icon: _audioIcon(output),
+                          size: 48,
+                          onPressed: _showAudioSheet,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                ],
                 ValueListenableBuilder<bool>(
                   valueListenable: _svc.accepting,
                   builder: (_, accepting, _) => Row(
@@ -492,6 +811,8 @@ class _CallScreenState extends State<CallScreen>
           ),
         ],
       ),
+        );
+      },
     );
   }
 
@@ -551,13 +872,27 @@ class _CallScreenState extends State<CallScreen>
               ),
             ),
           ),
+        // Tap the video area to hide / show the top bar +
+        // controls (v1.1.36). Translucent so it never blocks the
+        // buttons sitting above it in the stack.
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onTap: () => setState(
+              () => _controlsVisible = !_controlsVisible,
+            ),
+          ),
+        ),
         // Name + timer on top.
         Positioned(
           top: 0,
           left: 0,
           right: 0,
           child: SafeArea(
-            child: Column(
+            child: AnimatedOpacity(
+              opacity: _controlsVisible ? 1 : 0,
+              duration: const Duration(milliseconds: 250),
+              child: Column(
               children: [
                 const SizedBox(height: 8),
                 if (video)
@@ -582,11 +917,14 @@ class _CallScreenState extends State<CallScreen>
                     ),
                   ),
                 ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
-        // Local preview, video calls only.
+        // Local preview, video calls only. Camera off (v1.1.36)
+        // swaps the live preview for a dark "Camera off" tile
+        // with a fade — the peer sees the same frozen frame.
         if (video)
           Positioned(
             top: 76,
@@ -595,60 +933,151 @@ class _CallScreenState extends State<CallScreen>
             height: 144,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(12),
-              child: RTCVideoView(
-                _svc.localRenderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                mirror: true,
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _svc.isVideoOn,
+                builder: (_, videoOn, _) => AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 250),
+                  child: videoOn
+                      ? RTCVideoView(
+                          key: const ValueKey('pip-on'),
+                          _svc.localRenderer,
+                          objectFit:
+                              RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                          mirror: true,
+                        )
+                      : Container(
+                          key: const ValueKey('pip-off'),
+                          color: const Color(0xFF2B2B2B),
+                          child: const Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.videocam_off_rounded,
+                                  color: Colors.white,
+                                  size: 28,
+                                ),
+                                SizedBox(height: 6),
+                                Text(
+                                  'Camera off',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                ),
               ),
             ),
           ),
-        // Controls at the bottom.
+        // Controls at the bottom (v1.1.36): Mute / Video / Switch
+        // / Audio on row 1, big red End on row 2. Fades out with
+        // the top bar when the video area is tapped.
         Positioned(
           left: 0,
           right: 0,
           bottom: 0,
           child: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 24, top: 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  ValueListenableBuilder<bool>(
-                    valueListenable: _svc.isMuted,
-                    builder: (_, muted, _) => _roundButton(
-                      icon: muted ? Icons.mic_off_rounded : Icons.mic_rounded,
-                      onPressed: _svc.toggleMute,
-                    ),
-                  ),
-                  const SizedBox(width: 20),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: _svc.isSpeakerOn,
-                    builder: (_, on, _) => _roundButton(
-                      icon: on
-                          ? Icons.volume_up_rounded
-                          : Icons.phone_iphone_rounded,
-                      onPressed: _svc.toggleSpeaker,
-                    ),
-                  ),
-                  if (video) ...[
-                    const SizedBox(width: 20),
-                    _roundButton(
-                      icon: Icons.cameraswitch_rounded,
-                      onPressed: _svc.switchCamera,
-                    ),
-                  ],
-                  const SizedBox(width: 20),
-                  _roundButton(
-                    icon: Icons.call_end_rounded,
-                    background: Colors.red,
-                    onPressed: () => _svc.hangup(),
-                  ),
-                ],
+            child: AnimatedOpacity(
+              opacity: _controlsVisible ? 1 : 0,
+              duration: const Duration(milliseconds: 250),
+              child: IgnorePointer(
+                ignoring: !_controlsVisible,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 24, top: 12),
+                  child: _buildInCallControls(video: video),
+                ),
               ),
             ),
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Animated round call button (v1.1.36) — press scale + background
+/// cross-fade + icon cross-fade/scale + optional icon rotation.
+/// Stateful so the press scale lives on the button itself and does
+/// not rebuild the whole call screen on every tap-down.
+class _CallControlButton extends StatefulWidget {
+  const _CallControlButton({
+    required this.icon,
+    required this.onPressed,
+    this.background,
+    this.iconColor,
+    this.size = 56,
+    this.isActive = false,
+    this.activeBackground,
+    this.spinTurns = 0,
+  });
+
+  final IconData icon;
+  final VoidCallback? onPressed;
+  final Color? background;
+  final Color? iconColor;
+  final double size;
+  final bool isActive;
+  final Color? activeBackground;
+  final double spinTurns;
+
+  @override
+  State<_CallControlButton> createState() => _CallControlButtonState();
+}
+
+class _CallControlButtonState extends State<_CallControlButton> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final activeBg = widget.activeBackground ?? Colors.white;
+    return GestureDetector(
+      onTapDown: (_) => setState(() => _pressed = true),
+      onTapUp: (_) => setState(() => _pressed = false),
+      onTapCancel: () => setState(() => _pressed = false),
+      onTap: widget.onPressed,
+      child: AnimatedScale(
+        scale: _pressed ? 0.88 : 1.0,
+        duration: const Duration(milliseconds: 120),
+        curve: Curves.easeOut,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          width: widget.size,
+          height: widget.size,
+          decoration: BoxDecoration(
+            color: widget.isActive
+                ? activeBg
+                : widget.background ??
+                    Colors.white.withValues(alpha: 0.15),
+            shape: BoxShape.circle,
+          ),
+          child: Center(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              transitionBuilder: (child, animation) => ScaleTransition(
+                scale: animation,
+                child: FadeTransition(opacity: animation, child: child),
+              ),
+              child: AnimatedRotation(
+                key: ValueKey(widget.icon),
+                turns: widget.spinTurns,
+                duration: const Duration(milliseconds: 300),
+                curve: Curves.easeInOut,
+                child: Icon(
+                  widget.icon,
+                  color: widget.isActive
+                      ? Colors.black
+                      : widget.iconColor ?? Colors.white,
+                  size: 26,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
