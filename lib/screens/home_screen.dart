@@ -396,6 +396,19 @@ class _ChatListPageState extends State<ChatListPage> {
   Map<String, String> _displayNames = {};
   StreamSubscription<LiveMessage>? _incomingSub;
 
+  /// Reload generation (v1.4.35): _reloadFromStore is fired on
+  /// every return from a chat, every call-history row, accept and
+  /// group-create — and it awaits SQLite + prefs + the network, so
+  /// two runs routinely overlap. Without a guard the SLOWER, older
+  /// run finishes last and overwrites the list with its stale
+  /// snapshot: rows jump order, the list visibly re-sorts itself
+  /// seconds after coming back, and the whole inbox looks like it
+  /// "disappears and comes back" by itself (user's video,
+  /// 12:48:10-12: devil 4th, then last, then 4th again). Every
+  /// reload captures the generation it started in and applies its
+  /// setState only if it is still the latest.
+  int _reloadSeq = 0;
+
   ChatItem get _noteToSelf => ChatItem(
     id: 'note-to-self',
     name: 'Note to self',
@@ -645,6 +658,9 @@ class _ChatListPageState extends State<ChatListPage> {
   /// source. Groups load in the background below and are merged
   /// in when they arrive.
   Future<void> _reloadFromStore() async {
+    // v1.4.35: stale-run guard (see _reloadSeq) — an older reload
+    // that finishes after a newer one must change nothing.
+    final seq = ++_reloadSeq;
     // v1.4.12 — the inbox must NEVER vanish on a network issue.
     // The old code awaited FriendRequestStore.load() unguarded: if
     // that threw, the whole reload died and _chats stayed empty, so
@@ -781,6 +797,10 @@ class _ChatListPageState extends State<ChatListPage> {
     // too; their preview is rebuilt below by
     // _loadGroupsInBackground from the same pruned store.
     for (var i = 0; i < chats.length; i++) {
+      // v1.4.35: a newer reload started while this one was still
+      // awaiting SQLite — abandon this stale run, it must not
+      // overwrite the newer list.
+      if (seq != _reloadSeq) return;
       final c = chats[i];
       final isPlaceholder =
           c.lastMessage == 'Tap to open chat' ||
@@ -818,7 +838,7 @@ class _ChatListPageState extends State<ChatListPage> {
     }
     // Newest first (pinned rows are lifted in build()).
     chats.sort((a, b) => b.time.compareTo(a.time));
-    if (!mounted) return;
+    if (!mounted || seq != _reloadSeq) return;
     setState(() {
       _profiles = profiles;
       _avatarPaths = avatarPaths;
@@ -830,8 +850,8 @@ class _ChatListPageState extends State<ChatListPage> {
       _chats = chats;
     });
     _scrollToTopOnce();
-    await _loadGroupsInBackground();
-    unawaited(_refreshProfiles());
+    await _loadGroupsInBackground(seq);
+    unawaited(_refreshProfiles(seq: seq));
   }
 
   /// Same chat, new last message + time (ChatItem fields are final).
@@ -857,19 +877,19 @@ class _ChatListPageState extends State<ChatListPage> {
   /// (v1.1.27), so the inbox photo survives going offline.
   /// setState only when something actually changed, so the list
   /// does not rebuild on every refresh.
-  Future<void> _refreshProfiles({bool force = false}) async {
+  Future<void> _refreshProfiles({bool force = false, int? seq}) async {
     // Never run two refreshes at once (launch + socket-connect
     // can fire together): the second call just returns.
     if (_refreshingProfiles) return;
     _refreshingProfiles = true;
     try {
-      await _refreshProfilesInner(force: force);
+      await _refreshProfilesInner(force: force, seq: seq);
     } finally {
       _refreshingProfiles = false;
     }
   }
 
-  Future<void> _refreshProfilesInner({bool force = false}) async {
+  Future<void> _refreshProfilesInner({bool force = false, int? seq}) async {
     final usernames = _chats
         .where((c) => !c.isGroup && c.username.isNotEmpty)
         .map((c) => c.username)
@@ -910,7 +930,10 @@ class _ChatListPageState extends State<ChatListPage> {
       }
     }
     if (changed) _profileRetryCount = 0;
-    if (changed && mounted) {
+    // v1.4.35: a stale profile refresh (started by an older
+    // reload) must not rewrite the list after a newer reload
+    // already laid it out.
+    if (changed && mounted && (seq == null || seq == _reloadSeq)) {
       setState(() {
         _chats = _chats
             .map(
@@ -960,7 +983,24 @@ class _ChatListPageState extends State<ChatListPage> {
   /// the SQLite contacts table, so groups survive offline — a
   /// failed fetch (offline) now keeps the cached groups instead
   /// of silently dropping them from the list.
-  Future<void> _loadGroupsInBackground() async {
+  ///
+  /// v1.4.35 — the merge used to BLINDLY replace every group row
+  /// and append the groups at the END of the list, while
+  /// _reloadFromStore had just sorted the same list by time: two
+  /// successive setStates with two different orderings, so rows
+  /// visibly jumped around (and the list looked like it vanished
+  /// and came back) seconds after every return from a chat — the
+  /// user's video, 12:48:10-12. It also rebuilt each group row
+  /// with `when = createdAt` whenever the group had no local
+  /// messages, regressing a group's time below the contacts-row
+  /// time the reload had just used, which re-sorted the group
+  /// again. Now: groups merge IN PLACE, a group with no local
+  /// messages keeps its existing row (name/members updated, time
+  /// + preview preserved), the merged list is sorted by time like
+  /// the reload's list, and setState runs only when something
+  /// actually changed. A stale run (see _reloadSeq) changes
+  /// nothing.
+  Future<void> _loadGroupsInBackground([int? seq]) async {
     final token = AuthService.instance.token;
     if (token == null) return;
     final groupChats = <ChatItem>[];
@@ -979,23 +1019,51 @@ class _ChatListPageState extends State<ChatListPage> {
         final createdAt = DateTime.fromMillisecondsSinceEpoch(
           ((map['created_at'] as num?)?.toInt() ?? 0) * 1000,
         );
+        final name = map['name'] as String? ?? 'Group';
+        // The row already on screen, if any: its time + preview
+        // are the truth when this group has no local messages —
+        // never regress them to createdAt (see above).
+        final existing = _chats.where((c) => c.id == 'group-$id').toList();
+        final existingRow = existing.isEmpty ? null : existing.first;
+        final existingUnread = existingRow?.unread ?? 0;
         // Last message from local history, else the member count.
         var last = '${members.length} member${members.length == 1 ? '' : 's'}';
         DateTime when = createdAt;
+        var hasHistory = false;
         try {
           final msgs = await ChatStore.instance.load('group-$id');
           if (msgs.isNotEmpty) {
+            hasHistory = true;
             final m = msgs.last;
             last = m.text.isNotEmpty ? m.text : m.kind.name;
             when = m.time;
           }
         } catch (_) {}
-        final existing = _chats.where((c) => c.id == 'group-$id').toList();
-        final existingUnread = existing.isEmpty ? 0 : existing.first.unread;
+        if (!hasHistory && existingRow != null) {
+          // No local history: keep the row that is already on
+          // screen (time + preview), only the name/members can
+          // change. A group that never had a message still shows
+          // its member count, as before.
+          groupChats.add(
+            ChatItem(
+              id: existingRow.id,
+              name: name,
+              username: '',
+              lastMessage: existingRow.lastMessage,
+              time: existingRow.time,
+              unread: existingUnread,
+              avatarColor: Colors.teal,
+              isGroup: true,
+              groupId: id,
+              members: members,
+            ),
+          );
+          continue;
+        }
         groupChats.add(
           ChatItem(
             id: 'group-$id',
-            name: map['name'] as String? ?? 'Group',
+            name: name,
             username: '',
             lastMessage: last,
             time: when,
@@ -1013,7 +1081,7 @@ class _ChatListPageState extends State<ChatListPage> {
             'group-$id',
             text: last,
             time: when,
-            name: map['name'] as String? ?? 'Group',
+            name: name,
             kind: 'group',
             groupId: id,
             members: members,
@@ -1024,9 +1092,25 @@ class _ChatListPageState extends State<ChatListPage> {
       // Offline: cached groups (from the contacts table) stay.
       return;
     }
-    if (!mounted) return;
+    if (!mounted || (seq != null && seq != _reloadSeq)) return;
+    // One ordering rule, same as _reloadFromStore: newest first.
+    // The old code appended groups at the end regardless of time,
+    // so the list re-sorted itself after every group refresh.
+    final merged = [..._chats.where((c) => !c.isGroup), ...groupChats]
+      ..sort((a, b) => b.time.compareTo(a.time));
+    // No-op when nothing changed: no rebuild, no scroll jump, no
+    // flicker. The Pinned/Note-to-self section is built in build()
+    // from a getter, never from this list, so it can never be
+    // dropped by a reload.
+    String sig(ChatItem c) =>
+        '${c.id}|${c.name}|${c.lastMessage}|'
+        '${c.time.millisecondsSinceEpoch}|${c.unread}|'
+        '${c.members.join(',')}';
+    if (merged.map(sig).join('\n') == _chats.map(sig).join('\n')) {
+      return;
+    }
     setState(() {
-      _chats = [..._chats.where((c) => !c.isGroup), ...groupChats];
+      _chats = merged;
     });
   }
 
@@ -2291,122 +2375,129 @@ class _ChatListPageState extends State<ChatListPage> {
               },
             ),
             Expanded(
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 250),
-                child: ListView(
-                  controller: _listController,
-                  // Stable key (v1.4.5): only the filter is in the
-                  // key, so the list element — and its scroll
-                  // position — survives new messages, pins and
-                  // archives. The old key changed on every count
-                  // change, which rebuilt the list and reset the
-                  // scroll to the top each time. The filter still
-                  // changes the key, so switching pills keeps its
-                  // AnimatedSwitcher transition.
-                  key: ValueKey('list-${_filter.name}'),
-                  padding: const EdgeInsets.only(bottom: 16),
-                  children: [
-                    // Requests (v1.4.7): incoming requests live ONLY
-                    // under the Request filter — while unaccepted
-                    // they show in neither All nor People. Accepting
-                    // one removes the card and the chat moves into
-                    // People + All (see _acceptRequest).
-                    if (requests.isNotEmpty &&
-                        _filter == _InboxFilter.request) ...[
-                      const SectionTitle('Requests'),
-                      ...requests.map(
-                        (r) => AnimatedSize(
-                          duration: const Duration(milliseconds: 250),
-                          child: _requestCard(r, scheme),
-                        ),
+              // v1.4.35: NO AnimatedSwitcher here any more. It used
+              // to fade the WHOLE list out and back in (250 ms)
+              // whenever its child was treated as new — the inbox
+              // visibly "disappeared and came back" on its own
+              // (user's video). The list is a plain ListView now
+              // with a stable key, so it stays on screen through
+              // every reload; filter switches just rebuild it.
+              // The Pinned/Note-to-self section is built in build()
+              // from a getter, never from the reloaded list, so no
+              // reload can ever drop it.
+              child: ListView(
+                controller: _listController,
+                // Stable key (v1.4.5): only the filter is in the
+                // key, so the list element — and its scroll
+                // position — survives new messages, pins and
+                // archives. The old key changed on every count
+                // change, which rebuilt the list and reset the
+                // scroll to the top each time. The filter still
+                // changes the key, so switching pills keeps its
+                // AnimatedSwitcher transition.
+                key: ValueKey('list-${_filter.name}'),
+                padding: const EdgeInsets.only(bottom: 16),
+                children: [
+                  // Requests (v1.4.7): incoming requests live ONLY
+                  // under the Request filter — while unaccepted
+                  // they show in neither All nor People. Accepting
+                  // one removes the card and the chat moves into
+                  // People + All (see _acceptRequest).
+                  if (requests.isNotEmpty &&
+                      _filter == _InboxFilter.request) ...[
+                    const SectionTitle('Requests'),
+                    ...requests.map(
+                      (r) => AnimatedSize(
+                        duration: const Duration(milliseconds: 250),
+                        child: _requestCard(r, scheme),
                       ),
-                    ],
-                    // Searching (v1.4.17): ONLY the matching chats
-                    // from the current page, as normal chat rows.
-                    // Nothing found = the filtered inbox, with a
-                    // short empty state — never a blank page.
-                    if (isSearching) ...[
-                      if (searchMatches.isNotEmpty) ...[
-                        const SectionTitle('Chats'),
-                        ...searchMatches.map(_chatTile),
-                      ] else
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
-                          child: Text('No chats found for \'@$_searchQuery\'.'),
-                        ),
-                    ] else if (_filter == _InboxFilter.all) ...[
-                      const SectionTitle('Pinned'),
-                      _chatTile(_noteToSelf),
-                      ...pinnedChats.map(_chatTile),
-                      if (otherChats.isNotEmpty) ...[
-                        const SectionTitle('Chats'),
-                        ...otherChats.map(_chatTile),
-                      ],
-                    ] else if (_filter == _InboxFilter.group) ...[
-                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
-                        const SectionTitle('Groups'),
-                        ...pinnedChats.map(_chatTile),
-                        ...otherChats.map(_chatTile),
-                      ] else
-                        const Padding(
-                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
-                          child: Text('No groups yet — tap + to create one.'),
-                        ),
-                    ] else if (_filter == _InboxFilter.people) ...[
-                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
-                        const SectionTitle('People'),
-                        ...pinnedChats.map(_chatTile),
-                        ...otherChats.map(_chatTile),
-                      ] else
-                        const Padding(
-                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
-                          child: Text(
-                            'No people yet — tap + to message someone.',
-                          ),
-                        ),
-                    ] else if (_filter == _InboxFilter.hidden) ...[
-                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
-                        const SectionTitle('Hidden'),
-                        ...pinnedChats.map(_chatTile),
-                        ...otherChats.map(_chatTile),
-                      ] else
-                        const Padding(
-                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
-                          child: Text(
-                            'No hidden chats — long-press a chat, then Hide.',
-                          ),
-                        ),
-                    ] else ...[
-                      // Request filter (v1.4.7): rows are empty by
-                      // design — the incoming requests are the cards
-                      // above. Only the empty state lives here.
-                      if (requests.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
-                          child: Text('No requests.'),
-                        ),
-                    ],
-                    // Archived: tap to expand, long-press one to unarchive.
-                    // Hidden while searching — the search is over the
-                    // current page's visible chats.
-                    if (archivedChats.isNotEmpty && !isSearching) ...[
-                      ListTile(
-                        leading: const Icon(Icons.archive_rounded),
-                        title: Text('Archived (${archivedChats.length})'),
-                        trailing: Icon(
-                          _showArchived
-                              ? Icons.expand_less_rounded
-                              : Icons.expand_more_rounded,
-                        ),
-                        onTap: () =>
-                            setState(() => _showArchived = !_showArchived),
-                      ),
-                      if (_showArchived) ...archivedChats.map(_chatTile),
-                    ],
-                    // No "No chats yet" state: Note to self is always
-                    // here, so the list is never empty.
+                    ),
                   ],
-                ),
+                  // Searching (v1.4.17): ONLY the matching chats
+                  // from the current page, as normal chat rows.
+                  // Nothing found = the filtered inbox, with a
+                  // short empty state — never a blank page.
+                  if (isSearching) ...[
+                    if (searchMatches.isNotEmpty) ...[
+                      const SectionTitle('Chats'),
+                      ...searchMatches.map(_chatTile),
+                    ] else
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
+                        child: Text('No chats found for \'@$_searchQuery\'.'),
+                      ),
+                  ] else if (_filter == _InboxFilter.all) ...[
+                    const SectionTitle('Pinned'),
+                    _chatTile(_noteToSelf),
+                    ...pinnedChats.map(_chatTile),
+                    if (otherChats.isNotEmpty) ...[
+                      const SectionTitle('Chats'),
+                      ...otherChats.map(_chatTile),
+                    ],
+                  ] else if (_filter == _InboxFilter.group) ...[
+                    if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
+                      const SectionTitle('Groups'),
+                      ...pinnedChats.map(_chatTile),
+                      ...otherChats.map(_chatTile),
+                    ] else
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                        child: Text('No groups yet — tap + to create one.'),
+                      ),
+                  ] else if (_filter == _InboxFilter.people) ...[
+                    if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
+                      const SectionTitle('People'),
+                      ...pinnedChats.map(_chatTile),
+                      ...otherChats.map(_chatTile),
+                    ] else
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                        child: Text(
+                          'No people yet — tap + to message someone.',
+                        ),
+                      ),
+                  ] else if (_filter == _InboxFilter.hidden) ...[
+                    if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
+                      const SectionTitle('Hidden'),
+                      ...pinnedChats.map(_chatTile),
+                      ...otherChats.map(_chatTile),
+                    ] else
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                        child: Text(
+                          'No hidden chats — long-press a chat, then Hide.',
+                        ),
+                      ),
+                  ] else ...[
+                    // Request filter (v1.4.7): rows are empty by
+                    // design — the incoming requests are the cards
+                    // above. Only the empty state lives here.
+                    if (requests.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                        child: Text('No requests.'),
+                      ),
+                  ],
+                  // Archived: tap to expand, long-press one to unarchive.
+                  // Hidden while searching — the search is over the
+                  // current page's visible chats.
+                  if (archivedChats.isNotEmpty && !isSearching) ...[
+                    ListTile(
+                      leading: const Icon(Icons.archive_rounded),
+                      title: Text('Archived (${archivedChats.length})'),
+                      trailing: Icon(
+                        _showArchived
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                      ),
+                      onTap: () =>
+                          setState(() => _showArchived = !_showArchived),
+                    ),
+                    if (_showArchived) ...archivedChats.map(_chatTile),
+                  ],
+                  // No "No chats yet" state: Note to self is always
+                  // here, so the list is never empty.
+                ],
               ),
             ),
           ],

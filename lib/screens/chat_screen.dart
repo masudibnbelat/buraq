@@ -680,7 +680,20 @@ class _ChatScreenState extends State<ChatScreen>
           _totalCount = total;
         });
       }
-      unawaited(_pruneDisappearing());
+      // v1.4.35: await the prune (it was fire-and-forget) and
+      // recount afterwards. _totalCount above was counted BEFORE
+      // the prune deleted expired rows, so "Load earlier messages"
+      // showed with nothing behind it — devil's chat in the
+      // user's video: only system rows + the button, and tapping
+      // it loaded nothing. The button now only shows when older
+      // rows really exist.
+      await _pruneDisappearing();
+      if (mounted) {
+        final freshTotal = await ChatStore.instance.count(widget.chat.id);
+        if (freshTotal != _totalCount) {
+          setState(() => _totalCount = freshTotal);
+        }
+      }
       _scrollToBottom();
       // Retry pending media downloads (v1.1.35, offline-first): a
       // message that arrived while this chat was closed — or while
@@ -1467,12 +1480,13 @@ class _ChatScreenState extends State<ChatScreen>
   /// 3. the envelope goes out with the media id.
   /// Note to self / groups skip the upload (local-only by design)
   /// but still get the compression.
-  /// Keyboard image/GIF insertion (v1.4.26): Gboard's GIF button
-  /// (and an image tapped in Gboard's clipboard) calls
-  /// commitContent with the image bytes and/or a content:// URI.
-  /// The bytes go through the normal [_sendMedia] path (kind
-  /// image), so upload, offline-pending and group rules are
-  /// identical to sending a gallery photo.
+  /// Keyboard image/GIF insertion (v1.4.26, preview first v1.4.36):
+  /// Gboard's GIF button (and an image tapped in Gboard's
+  /// clipboard) calls commitContent with the image bytes and/or a
+  /// content:// URI. The image does NOT send at once — it opens
+  /// the same PhotoEditorScreen preview the gallery photo flow
+  /// uses, so the user can look at it, mark it up, add a caption
+  /// and only then send (or cancel and send nothing).
   Future<void> _onKeyboardContentInserted(
     KeyboardInsertedContent content,
   ) async {
@@ -1496,13 +1510,14 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return;
     }
-    await _sendInsertedImage(bytes, content.mimeType);
+    await _previewInsertedImage(bytes, content.mimeType);
   }
 
-  /// Long-press menu "Paste image" (v1.4.26): Flutter's Clipboard
-  /// API only returns text, so an image copied to the clipboard
-  /// is read through the native channel and sent the same way as
-  /// a keyboard insert. No image on the clipboard → a plain note.
+  /// Long-press menu "Paste image" (v1.4.26, preview first
+  /// v1.4.36): Flutter's Clipboard API only returns text, so an
+  /// image copied to the clipboard is read through the native
+  /// channel and opened in the photo preview instead of sending
+  /// at once. No image on the clipboard → a plain note.
   Future<void> _pasteClipboardImage() async {
     if (!mounted) return;
     Map<String, dynamic>? res;
@@ -1521,12 +1536,19 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return;
     }
-    await _sendInsertedImage(bytes, mime);
+    await _previewInsertedImage(bytes, mime);
   }
 
-  /// Write inserted/pasted image bytes to app files and send them
-  /// as a normal image message (same path as a gallery photo).
-  Future<void> _sendInsertedImage(Uint8List bytes, String mimeType) async {
+  /// Write inserted/pasted image bytes to app files and open the
+  /// SAME photo preview the gallery/camera flow uses
+  /// (v1.4.36 — before this the image sent at once with no chance
+  /// to look at it, mark it or add a caption). The editor returns
+  /// the file to send (the original, or the marked-up copy) +
+  /// caption; null = the user cancelled and nothing is sent.
+  /// A GIF with no marks keeps its original file, so it still
+  /// animates (see _sendMedia); drawing on a GIF flattens it to
+  /// a still PNG, exactly like a marked-up gallery photo.
+  Future<void> _previewInsertedImage(Uint8List bytes, String mimeType) async {
     if (!mounted) return;
     final ext = _extensionForMime(mimeType);
     final dir = await getApplicationDocumentsDirectory();
@@ -1535,10 +1557,20 @@ class _ChatScreenState extends State<ChatScreen>
     await file.create(recursive: true);
     await file.writeAsBytes(bytes);
     if (!mounted) return;
+    // The keyboard must not pop back up over the preview.
+    FocusScope.of(context).unfocus();
+    final edited = await Navigator.push<PhotoEditResult?>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PhotoEditorScreen(imagePath: file.path),
+      ),
+    );
+    if (edited == null || !mounted) return;
     await _sendMedia(
       kind: MessageKind.image,
-      filePath: file.path,
-      fileName: name,
+      filePath: edited.path,
+      fileName: edited.path.split('/').last,
+      caption: edited.caption,
     );
   }
 
@@ -3937,10 +3969,14 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   /// Colour of a quote's left border + sender name, WhatsApp-style:
-  /// my quotes in primary blue, the other side's in green.
+  /// my quotes in primary blue, the other side's in green. The
+  /// green is theme-aware (v1.4.34): the old fixed #66BB6A was
+  /// washed out on a light background — dark green in light mode.
   Color _quoteNameColor(bool senderIsMine) => senderIsMine
       ? Theme.of(context).colorScheme.primary
-      : const Color(0xFF66BB6A);
+      : Theme.of(context).brightness == Brightness.dark
+      ? const Color(0xFF66BB6A)
+      : const Color(0xFF166534);
 
   /// Tap a quote -> scroll to the original message (v1.4.30). The
   /// original may not be loaded (pagination cap) — then a plain
@@ -3970,17 +4006,34 @@ class _ChatScreenState extends State<ChatScreen>
     });
   }
 
-  /// WhatsApp-style reply quote box (v1.4.30): a distinct box at
-  /// the top of the reply bubble — darker/tinted background, a
-  /// thick coloured left border, the quoted sender's name in bold
-  /// coloured text ("You" for my own messages), then the quoted
-  /// text (max 3 lines). Quoted media shows a small thumbnail
-  /// when the file is on this phone, else an icon + media label.
-  /// Tapping the box jumps to the original message.
-  Widget _replyQuoteBox(ChatMessage m, Color fg) {
+  /// WhatsApp-style reply quote box (v1.4.30, colours fixed v1.4.34):
+  /// a distinct box at the top of the reply bubble — CLEARLY DARKER
+  /// than the bubble it sits in, a thick coloured left border, the
+  /// quoted sender's name in bold, then the quoted text (max 3
+  /// lines). Quoted media shows a small thumbnail when the file is
+  /// on this phone, else an icon + media label. Tapping the box
+  /// jumps to the original message.
+  ///
+  /// The old colours were unreadable (v1.4.34): on my blue bubble
+  /// the box was white 0.14 — a washed-out light blue — with the
+  /// name in primary blue on top of it (~1.5:1 contrast). Now the
+  /// box is a black overlay (deeper than the bubble in both themes)
+  /// and the name/text on MY bubble are WHITE (9.1:1 light,
+  /// 6.6:1 dark); on a received bubble the name stays green
+  /// (theme-aware) and the text is the bubble foreground at 0.88.
+  /// [attached] is for big-emoji replies: the box sits directly
+  /// above the emoji with no gap, so quote + emoji read as ONE
+  /// unit instead of a floating box detached from the reply.
+  Widget _replyQuoteBox(ChatMessage m, Color fg, {bool attached = false}) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final senderIsMine = m.replySenderIsMine;
-    final nameColor = _quoteNameColor(senderIsMine);
+    // Name + border colour follow the BUBBLE the quote sits in, not
+    // the sender: white on my blue bubble (readable), green on a
+    // received bubble.
+    final nameColor = m.isMine ? Colors.white : _quoteNameColor(senderIsMine);
+    final quoteTextColor = m.isMine
+        ? Colors.white.withValues(alpha: 0.88)
+        : fg.withValues(alpha: 0.88);
     // The other side's name: the peer's display-name override
     // when the quote is from this 1-1 chat's peer.
     final name = senderIsMine
@@ -3988,11 +4041,14 @@ class _ChatScreenState extends State<ChatScreen>
         : (m.replySenderName == widget.chat.username
               ? (_displayName ?? widget.chat.username)
               : m.replySenderName);
+    // Clearly DARKER than the bubble (WhatsApp's contrast
+    // relationship: dark-green quote on a green bubble). A black
+    // overlay over the bubble colour, so it tracks light/dark.
     final quoteBg = m.isMine
-        ? Colors.white.withValues(alpha: 0.14)
+        ? Colors.black.withValues(alpha: 0.28)
         : isDark
-        ? Colors.white.withValues(alpha: 0.08)
-        : Colors.black.withValues(alpha: 0.06);
+        ? Colors.black.withValues(alpha: 0.30)
+        : Colors.black.withValues(alpha: 0.10);
     final kind = m.replyKind ?? 'text';
     final quotedText = kind == 'text'
         ? (m.replyTo ?? '')
@@ -4042,7 +4098,9 @@ class _ChatScreenState extends State<ChatScreen>
     return GestureDetector(
       onTap: m.replyId == null ? null : () => _jumpToMessage(m.replyId!),
       child: Container(
-        margin: const EdgeInsets.only(bottom: 6),
+        // Attached to a big-emoji reply: no gap under the box, so
+        // the quote and the emoji touch as one unit (v1.4.34).
+        margin: EdgeInsets.only(bottom: attached ? 2 : 6),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
         decoration: BoxDecoration(
           color: quoteBg,
@@ -4071,10 +4129,7 @@ class _ChatScreenState extends State<ChatScreen>
                     ),
                   Text(
                     quotedText,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: fg.withValues(alpha: 0.75),
-                    ),
+                    style: TextStyle(fontSize: 13, color: quoteTextColor),
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -4221,12 +4276,18 @@ class _ChatScreenState extends State<ChatScreen>
         ? _emojiOnlyCount(_emojiOnlySource(m))
         : null;
     final isBigEmoji = emojiCount != null && emojiCount <= 3;
+    final hasReply = m.replyTo != null || m.replyKind != null;
     // Stickers have no bubble — the sticker image sits on the
     // chat background, like other messengers. Big emoji too.
+    // Own bubble (v1.4.34): the flat primary blue was harsh
+    // ("blue color o baje") — deepened 12% towards black so it
+    // reads calmer and more professional, light (#275ED1) and
+    // dark (#5580D6), white text contrast 5.8:1 / 3.9:1.
+    final ownBubbleBg = Color.lerp(bubbleMine, Colors.black, 0.12)!;
     final bg = m.kind == MessageKind.sticker || isBigEmoji
         ? Colors.transparent
         : m.isMine
-        ? bubbleMine
+        ? ownBubbleBg
         : Theme.of(context).brightness == Brightness.dark
         ? const Color(0xFF262626)
         : Theme.of(context).colorScheme.surfaceContainerHighest;
@@ -4392,7 +4453,16 @@ class _ChatScreenState extends State<ChatScreen>
                             : null,
                       ),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                        // Big emoji (v1.4.33): the column follows the
+                        // message side — end for mine, start for
+                        // received. It used to be start for both, so
+                        // my big emoji sat on the left like a received
+                        // message while only its time pill was right.
+                        crossAxisAlignment: isBigEmoji
+                            ? (m.isMine
+                                  ? CrossAxisAlignment.end
+                                  : CrossAxisAlignment.start)
+                            : CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           // WhatsApp-style reply quote (v1.4.30):
@@ -4400,8 +4470,8 @@ class _ChatScreenState extends State<ChatScreen>
                           // sender name, quoted text (max 3 lines),
                           // tap jumps to the original message. The
                           // old one-line '↩ text' is gone.
-                          if (m.replyTo != null || m.replyKind != null)
-                            _replyQuoteBox(m, fg),
+                          if (hasReply)
+                            _replyQuoteBox(m, fg, attached: isBigEmoji),
                           if (m.isScheduled)
                             Chip(
                               label: Text(
@@ -4688,53 +4758,55 @@ class _ChatScreenState extends State<ChatScreen>
                             // small pill under the big emoji — the time
                             // is always visible here, not hidden until
                             // tapped like in a normal text bubble.
+                            // NO Align wrapper (v1.4.33): an Align with
+                            // no widthFactor expands to the bubble's
+                            // full max width, which stretched the whole
+                            // bubble to bubbleMaxWidth and stranded the
+                            // bare emoji on the left. The column's
+                            // crossAxisAlignment above puts the pill on
+                            // the same side as the emoji instead.
                             Padding(
                               padding: const EdgeInsets.only(top: 4),
-                              child: Align(
-                                alignment: m.isMine
-                                    ? Alignment.centerRight
-                                    : Alignment.centerLeft,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: m.isMine
-                                        ? bubbleMine
-                                        : Theme.of(context).brightness ==
-                                              Brightness.dark
-                                        ? const Color(0xFF262626)
-                                        : Theme.of(
-                                            context,
-                                          ).colorScheme.surfaceContainerHighest,
-                                    borderRadius: BorderRadius.circular(12),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (m.edited)
-                                        Text(
-                                          'Edited',
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: fg.withOpacity(0.7),
-                                          ),
-                                        ),
-                                      if (m.edited) const SizedBox(width: 4),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: m.isMine
+                                      ? ownBubbleBg
+                                      : Theme.of(context).brightness ==
+                                            Brightness.dark
+                                      ? const Color(0xFF262626)
+                                      : Theme.of(
+                                          context,
+                                        ).colorScheme.surfaceContainerHighest,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (m.edited)
                                       Text(
-                                        TimeFormat.clockLabel(m.time),
+                                        'Edited',
                                         style: TextStyle(
                                           fontSize: 11,
-                                          color: fg.withOpacity(0.85),
+                                          color: fg.withOpacity(0.7),
                                         ),
                                       ),
-                                      if (m.isMine) ...[
-                                        const SizedBox(width: 4),
-                                        _tickIcon(m, fg),
-                                      ],
+                                    if (m.edited) const SizedBox(width: 4),
+                                    Text(
+                                      TimeFormat.clockLabel(m.time),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: fg.withOpacity(0.85),
+                                      ),
+                                    ),
+                                    if (m.isMine) ...[
+                                      const SizedBox(width: 4),
+                                      _tickIcon(m, fg),
                                     ],
-                                  ),
+                                  ],
                                 ),
                               ),
                             )

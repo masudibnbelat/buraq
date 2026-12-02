@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 
 import '../widgets/responsive.dart';
@@ -21,6 +22,12 @@ typedef PhotoEditResult = ({String path, String caption});
 /// photo can be marked up first: pen / eraser / colours / undo,
 /// drawn straight on the picture, smooth Bézier strokes like the
 /// Drawing screen. Sending flattens photo + marks into one PNG.
+/// Crop (v1.4.36): the crop tool frames the photo — drag a corner
+/// to resize, drag inside to move, pick an aspect (Free / 1:1 /
+/// 4:3 / 16:9), then Apply. Applying replaces the photo with the
+/// cropped copy (marks are cleared, draw again on the cropped
+/// photo); a cropped GIF becomes a still PNG, like a marked-up
+/// one. Cancel (X / back) sends nothing.
 class PhotoEditorScreen extends StatefulWidget {
   const PhotoEditorScreen({super.key, required this.imagePath});
   final String imagePath;
@@ -40,6 +47,233 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   bool _eraser = false;
   bool _marking = true;
   bool _sending = false;
+
+  // Crop (v1.4.36): the photo being edited — the original path,
+  // or the cropped copy after Apply. The crop frame is stored as
+  // fractions of the DISPLAYED photo rect (0..1), so it maps
+  // straight onto image pixels whatever the screen size.
+  late String _basePath;
+  int? _imgW;
+  int? _imgH;
+  bool _cropMode = false;
+  Rect _cropRect = const Rect.fromLTRB(0, 0, 1, 1);
+  double? _cropAspect; // null = free
+  int _cropHandle = -1; // 0..3 = corners TL/TR/BR/BL, 4 = move, -1 = none
+  Offset _cropStart = Offset.zero;
+  Rect _cropStartRect = Rect.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _basePath = widget.imagePath;
+    _loadDims();
+  }
+
+  Future<void> _loadDims() async {
+    try {
+      final bytes = await File(_basePath).readAsBytes();
+      final decoded = img.decodeImage(bytes);
+      if (decoded == null || !mounted) return;
+      setState(() {
+        _imgW = decoded.width;
+        _imgH = decoded.height;
+      });
+    } catch (_) {
+      return;
+    }
+  }
+
+  /// The rect the photo actually occupies inside a box of [box]
+  /// (BoxFit.contain, centred) — the crop frame lives in here.
+  Rect _displayedRect(Size box) {
+    final w = _imgW;
+    final h = _imgH;
+    if (w == null || h == null || w == 0 || h == 0) {
+      return Rect.fromLTWH(0, 0, box.width, box.height);
+    }
+    final scale = (box.width / w).clamp(0.0, box.height / h).toDouble();
+    final dw = w * scale;
+    final dh = h * scale;
+    return Rect.fromLTWH((box.width - dw) / 2, (box.height - dh) / 2, dw, dh);
+  }
+
+  /// Crop frame in display coordinates, from the stored fractions.
+  Rect _cropDisplayRect(Rect disp) => Rect.fromLTRB(
+    disp.left + _cropRect.left * disp.width,
+    disp.top + _cropRect.top * disp.height,
+    disp.left + _cropRect.right * disp.width,
+    disp.top + _cropRect.bottom * disp.height,
+  );
+
+  void _setAspect(double? aspect) {
+    setState(() {
+      _cropAspect = aspect;
+      if (aspect == null) return;
+      // Centre a rect of this aspect inside the current frame.
+      final c = _cropRect.center;
+      var w = _cropRect.width;
+      var h = w / aspect;
+      if (h > _cropRect.height) {
+        h = _cropRect.height;
+        w = h * aspect;
+      }
+      _cropRect = Rect.fromCenter(center: c, width: w, height: h);
+    });
+  }
+
+  void _resetCrop() {
+    setState(() {
+      _cropRect = const Rect.fromLTRB(0, 0, 1, 1);
+      _cropAspect = null;
+    });
+  }
+
+  /// Apply the crop: cut the pixels with package:image, swap the
+  /// photo for the cropped copy, clear any marks (they were drawn
+  /// on the full photo — draw again on the cropped one).
+  Future<void> _applyCrop() async {
+    final w = _imgW;
+    final h = _imgH;
+    if (w == null || h == null) return;
+    final bytes = await () async {
+      try {
+        return await File(_basePath).readAsBytes();
+      } catch (_) {
+        return null;
+      }
+    }();
+    if (bytes == null) return;
+    final decoded = img.decodeImage(bytes);
+    if (decoded == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not crop this photo.')),
+        );
+      }
+      return;
+    }
+    final x = (_cropRect.left * decoded.width).round().clamp(
+      0,
+      decoded.width - 1,
+    );
+    final y = (_cropRect.top * decoded.height).round().clamp(
+      0,
+      decoded.height - 1,
+    );
+    final cw = (_cropRect.width * decoded.width).round().clamp(
+      1,
+      decoded.width - x,
+    );
+    final ch = (_cropRect.height * decoded.height).round().clamp(
+      1,
+      decoded.height - y,
+    );
+    final cropped = img.copyCrop(decoded, x: x, y: y, width: cw, height: ch);
+    final dir = await getApplicationDocumentsDirectory();
+    final out = File(
+      '${dir.path}/media/cropped_${DateTime.now().millisecondsSinceEpoch}.png',
+    );
+    await out.create(recursive: true);
+    await out.writeAsBytes(img.encodePng(cropped));
+    if (!mounted) return;
+    setState(() {
+      _basePath = out.path;
+      _imgW = cropped.width;
+      _imgH = cropped.height;
+      _cropRect = const Rect.fromLTRB(0, 0, 1, 1);
+      _cropAspect = null;
+      _cropMode = false;
+      _strokes.clear();
+      _redo.clear();
+      _current = null;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Cropped — draw on it if you like.')),
+    );
+  }
+
+  // Crop drag (v1.4.36): a corner within 28px resizes that
+  // corner, a drag inside the frame moves it, anywhere else
+  // does nothing. Aspect lock (if set) is re-applied around
+  // the frame centre after each move.
+  void _cropPanStart(Offset pos, Rect disp) {
+    final r = _cropDisplayRect(disp);
+    const hit = 28.0;
+    final corners = [r.topLeft, r.topRight, r.bottomRight, r.bottomLeft];
+    var handle = -1;
+    var best = hit;
+    for (var i = 0; i < 4; i++) {
+      final d = (corners[i] - pos).distance;
+      if (d < best) {
+        best = d;
+        handle = i;
+      }
+    }
+    if (handle == -1 && r.contains(pos)) handle = 4;
+    _cropHandle = handle;
+    _cropStart = pos;
+    _cropStartRect = _cropRect;
+  }
+
+  void _cropPanUpdate(Offset pos, Rect disp) {
+    if (_cropHandle == -1) return;
+    final dx = (pos.dx - _cropStart.dx) / disp.width;
+    final dy = (pos.dy - _cropStart.dy) / disp.height;
+    final s = _cropStartRect;
+    var r = s;
+    switch (_cropHandle) {
+      case 0:
+        r = Rect.fromLTRB(
+          (s.left + dx).clamp(0.0, s.right - 0.05).toDouble(),
+          (s.top + dy).clamp(0.0, s.bottom - 0.05).toDouble(),
+          s.right,
+          s.bottom,
+        );
+      case 1:
+        r = Rect.fromLTRB(
+          s.left,
+          (s.top + dy).clamp(0.0, s.bottom - 0.05).toDouble(),
+          (s.right + dx).clamp(s.left + 0.05, 1.0).toDouble(),
+          s.bottom,
+        );
+      case 2:
+        r = Rect.fromLTRB(
+          s.left,
+          s.top,
+          (s.right + dx).clamp(s.left + 0.05, 1.0).toDouble(),
+          (s.bottom + dy).clamp(s.top + 0.05, 1.0).toDouble(),
+        );
+      case 3:
+        r = Rect.fromLTRB(
+          (s.left + dx).clamp(0.0, s.right - 0.05).toDouble(),
+          s.top,
+          s.right,
+          (s.bottom + dy).clamp(s.top + 0.05, 1.0).toDouble(),
+        );
+      case 4:
+        final w = s.width;
+        final h = s.height;
+        final left = (s.left + dx).clamp(0.0, 1.0 - w).toDouble();
+        final top = (s.top + dy).clamp(0.0, 1.0 - h).toDouble();
+        r = Rect.fromLTWH(left, top, w, h);
+    }
+    final aspect = _cropAspect;
+    if (aspect != null && _cropHandle != 4) {
+      final c = r.center;
+      var w = r.width;
+      var h = w / aspect;
+      if (h > r.height) {
+        h = r.height;
+        w = h * aspect;
+      }
+      r = Rect.fromCenter(
+        center: c,
+        width: w,
+        height: h,
+      ).intersect(const Rect.fromLTRB(0, 0, 1, 1));
+    }
+    setState(() => _cropRect = r);
+  }
 
   static const _colors = [
     Colors.red,
@@ -67,15 +301,66 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     setState(() => _strokes.add(_redo.removeLast()));
   }
 
+  /// Crop toolbar (v1.4.36): aspect presets + Apply / Reset /
+  /// Cancel. Drag a corner to resize, drag inside to move.
+  Widget _cropToolbar() {
+    const aspects = <String, double?>{
+      'Free': null,
+      '1:1': 1,
+      '4:3': 4 / 3,
+      '16:9': 16 / 9,
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            for (final e in aspects.entries)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: ChoiceChip(
+                  label: Text(e.key),
+                  selected: _cropAspect == e.value,
+                  onSelected: (_) => _setAspect(e.value),
+                ),
+              ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              onPressed: _applyCrop,
+              icon: const Icon(Icons.check_rounded, size: 18),
+              label: const Text('Apply crop'),
+            ),
+            const SizedBox(width: 4),
+            IconButton(
+              icon: const Icon(Icons.refresh_rounded),
+              tooltip: 'Reset frame',
+              onPressed: _resetCrop,
+            ),
+            IconButton(
+              icon: const Icon(Icons.close_rounded),
+              tooltip: 'Cancel crop',
+              onPressed: () => setState(() {
+                _cropMode = false;
+                _resetCrop();
+              }),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _send() async {
     if (_sending) return;
     setState(() => _sending = true);
     try {
-      // No marks: send the original file untouched.
+      // No marks: send the original file untouched — the base
+      // photo, which after Apply is the cropped copy.
       if (_strokes.isEmpty && _current == null) {
         if (mounted) {
           Navigator.pop(context, (
-            path: widget.imagePath,
+            path: _basePath,
             caption: _caption.text.trim(),
           ));
         }
@@ -128,155 +413,207 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                   padding: const EdgeInsets.all(16),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(16),
-                    child: GestureDetector(
-                      // Smooth + fast: only rebuild when the finger
-                      // actually moved — raw touch events fire many
-                      // near-duplicate points.
-                      onPanStart: _marking
-                          ? (d) {
-                              setState(
-                                () => _current = DrawStroke(
-                                  [d.localPosition],
-                                  _eraser ? Colors.white : _color,
-                                  _width,
-                                  _eraser,
+                    // The crop frame lives in the photo's displayed
+                    // rect, so the gestures need the box size.
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final box = Size(
+                          constraints.maxWidth,
+                          constraints.maxHeight,
+                        );
+                        final disp = _displayedRect(box);
+                        return GestureDetector(
+                          // Smooth + fast: only rebuild when the finger
+                          // actually moved — raw touch events fire many
+                          // near-duplicate points. In crop mode the
+                          // same drags move/resize the crop frame.
+                          onPanStart: _cropMode
+                              ? (d) => _cropPanStart(d.localPosition, disp)
+                              : _marking
+                              ? (d) {
+                                  setState(
+                                    () => _current = DrawStroke(
+                                      [d.localPosition],
+                                      _eraser ? Colors.white : _color,
+                                      _width,
+                                      _eraser,
+                                    ),
+                                  );
+                                }
+                              : null,
+                          onPanUpdate: _cropMode
+                              ? (d) => _cropPanUpdate(d.localPosition, disp)
+                              : _marking
+                              ? (d) {
+                                  final current = _current;
+                                  if (current == null) return;
+                                  if ((d.localPosition - current.points.last)
+                                          .distance <
+                                      2) {
+                                    return;
+                                  }
+                                  setState(
+                                    () => current.points.add(d.localPosition),
+                                  );
+                                }
+                              : null,
+                          onPanEnd: _cropMode
+                              ? (_) => _cropHandle = -1
+                              : _marking
+                              ? (_) {
+                                  if (_current != null) {
+                                    setState(() {
+                                      _strokes.add(_current!);
+                                      _current = null;
+                                      _redo.clear();
+                                    });
+                                  }
+                                }
+                              : null,
+                          // The crop overlay sits OUTSIDE the
+                          // RepaintBoundary — it must never be baked
+                          // into the sent photo.
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              RepaintBoundary(
+                                key: _shotKey,
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    Image.file(
+                                      File(_basePath),
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, __, ___) =>
+                                          const Center(
+                                            child: Text(
+                                              'Could not load this photo.',
+                                            ),
+                                          ),
+                                    ),
+                                    CustomPaint(
+                                      size: Size.infinite,
+                                      painter: _MarkPainter([
+                                        ..._strokes,
+                                        if (_current != null) _current!,
+                                      ]),
+                                    ),
+                                  ],
                                 ),
-                              );
-                            }
-                          : null,
-                      onPanUpdate: _marking
-                          ? (d) {
-                              final current = _current;
-                              if (current == null) return;
-                              if ((d.localPosition - current.points.last)
-                                      .distance <
-                                  2) {
-                                return;
-                              }
-                              setState(
-                                () => current.points.add(d.localPosition),
-                              );
-                            }
-                          : null,
-                      onPanEnd: _marking
-                          ? (_) {
-                              if (_current != null) {
-                                setState(() {
-                                  _strokes.add(_current!);
-                                  _current = null;
-                                  _redo.clear();
-                                });
-                              }
-                            }
-                          : null,
-                      child: RepaintBoundary(
-                        key: _shotKey,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Image.file(
-                              File(widget.imagePath),
-                              fit: BoxFit.contain,
-                              errorBuilder: (_, __, ___) => const Center(
-                                child: Text('Could not load this photo.'),
                               ),
-                            ),
-                            CustomPaint(
-                              size: Size.infinite,
-                              painter: _MarkPainter([
-                                ..._strokes,
-                                if (_current != null) _current!,
-                              ]),
-                            ),
-                          ],
-                        ),
-                      ),
+                              if (_cropMode)
+                                Positioned.fill(
+                                  child: CustomPaint(
+                                    painter: _CropOverlayPainter(
+                                      _cropDisplayRect(disp),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
                   ),
                 ),
               ),
             ),
           ),
+          // Crop toolbar (v1.4.36): aspect presets + Apply / Reset,
+          // shown instead of the mark toolbar while cropping.
+          if (_cropMode) _cropToolbar(),
           // Mark toolbar: pen / eraser toggle, colours, undo, redo,
           // clear. The pen is on by default — tap the pen again to
           // turn marking off and just look at the photo.
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  IconButton(
-                    icon: Icon(
-                      Icons.brush_rounded,
-                      color: _marking && !_eraser ? scheme.primary : null,
-                    ),
-                    tooltip: 'Pen — tap to turn marking on / off',
-                    onPressed: () => setState(() {
-                      _marking = !_marking || _eraser;
-                      _eraser = false;
-                    }),
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.auto_fix_normal_rounded,
-                      color: _eraser ? scheme.primary : null,
-                    ),
-                    tooltip: 'Eraser',
-                    onPressed: () => setState(() {
-                      _eraser = true;
-                      _marking = true;
-                    }),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.undo_rounded),
-                    tooltip: 'Undo',
-                    onPressed: _strokes.isEmpty ? null : _undo,
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.redo_rounded),
-                    tooltip: 'Redo',
-                    onPressed: _redo.isEmpty ? null : _redoStroke,
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.delete_outline_rounded),
-                    tooltip: 'Clear marks',
-                    onPressed: _strokes.isEmpty && _current == null
-                        ? null
-                        : () => setState(() {
-                            _strokes.clear();
-                            _redo.clear();
-                            _current = null;
-                          }),
-                  ),
-                  const SizedBox(width: 4),
-                  for (final c in _colors)
-                    GestureDetector(
-                      onTap: () => setState(() {
-                        _color = c;
+          if (!_cropMode)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    IconButton(
+                      icon: Icon(
+                        Icons.brush_rounded,
+                        color: _marking && !_eraser ? scheme.primary : null,
+                      ),
+                      tooltip: 'Pen — tap to turn marking on / off',
+                      onPressed: () => setState(() {
+                        _marking = !_marking || _eraser;
                         _eraser = false;
+                      }),
+                    ),
+                    IconButton(
+                      icon: Icon(
+                        Icons.auto_fix_normal_rounded,
+                        color: _eraser ? scheme.primary : null,
+                      ),
+                      tooltip: 'Eraser',
+                      onPressed: () => setState(() {
+                        _eraser = true;
                         _marking = true;
                       }),
-                      child: Container(
-                        margin: const EdgeInsets.symmetric(horizontal: 4),
-                        width: 26,
-                        height: 26,
-                        decoration: BoxDecoration(
-                          color: c,
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: _color == c && !_eraser
-                                ? scheme.primary
-                                : Colors.grey,
-                            width: 2,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.undo_rounded),
+                      tooltip: 'Undo',
+                      onPressed: _strokes.isEmpty ? null : _undo,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.redo_rounded),
+                      tooltip: 'Redo',
+                      onPressed: _redo.isEmpty ? null : _redoStroke,
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      tooltip: 'Clear marks',
+                      onPressed: _strokes.isEmpty && _current == null
+                          ? null
+                          : () => setState(() {
+                              _strokes.clear();
+                              _redo.clear();
+                              _current = null;
+                            }),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.crop_rounded),
+                      tooltip: 'Crop',
+                      onPressed: _imgW == null
+                          ? null
+                          : () => setState(() {
+                              _cropMode = true;
+                              _marking = false;
+                              _resetCrop();
+                            }),
+                    ),
+                    const SizedBox(width: 4),
+                    for (final c in _colors)
+                      GestureDetector(
+                        onTap: () => setState(() {
+                          _color = c;
+                          _eraser = false;
+                          _marking = true;
+                        }),
+                        child: Container(
+                          margin: const EdgeInsets.symmetric(horizontal: 4),
+                          width: 26,
+                          height: 26,
+                          decoration: BoxDecoration(
+                            color: c,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: _color == c && !_eraser
+                                  ? scheme.primary
+                                  : Colors.grey,
+                              width: 2,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
           // Bottom row: caption + round Send button (v1.4.2 — the
           // Send button moved down here from the top bar).
           Padding(
@@ -374,4 +711,59 @@ class _MarkPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_MarkPainter old) => true;
+}
+
+/// Crop overlay (v1.4.36): dims everything outside the frame,
+/// draws the frame border + corner handles. Painted outside the
+/// RepaintBoundary, so it never ends up in the sent photo.
+class _CropOverlayPainter extends CustomPainter {
+  _CropOverlayPainter(this.frame);
+  final Rect frame;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final dim = Paint()..color = Colors.black.withOpacity(0.6);
+    final hole = Path()
+      ..addRect(Rect.fromLTWH(0, 0, size.width, size.height))
+      ..addRect(frame)
+      ..fillType = PathFillType.evenOdd;
+    canvas.drawPath(hole, dim);
+    canvas.drawRect(
+      frame,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2,
+    );
+    // Rule-of-thirds guides inside the frame.
+    final guide = Paint()
+      ..color = Colors.white.withOpacity(0.5)
+      ..strokeWidth = 1;
+    for (var i = 1; i < 3; i++) {
+      final x = frame.left + frame.width * i / 3;
+      canvas.drawLine(Offset(x, frame.top), Offset(x, frame.bottom), guide);
+      final y = frame.top + frame.height * i / 3;
+      canvas.drawLine(Offset(frame.left, y), Offset(frame.right, y), guide);
+    }
+    final handle = Paint()..color = Colors.white;
+    for (final c in [
+      frame.topLeft,
+      frame.topRight,
+      frame.bottomRight,
+      frame.bottomLeft,
+    ]) {
+      canvas.drawCircle(c, 7, handle);
+      canvas.drawCircle(
+        c,
+        7,
+        Paint()
+          ..color = Colors.black54
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CropOverlayPainter old) => old.frame != frame;
 }
