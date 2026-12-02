@@ -956,11 +956,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: Row(
                       children: [
-                        // Blue-tile 'b' SVG (v1.4.6: 56px, was 40).
-                        SvgPicture.asset(
-                          'assets/app_logo.svg',
-                          width: 56,
-                          height: 56,
+                        // Blue-circle 'b' SVG (v1.4.8): the logo is a
+                        // blue square, clipped to a circle.
+                        ClipOval(
+                          child: SvgPicture.asset(
+                            'assets/app_logo.svg',
+                            width: 56,
+                            height: 56,
+                          ),
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.035)),
                         Expanded(

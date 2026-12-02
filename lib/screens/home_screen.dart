@@ -1879,6 +1879,9 @@ class _ChatListPageState extends State<ChatListPage> {
                                 ?.copyWith(
                                   fontWeight: FontWeight.bold,
                                   fontSize: 22,
+                                  // A little letter spacing on the
+                                  // wordmark (v1.4.8).
+                                  letterSpacing: 2,
                                 ),
                           ),
                         ),
@@ -2232,17 +2235,21 @@ class _ChatListPageState extends State<ChatListPage> {
     setState(() => _filter = f);
   }
 
+  /// Filter pill (v1.4.8): NO counts any more — the pills show
+  /// just their name. The Request pill turns dark yellow while
+  /// there is an incoming request, so a new request is visible
+  /// at a glance (selected or not); otherwise the selected pill
+  /// is the darker blue (v1.4.7).
   Widget _filterPill(ColorScheme scheme, _InboxFilter f, String label) {
     final selected = _filter == f;
-    final count = f == _InboxFilter.group
-        ? _chats.where((c) => c.isGroup).length
-        : f == _InboxFilter.people
-        ? _chats.where((c) => !c.isGroup).length
-        : f == _InboxFilter.request
-        ? FriendRequestStore.instance.incomingList.length
-        : f == _InboxFilter.hidden
-        ? _hiddenIds.length
-        : 0;
+    final hasRequests =
+        f == _InboxFilter.request &&
+        FriendRequestStore.instance.incomingList.isNotEmpty;
+    final bg = hasRequests
+        ? const Color(0xFFB45309)
+        : selected
+        ? const Color(0xFF1D4ED8)
+        : scheme.surfaceContainerHighest;
     return GestureDetector(
       onTap: () => _onFilterTap(f),
       behavior: HitTestBehavior.opaque,
@@ -2250,19 +2257,17 @@ class _ChatListPageState extends State<ChatListPage> {
         duration: const Duration(milliseconds: 200),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         decoration: BoxDecoration(
-          // Darker blue for the selected pill (v1.4.7) — the theme
-          // blue looked too light here.
-          color: selected
-              ? const Color(0xFF1D4ED8)
-              : scheme.surfaceContainerHighest,
+          color: bg,
           borderRadius: BorderRadius.circular(20),
         ),
         child: Text(
-          count > 0 ? '$label ($count)' : label,
+          label,
           style: TextStyle(
             fontSize: 13,
             fontWeight: FontWeight.w600,
-            color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
+            color: hasRequests || selected
+                ? Colors.white
+                : scheme.onSurfaceVariant,
           ),
         ),
       ),

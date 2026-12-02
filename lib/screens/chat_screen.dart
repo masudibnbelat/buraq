@@ -707,7 +707,13 @@ class _ChatScreenState extends State<ChatScreen> {
       },
     );
     if (attached == null) {
-      if (mounted) setState(() => m.downloadInProgress = false);
+      if (mounted) {
+        setState(() => m.downloadInProgress = false);
+        // A failed download used to fail SILENTLY (no message at
+        // all) — the user tapped "Tap to download" and nothing
+        // happened. Say so plainly (v1.4.8).
+        showInfoSnack(context, 'Could not download this file.');
+      }
       return;
     }
     if (!mounted) return;
@@ -742,14 +748,23 @@ class _ChatScreenState extends State<ChatScreen> {
         return;
       }
     }
-    final result = await OpenFilex.open(target.filePath!);
-    if (result.type != ResultType.done && mounted) {
-      showInfoSnack(
-        context,
-        result.type == ResultType.noAppToOpen
-            ? 'No app on this phone can open this file.'
-            : 'Could not open this file.',
-      );
+    // open_filex can THROW (v1.4.8: a missing FileProvider
+    // authority used to kill this tap silently with no message
+    // at all) — catch it and say so, like any other open failure.
+    try {
+      final result = await OpenFilex.open(target.filePath!);
+      if (result.type != ResultType.done && mounted) {
+        showInfoSnack(
+          context,
+          result.type == ResultType.noAppToOpen
+              ? 'No app on this phone can open this file.'
+              : 'Could not open this file.',
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not open this file.');
+      }
     }
   }
 
@@ -1747,6 +1762,16 @@ class _ChatScreenState extends State<ChatScreen> {
         'sad',
         'angry',
         'sleepy',
+        // 8 more (v1.4.8): cry, wink, think, party, shy, kiss,
+        // dizzy, plead — same flat style, drawn in code.
+        'cry',
+        'wink',
+        'think',
+        'party',
+        'shy',
+        'kiss',
+        'dizzy',
+        'plead',
       ],
     ),
   ];
