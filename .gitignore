@@ -17,3 +17,4 @@ android/app/build/
 
 # Misc
 *.log
+node_modules/
