@@ -10,26 +10,33 @@ import 'package:video_player/video_player.dart';
 /// the chat. Shown inside a bottom sheet exactly 1/3 of the
 /// screen high (the caller sets that height) — never full-screen.
 /// Loads the phone's images (or videos) with photo_manager,
-/// paged 60 at a time, thumbnails only; tapping an item calls
-/// [onPick] with the full AssetEntity, which the chat then copies
-/// into app files and sends. No system picker is opened.
+/// paged 60 at a time, thumbnails only; tapping an item SELECTS
+/// it (never sends at once), and the bottom bar sends the whole
+/// selection. No system picker is opened.
 ///
 /// v1.4.2: newest first, always — the Recents album plus an
 /// explicit sort by creation date, so the latest photos/videos
-/// come first and older ones follow. Videos no longer send on
-/// tap: tapping SELECTS (checkmark), then Preview plays it
-/// full-screen or Send sends it.
+/// come first and older ones follow.
+/// v1.4.4: MULTI-SELECT for photos too (videos already had it):
+/// tap a photo and it is selected (numbered badge, in grid
+/// order); tap again to deselect. The bottom bar shows Preview
+/// (a swipeable full preview of everything selected) and
+/// Send (n). The chat sends the selection in grid order — one
+/// photo goes through the caption + mark editor as before,
+/// several send directly.
 class MediaGalleryPanel extends StatefulWidget {
   const MediaGalleryPanel({
     super.key,
     required this.type,
-    required this.onPick,
+    required this.onPickMultiple,
   });
 
   /// RequestType.image or RequestType.video.
   final RequestType type;
 
-  final ValueChanged<AssetEntity> onPick;
+  /// The selection, in grid order (newest first). The chat sends
+  /// them one by one.
+  final ValueChanged<List<AssetEntity>> onPickMultiple;
 
   @override
   State<MediaGalleryPanel> createState() => _MediaGalleryPanelState();
@@ -45,12 +52,17 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
   bool _noAccess = false;
   int _page = 0;
 
-  /// Selected video (v1.4.2): tap selects, Send sends, Preview plays.
-  AssetEntity? _selectedVideo;
+  /// The selection (v1.4.4): same instances as in [_assets], so
+  /// identity comparison is stable across rebuilds.
+  final Set<AssetEntity> _selected = {};
 
   static const _pageSize = 60;
 
   bool get _isVideo => widget.type == RequestType.video;
+
+  /// The selection in grid order (newest first), not tap order.
+  List<AssetEntity> get _selectedInOrder =>
+      _assets.where((e) => _selected.contains(e)).toList();
 
   @override
   void initState() {
@@ -121,23 +133,33 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
   }
 
   void _onTap(AssetEntity entity) {
-    if (!_isVideo) {
-      widget.onPick(entity);
-      return;
-    }
     setState(() {
-      _selectedVideo = _selectedVideo == entity ? null : entity;
+      if (_selected.contains(entity)) {
+        _selected.remove(entity);
+      } else {
+        _selected.add(entity);
+      }
     });
   }
 
-  Future<void> _previewVideo(AssetEntity entity) async {
-    final file = await entity.loadFile();
-    if (file == null || !mounted) return;
+  /// Preview the whole selection (photos swipeable, videos
+  /// playable), then Send sends all of them, in grid order.
+  Future<void> _previewSelected() async {
+    final selected = _selectedInOrder;
+    if (selected.isEmpty) return;
+    final files = <File>[];
+    for (final e in selected) {
+      final f = await e.loadFile();
+      if (f != null) files.add(f);
+    }
+    if (files.isEmpty || !mounted) return;
     final send = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(builder: (_) => _VideoPreviewPage(file: file)),
+      MaterialPageRoute(
+        builder: (_) => _MultiPreviewPage(files: files, isVideo: _isVideo),
+      ),
     );
-    if (send == true && mounted) widget.onPick(entity);
+    if (send == true && mounted) widget.onPickMultiple(selected);
   }
 
   @override
@@ -166,6 +188,7 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
         ),
       );
     }
+    final ordered = _selectedInOrder;
     return Column(
       children: [
         Expanded(
@@ -180,7 +203,10 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
             itemCount: _assets.length,
             itemBuilder: (context, i) {
               final entity = _assets[i];
-              final selected = _selectedVideo == entity;
+              final selected = _selected.contains(entity);
+              // The number in the badge = its position in the
+              // selection (1 = first to send), in grid order.
+              final order = selected ? ordered.indexOf(entity) + 1 : 0;
               return GestureDetector(
                 onTap: () => _onTap(entity),
                 child: Stack(
@@ -238,14 +264,18 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
                         child: Container(
                           width: 24,
                           height: 24,
+                          alignment: Alignment.center,
                           decoration: BoxDecoration(
                             color: Theme.of(context).colorScheme.primary,
                             shape: BoxShape.circle,
                           ),
-                          child: const Icon(
-                            Icons.check_rounded,
-                            color: Colors.white,
-                            size: 16,
+                          child: Text(
+                            '$order',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
                         ),
                       ),
@@ -256,9 +286,9 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
             },
           ),
         ),
-        // Video action bar: Preview | Send, only once a video is
-        // selected. Photos still send on tap, unchanged.
-        if (isVideo && _selectedVideo != null)
+        // Action bar: Preview | Send (n), only once something is
+        // selected — photos and videos alike.
+        if (_selected.isNotEmpty)
           SafeArea(
             top: false,
             child: Padding(
@@ -267,7 +297,7 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: () => _previewVideo(_selectedVideo!),
+                      onPressed: _previewSelected,
                       icon: const Icon(Icons.play_arrow_rounded),
                       label: const Text('Preview'),
                       style: OutlinedButton.styleFrom(
@@ -280,9 +310,9 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () => widget.onPick(_selectedVideo!),
+                      onPressed: () => widget.onPickMultiple(_selectedInOrder),
                       icon: const Icon(Icons.send_rounded),
-                      label: const Text('Send'),
+                      label: Text('Send (${_selected.length})'),
                       style: FilledButton.styleFrom(
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(20),
@@ -299,18 +329,89 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
   }
 }
 
-/// Full-screen video preview before sending (v1.4.2): tap to
-/// play / pause, seek bar + duration, and a Send button at the
-/// bottom. Pops true when the user taps Send.
-class _VideoPreviewPage extends StatefulWidget {
-  const _VideoPreviewPage({required this.file});
+/// Full-screen preview of the whole selection (v1.4.4): swipe
+/// between the selected photos/videos — photos full-screen,
+/// videos playable with play/pause + seek. The bottom Send
+/// button pops true and the chat sends all of them, in order.
+class _MultiPreviewPage extends StatefulWidget {
+  const _MultiPreviewPage({required this.files, required this.isVideo});
+  final List<File> files;
+  final bool isVideo;
+
+  @override
+  State<_MultiPreviewPage> createState() => _MultiPreviewPageState();
+}
+
+class _MultiPreviewPageState extends State<_MultiPreviewPage> {
+  final _page = PageController();
+  int _index = 1;
+
+  @override
+  void dispose() {
+    _page.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final n = widget.files.length;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: Text(n > 1 ? 'Preview ($_index/${n})' : 'Preview'),
+      ),
+      body: Column(
+        children: [
+          Expanded(
+            child: PageView.builder(
+              controller: _page,
+              itemCount: n,
+              onPageChanged: (i) => setState(() => _index = i + 1),
+              itemBuilder: (context, i) {
+                final file = widget.files[i];
+                if (!widget.isVideo) {
+                  return InteractiveViewer(
+                    child: Image.file(file, fit: BoxFit.contain),
+                  );
+                }
+                return _PreviewVideoFile(file: file);
+              },
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: () => Navigator.pop(context, true),
+                  icon: const Icon(Icons.send_rounded),
+                  label: Text(n > 1 ? 'Send ($n)' : 'Send'),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// One playable video page inside the multi-preview: its own
+/// controller, created here and disposed with the page, so
+/// swiping between videos never leaves a player running.
+class _PreviewVideoFile extends StatefulWidget {
+  const _PreviewVideoFile({required this.file});
   final File file;
 
   @override
-  State<_VideoPreviewPage> createState() => _VideoPreviewPageState();
+  State<_PreviewVideoFile> createState() => _PreviewVideoFileState();
 }
 
-class _VideoPreviewPageState extends State<_VideoPreviewPage> {
+class _PreviewVideoFileState extends State<_PreviewVideoFile> {
   late final VideoPlayerController _controller;
   bool _ready = false;
   int _lastSecond = -1;
@@ -364,94 +465,67 @@ class _VideoPreviewPageState extends State<_VideoPreviewPage> {
   @override
   Widget build(BuildContext context) {
     final c = _controller;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: const Text('Preview'),
-      ),
-      body: !_ready
-          ? const Center(child: CircularProgressIndicator(color: Colors.white))
-          : Column(
-              children: [
-                Expanded(
-                  child: GestureDetector(
-                    onTap: _toggle,
-                    child: Center(
-                      child: AspectRatio(
-                        aspectRatio: c.value.aspectRatio,
-                        child: VideoPlayer(c),
-                      ),
-                    ),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 0, 16, 8),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        icon: Icon(
-                          c.value.isPlaying
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                          color: Colors.white,
-                          size: 32,
-                        ),
-                        onPressed: _toggle,
-                      ),
-                      Text(
-                        _fmt(c.value.position),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                        ),
-                      ),
-                      Expanded(
-                        child: Slider(
-                          value: c.value.position.inMilliseconds
-                              .toDouble()
-                              .clamp(
-                                0,
-                                c.value.duration.inMilliseconds.toDouble(),
-                              ),
-                          max: c.value.duration.inMilliseconds.toDouble() > 0
-                              ? c.value.duration.inMilliseconds.toDouble()
-                              : 1,
-                          activeColor: Colors.white,
-                          inactiveColor: Colors.white38,
-                          onChanged: (v) {
-                            c.seekTo(Duration(milliseconds: v.toInt()));
-                            setState(() {});
-                          },
-                        ),
-                      ),
-                      Text(
-                        _fmt(c.value.duration),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    child: SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: () => Navigator.pop(context, true),
-                        icon: const Icon(Icons.send_rounded),
-                        label: const Text('Send video'),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
+    if (!_ready) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.white),
+      );
+    }
+    return Column(
+      children: [
+        Expanded(
+          child: GestureDetector(
+            onTap: _toggle,
+            child: Center(
+              child: AspectRatio(
+                aspectRatio: c.value.aspectRatio,
+                child: VideoPlayer(c),
+              ),
             ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 0, 16, 8),
+          child: Row(
+            children: [
+              IconButton(
+                icon: Icon(
+                  c.value.isPlaying
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded,
+                  color: Colors.white,
+                  size: 32,
+                ),
+                onPressed: _toggle,
+              ),
+              Text(
+                _fmt(c.value.position),
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+              Expanded(
+                child: Slider(
+                  value: c.value.position.inMilliseconds.toDouble().clamp(
+                    0,
+                    c.value.duration.inMilliseconds.toDouble(),
+                  ),
+                  max: c.value.duration.inMilliseconds.toDouble() > 0
+                      ? c.value.duration.inMilliseconds.toDouble()
+                      : 1,
+                  activeColor: Colors.white,
+                  inactiveColor: Colors.white38,
+                  onChanged: (v) {
+                    c.seekTo(Duration(milliseconds: v.toInt()));
+                    setState(() {});
+                  },
+                ),
+              ),
+              Text(
+                _fmt(c.value.duration),
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

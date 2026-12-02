@@ -718,46 +718,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         : null,
                   ),
                   const SizedBox(height: 12),
-                  // Display name + pen. Own profile edits the
-                  // server name; a visitor is renamed on this
-                  // phone only (local display name).
+                  // Display name, no pen any more (v1.4.4): the
+                  // name is renamed from the Nick Name row below
+                  // (visitor) or the Name section (own profile).
                   _loading
                       ? const SizedBox(
                           width: 20,
                           height: 20,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
-                      : Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(
-                              child: Text(
-                                _shownName,
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.headlineSmall,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            const SizedBox(width: 2),
-                            InkWell(
-                              onTap: _isMine
-                                  ? _editName
-                                  : _editLocalDisplayName,
-                              borderRadius: BorderRadius.circular(12),
-                              child: Padding(
-                                padding: const EdgeInsets.all(4),
-                                child: Icon(
-                                  Icons.edit_outlined,
-                                  size: 16,
-                                  color: scheme.onSurfaceVariant.withValues(
-                                    alpha: 0.7,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
+                      : Text(
+                          _shownName,
+                          style: Theme.of(context).textTheme.headlineSmall,
+                          overflow: TextOverflow.ellipsis,
                         ),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -813,25 +786,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     ),
                   ],
                   SizedBox(height: Responsive.heightOf(context) * 0.025),
-                  // Invite link actions (Copy link / Share). The QR
-                  // code itself is no longer inline here (v1.1.35)
-                  // — it opens from the top-right QR icon instead.
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: _copyLink,
-                        icon: const Icon(Icons.copy_rounded, size: 18),
-                        label: const Text('Copy link'),
-                      ),
-                      const SizedBox(width: 12),
-                      OutlinedButton.icon(
-                        onPressed: _share,
-                        icon: const Icon(Icons.share_rounded, size: 18),
-                        label: const Text('Share'),
-                      ),
-                    ],
-                  ),
+                  // No Copy link / Share row here any more
+                  // (v1.4.4): both live in the QR modal (top-right
+                  // QR icon) — the duplicate row is gone.
                 ],
               ),
             ),
@@ -842,7 +799,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               const SectionTitle('Chat'),
               ListTile(
                 leading: const Icon(Icons.edit_outlined),
-                title: const Text('Rename display name'),
+                title: const Text('Nick Name'),
                 subtitle: Text(
                   _localDisplayName ?? _shownName,
                   maxLines: 1,

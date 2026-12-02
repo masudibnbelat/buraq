@@ -9,7 +9,8 @@ class ThemeSettings {
   const ThemeSettings({
     this.mode = AppThemeMode.system,
     // Signal blue — one colour for the whole app, no presets.
-    this.seed = const Color(0xFF2C6BED),
+    // v1.4.4: darker blue (#1D4ED8, was #2C6BED).
+    this.seed = const Color(0xFF1D4ED8),
     this.amoled = false,
   });
   final AppThemeMode mode;
@@ -85,27 +86,26 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
   }
 
   ThemeData lightTheme([Color? seedOverride]) {
-    if (seedOverride == null &&
-        _lightCache != null &&
-        _lightKey == _key) {
+    if (seedOverride == null && _lightCache != null && _lightKey == _key) {
       return _lightCache!;
     }
     final seed = seedOverride ?? value.seed;
     // SIGNAL LIGHT — exact, no fromSeed tinting (fromSeed made every
     // surface blue-grey). Page #FFFFFF, search/cards #F6F6F6,
-    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #2C6BED.
+    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #1D4ED8
+    // (v1.4.4: darker blue than the old #2C6BED).
     final scheme = ColorScheme.light(
-      primary: const Color(0xFF2C6BED),
+      primary: const Color(0xFF1D4ED8),
       onPrimary: Colors.white,
-      primaryContainer: const Color(0xFFE8EEFF),
-      onPrimaryContainer: const Color(0xFF1851B4),
-      secondary: const Color(0xFF2C6BED),
+      primaryContainer: const Color(0xFFDBE6FF),
+      onPrimaryContainer: const Color(0xFF153A9E),
+      secondary: const Color(0xFF1D4ED8),
       onSecondary: Colors.white,
       secondaryContainer: const Color(0xFFE9E9E9),
       onSecondaryContainer: const Color(0xFF1B1B1B),
-      tertiary: const Color(0xFF2C6BED),
-      tertiaryContainer: const Color(0xFFE8EEFF),
-      onTertiaryContainer: const Color(0xFF1851B4),
+      tertiary: const Color(0xFF1D4ED8),
+      tertiaryContainer: const Color(0xFFDBE6FF),
+      onTertiaryContainer: const Color(0xFF153A9E),
       error: const Color(0xFFD32F2F),
       onError: Colors.white,
       surface: Colors.white,
@@ -209,7 +209,7 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
         centerTitle: false,
       ),
       // Signal blue FAB with a white + in both themes (dark uses the
-      // lifted #6191F3 from the scheme, light #2C6BED).
+      // lifted #6191F3 from the scheme, light #1D4ED8).
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: scheme.primary,
         foregroundColor: Colors.white,
@@ -229,7 +229,9 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
         labelTextStyle: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
             return TextStyle(
-                color: scheme.onSurface, fontWeight: FontWeight.w600);
+              color: scheme.onSurface,
+              fontWeight: FontWeight.w600,
+            );
           }
           return TextStyle(color: scheme.onSurfaceVariant);
         }),
@@ -259,9 +261,11 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
           borderSide: BorderSide.none,
         ),
         // Muted helper / hint text: Signal hint #848484.
-        hintStyle: TextStyle(color: scheme.brightness == Brightness.dark
-            ? const Color(0xFF9E9E9E)
-            : const Color(0xFF848484)),
+        hintStyle: TextStyle(
+          color: scheme.brightness == Brightness.dark
+              ? const Color(0xFF9E9E9E)
+              : const Color(0xFF848484),
+        ),
         labelStyle: TextStyle(color: scheme.onSurfaceVariant),
       ),
       chipTheme: ChipThemeData(
@@ -288,22 +292,15 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
       ),
       dialogTheme: DialogThemeData(
         backgroundColor: scheme.surfaceContainerHigh,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: scheme.inverseSurface,
         contentTextStyle: TextStyle(color: scheme.onInverseSurface),
         behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
-      dividerTheme: DividerThemeData(
-        color: scheme.outlineVariant,
-        space: 1,
-      ),
+      dividerTheme: DividerThemeData(color: scheme.outlineVariant, space: 1),
       textTheme: TextTheme(
         bodySmall: TextStyle(color: scheme.onSurfaceVariant),
         bodyMedium: TextStyle(color: scheme.onSurface),
@@ -315,8 +312,7 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
 
 /// Per-chat colour scheme (v1.1.35): there is NO per-chat accent
 /// any more — the feature was removed. Every chat uses the app
-/// theme's default Buraq blue (#2C6BED light / #6191F3 dark).
+/// theme's default Buraq blue (#1D4ED8 light / #6191F3 dark).
 /// This helper stays so call sites read one place, and so a
 /// previously saved custom accent can never leak back in.
-ColorScheme chatScheme(BuildContext context) =>
-    Theme.of(context).colorScheme;
+ColorScheme chatScheme(BuildContext context) => Theme.of(context).colorScheme;

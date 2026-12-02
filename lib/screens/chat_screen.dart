@@ -917,6 +917,10 @@ class _ChatScreenState extends State<ChatScreen> {
     bool viewOnce = false,
     List<double> waveform = const [],
   }) async {
+    // The keyboard must NOT pop back up after a media send
+    // (v1.4.4): the text field loses focus the moment a send
+    // starts, so the sheet/picker closing cannot refocus it.
+    FocusScope.of(context).unfocus();
     final store = FriendRequestStore.instance;
     if (_incomingRequest) await _acceptRequest();
     final isRequest =
@@ -1145,6 +1149,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// through the same copy → caption → send flow as a picked
   /// photo, so it is stored locally and shows offline.
   Future<void> _openCamera() async {
+    FocusScope.of(context).unfocus();
     final path = await Navigator.push<String?>(
       context,
       MaterialPageRoute(builder: (_) => const CameraScreen()),
@@ -1165,11 +1170,15 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Photo / video gallery panel (v1.1.35, video select v1.4.2): a
-  /// bottom sheet exactly 1/3 of the screen high with the phone's
-  /// gallery grid (see media_gallery_panel.dart). Photos send on
-  /// tap; videos are selected first, then Preview / Send.
+  /// Photo / video gallery panel (v1.1.35, multi-select v1.4.4):
+  /// a bottom sheet exactly 1/3 of the screen high with the
+  /// phone's gallery grid (see media_gallery_panel.dart). Tapping
+  /// selects (never sends at once); Preview / Send in the panel
+  /// hands the whole selection back here, in grid order.
   void _showGalleryPanel({required bool video}) {
+    // The keyboard must not come back after picking (v1.4.4):
+    // the text field loses focus before the sheet opens.
+    FocusScope.of(context).unfocus();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1177,13 +1186,38 @@ class _ChatScreenState extends State<ChatScreen> {
         height: MediaQuery.of(context).size.height / 3,
         child: MediaGalleryPanel(
           type: video ? RequestType.video : RequestType.image,
-          onPick: (entity) {
+          onPickMultiple: (entities) {
             Navigator.pop(ctx);
-            unawaited(_sendPickedAsset(entity, video: video));
+            unawaited(_sendPickedAssets(entities, video: video));
           },
         ),
       ),
     );
+  }
+
+  /// Send a whole gallery selection, in grid order: one photo
+  /// goes through the caption + mark editor as before; several
+  /// photos or any videos send directly, one by one.
+  Future<void> _sendPickedAssets(
+    List<AssetEntity> entities, {
+    required bool video,
+  }) async {
+    if (entities.isEmpty || !mounted) return;
+    if (!video && entities.length == 1) {
+      await _sendPickedAsset(entities.first, video: false);
+      return;
+    }
+    for (final entity in entities) {
+      final file = await entity.loadFile();
+      if (file == null || !mounted) continue;
+      final path = await _copyToAppFiles(file.path, 'media');
+      if (!mounted) return;
+      await _sendMedia(
+        kind: video ? MessageKind.video : MessageKind.image,
+        filePath: path,
+        fileName: file.path.split('/').last,
+      );
+    }
   }
 
   /// Send one gallery asset picked from the panel above: copy it
@@ -1220,6 +1254,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _pickDocument() async {
+    FocusScope.of(context).unfocus();
     // file_picker 13: FilePicker.platform no longer exists —
     // pickFile() is now a static call on FilePicker itself and
     // returns a single PlatformFile? directly.
@@ -1235,6 +1270,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _openDrawing() async {
+    FocusScope.of(context).unfocus();
     final path = await Navigator.push<String?>(
       context,
       MaterialPageRoute(builder: (_) => const DrawingScreen()),
@@ -1618,6 +1654,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _showStickerPicker() {
+    FocusScope.of(context).unfocus();
     var packIndex = 0;
     showModalBottomSheet<void>(
       context: context,
@@ -1785,6 +1822,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// composer's camera button outside this sheet (two camera icons
   /// was confusing), so there is no Camera tile here any more.
   void _showAttachments() {
+    FocusScope.of(context).unfocus();
     final tiles = <_AttachmentTile>[
       _AttachmentTile(
         icon: Icons.photo_rounded,
@@ -1969,9 +2007,11 @@ class _ChatScreenState extends State<ChatScreen> {
         : (_peerAvatarPath ?? widget.chat.avatarPath);
     return Scaffold(
       // Signal dark chat background (#1B1B1B) in dark mode.
+      // Light mode: a light PURPLE chat background (v1.4.4) —
+      // clearly purple, not white any more.
       backgroundColor: Theme.of(context).brightness == Brightness.dark
           ? const Color(0xFF1B1B1B)
-          : null,
+          : const Color(0xFFE7DFF5),
       appBar: AppBar(
         // Back button (48) + avatar (32/36) = 84 max. The old 72/88
         // was too narrow, so Flutter drew the red OVERFLOWED strip
@@ -2173,46 +2213,63 @@ class _ChatScreenState extends State<ChatScreen> {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 800),
-                child: _messages.isEmpty
-                    ? EmptyState(
-                        icon: Icons.chat_bubble_outline_rounded,
-                        title: _isNote ? 'No notes yet' : 'No messages yet',
-                        subtitle: _isNote
-                            ? 'Write yourself a note — it stays on this phone.'
-                            : 'Say hi to start the chat.',
-                      )
-                    : ListView.builder(
-                        controller: _scroll,
-                        padding: const EdgeInsets.all(12),
-                        // +1 for "Load earlier messages" when older
-                        // history exists in SQLite (pagination cap).
-                        itemCount:
-                            _messages.length +
-                            (_typing ? 1 : 0) +
-                            (_messages.length < _totalCount ? 1 : 0),
-                        itemBuilder: (context, i) {
-                          final hasEarlier = _messages.length < _totalCount;
-                          if (hasEarlier && i == 0) {
-                            return Center(
-                              child: TextButton(
-                                onPressed: _loadingEarlier
-                                    ? null
-                                    : _loadEarlier,
-                                child: Text(
-                                  _loadingEarlier
-                                      ? 'Loading…'
-                                      : 'Load earlier messages',
-                                ),
-                              ),
-                            );
-                          }
-                          final mi = hasEarlier ? i - 1 : i;
-                          if (_typing && mi == _messages.length) {
-                            return const _TypingBubble();
-                          }
-                          return _bubble(_messages[mi], bubbleMine);
-                        },
+                child: Stack(
+                  children: [
+                    _messages.isEmpty
+                        ? EmptyState(
+                            icon: Icons.chat_bubble_outline_rounded,
+                            title: _isNote ? 'No notes yet' : 'No messages yet',
+                            subtitle: _isNote
+                                ? 'Write yourself a note — it stays on this phone.'
+                                : 'Say hi to start the chat.',
+                          )
+                        : ListView.builder(
+                            controller: _scroll,
+                            padding: const EdgeInsets.all(12),
+                            // +1 for "Load earlier messages" when older
+                            // history exists in SQLite (pagination cap).
+                            itemCount:
+                                _messages.length +
+                                (_typing ? 1 : 0) +
+                                (_messages.length < _totalCount ? 1 : 0),
+                            itemBuilder: (context, i) {
+                              final hasEarlier = _messages.length < _totalCount;
+                              if (hasEarlier && i == 0) {
+                                return Center(
+                                  child: TextButton(
+                                    onPressed: _loadingEarlier
+                                        ? null
+                                        : _loadEarlier,
+                                    child: Text(
+                                      _loadingEarlier
+                                          ? 'Loading…'
+                                          : 'Load earlier messages',
+                                    ),
+                                  ),
+                                );
+                              }
+                              final mi = hasEarlier ? i - 1 : i;
+                              if (_typing && mi == _messages.length) {
+                                return const _TypingBubble();
+                              }
+                              return _bubble(_messages[mi], bubbleMine);
+                            },
+                          ),
+                    // Emoji reactions, centred on the screen
+                    // (v1.4.4): the row floats in the middle of the
+                    // chat, not at the bottom. Tapping anywhere
+                    // outside the pill closes the selection; the
+                    // pill itself reacts at once.
+                    if (_selected != null)
+                      Positioned.fill(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => setState(() => _selected = null),
+                          child: Center(child: _emojiRow(scheme)),
+                        ),
                       ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -2237,9 +2294,10 @@ class _ChatScreenState extends State<ChatScreen> {
                 ],
               ),
             ),
-          // Message selected (v1.4.2): the composer hides and the
-          // selection bar takes its place — an emoji row on top,
-          // then Edit / Delete for both / Delete for me below it.
+          // Message selected (v1.4.2, v1.4.4): the composer hides
+          // and the selection bar takes its place — Edit / Delete
+          // / Delete for me. The emoji row floats in the middle
+          // of the screen (see the Stack around the list).
           if (_selected != null)
             _selectionBar(scheme)
           else
@@ -2305,21 +2363,11 @@ class _ChatScreenState extends State<ChatScreen> {
                                       onSubmitted: (_) => _send(),
                                     ),
                                   ),
+                                // The image icon lived here AND in
+                                // the attachment sheet (v1.4.4): the
+                                // outer one is gone, the sheet's
+                                // Photo tile is the only way in.
                                 if (!_voiceRecording) ...[
-                                  IconButton(
-                                    icon: const Icon(
-                                      Icons.image_outlined,
-                                      size: 22,
-                                    ),
-                                    tooltip: 'Send a photo',
-                                    padding: EdgeInsets.zero,
-                                    constraints: const BoxConstraints(
-                                      minWidth: 40,
-                                      minHeight: 40,
-                                    ),
-                                    onPressed: () =>
-                                        _showGalleryPanel(video: false),
-                                  ),
                                   IconButton(
                                     icon: const Icon(
                                       Icons.camera_alt_outlined,
@@ -2402,112 +2450,124 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Selection bar (v1.4.2): replaces the composer while a message
-  /// is selected. Top: the emoji row — tap one and it reacts on the
-  /// message at once. Bottom: Edit (my text only) | Delete for both
-  /// (my messages, 1-1 only) | Delete for me | close.
+  /// Emoji reaction row (v1.4.4): floats in the MIDDLE of the
+  /// screen as an overlay (see the Stack around the message
+  /// list), not at the bottom. Tap one and it reacts on the
+  /// selected message at once.
+  Widget _emojiRow(ColorScheme scheme) {
+    final m = _selected!;
+    const emojis = ['❤️', '👍', '😂', '😮', '😢', '🙏', '😍', '🔥'];
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.18),
+            blurRadius: 16,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          for (final e in emojis)
+            GestureDetector(
+              onTap: () => _toggleReaction(m, e),
+              child: AnimatedScale(
+                scale: m.reactions.contains(e) ? 1.25 : 1.0,
+                duration: const Duration(milliseconds: 150),
+                child: Text(e, style: const TextStyle(fontSize: 28)),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Selection bar (v1.4.2, restyled v1.4.4): replaces the
+  /// composer while a message is selected. Only the action row
+  /// now — Edit (my text only) | Delete (was "Delete for both")
+  /// | Delete for me. Both delete buttons are RED and taller;
+  /// there is no X button any more (tapping outside, or Back,
+  /// closes the selection), and the emoji row lives in the
+  /// middle of the screen instead of here.
   Widget _selectionBar(ColorScheme scheme) {
     final m = _selected!;
     final canEdit = m.isMine && m.kind == MessageKind.text;
     final canDeleteBoth = m.isMine && !_isGroup && !_isNote;
-    const emojis = ['❤️', '👍', '😂', '😮', '😢', '🙏', '😍', '🔥'];
+    final deleteStyle = FilledButton.styleFrom(
+      backgroundColor: scheme.error,
+      foregroundColor: scheme.onError,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+    );
     return SafeArea(
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 800),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
+            child: Row(
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerHigh,
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      for (final e in emojis)
-                        GestureDetector(
-                          onTap: () => _toggleReaction(m, e),
-                          child: AnimatedScale(
-                            scale: m.reactions.contains(e) ? 1.25 : 1.0,
-                            duration: const Duration(milliseconds: 150),
-                            child: Text(
-                              e,
-                              style: const TextStyle(fontSize: 28),
-                            ),
-                          ),
+                if (canEdit)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: FilledButton.tonalIcon(
+                        onPressed: () => _editMessage(m),
+                        icon: const Icon(Icons.edit_rounded, size: 18),
+                        label: const Text(
+                          'Edit',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    if (canEdit)
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                          child: FilledButton.tonalIcon(
-                            onPressed: () => _editMessage(m),
-                            icon: const Icon(Icons.edit_rounded, size: 18),
-                            label: const Text(
-                              'Edit',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ),
-                      ),
-                    if (canDeleteBoth)
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                          child: FilledButton.tonalIcon(
-                            onPressed: () => _deleteForBoth(m),
-                            icon: const Icon(
-                              Icons.delete_forever_rounded,
-                              size: 18,
-                            ),
-                            label: const Text(
-                              'Delete for both',
-                              style: TextStyle(fontSize: 12),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ),
-                      ),
-                    Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        child: FilledButton.tonalIcon(
-                          onPressed: () => _deleteForMe(m),
-                          icon: const Icon(
-                            Icons.delete_outline_rounded,
-                            size: 18,
-                          ),
-                          label: const Text(
-                            'Delete for me',
-                            style: TextStyle(fontSize: 12),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 14,
                           ),
                         ),
                       ),
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.close_rounded),
-                      tooltip: 'Close',
-                      onPressed: () => setState(() => _selected = null),
+                  ),
+                if (canDeleteBoth)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: FilledButton.icon(
+                        onPressed: () => _deleteForBoth(m),
+                        icon: const Icon(
+                          Icons.delete_forever_rounded,
+                          size: 18,
+                        ),
+                        label: const Text(
+                          'Delete',
+                          style: TextStyle(fontSize: 12),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        style: deleteStyle,
+                      ),
                     ),
-                  ],
+                  ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: FilledButton.icon(
+                      onPressed: () => _deleteForMe(m),
+                      icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                      label: const Text(
+                        'Delete for me',
+                        style: TextStyle(fontSize: 12),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      style: deleteStyle,
+                    ),
+                  ),
                 ),
               ],
             ),

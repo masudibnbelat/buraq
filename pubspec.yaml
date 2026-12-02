@@ -55,3 +55,9 @@ flutter:
   uses-material-design: true
   assets:
     - assets/
+    # v1.4.4: the stickers live in a SUBDIRECTORY, and a bare
+    # `assets/` entry only bundles the files directly inside it —
+    # the stickers were silently left out of the APK, so the
+    # picker showed nothing and sent stickers rendered blank.
+    # Subdirectories must be listed explicitly.
+    - assets/stickers/default/

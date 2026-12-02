@@ -1633,17 +1633,6 @@ class _ChatListPageState extends State<ChatListPage> {
             ),
           ),
         );
-      case 'join-share':
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => const ShareScreen(
-              chatName: 'Share',
-              kind: ShareKind.screen,
-              initialJoin: true,
-            ),
-          ),
-        );
     }
   }
 
@@ -1785,12 +1774,15 @@ class _ChatListPageState extends State<ChatListPage> {
                                 ),
                           ),
                         ),
-                        // Inbox 3-dot menu — Screen Share lives here
-                        // (CalNyx-style link share): anyone with the
-                        // link can watch, no chat needed.
+                        // Inbox eye menu (v1.4.4: was a 3-dot menu) —
+                        // Screen Share lives here (CalNyx-style link
+                        // share): anyone with the link can watch,
+                        // no chat needed. No "Join a share" item any
+                        // more — the join tab already lives INSIDE
+                        // Share screen and Share camera.
                         PopupMenuButton<String>(
-                          icon: const Icon(Icons.more_vert_rounded),
-                          tooltip: 'More',
+                          icon: const Icon(Icons.visibility_rounded),
+                          tooltip: 'Share',
                           onSelected: _onInboxMenu,
                           // Modern menu (v1.1.14): big rounded corners,
                           // soft shadow, generous padding, each item
@@ -1813,12 +1805,6 @@ class _ChatListPageState extends State<ChatListPage> {
                               value: 'share-camera',
                               icon: Icons.videocam_rounded,
                               label: 'Share camera',
-                            ),
-                            _shareMenuItem(
-                              ctx,
-                              value: 'join-share',
-                              icon: Icons.visibility_outlined,
-                              label: 'Join a share',
                             ),
                           ],
                         ),

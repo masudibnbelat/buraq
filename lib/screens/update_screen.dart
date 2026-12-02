@@ -251,28 +251,21 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     }
 
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 340),
+      constraints: const BoxConstraints(maxWidth: 360),
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Close button, top-right.
-            Align(
-              alignment: Alignment.centerRight,
-              child: IconButton(
-                onPressed: () => Navigator.pop(context),
-                icon: const Icon(Icons.close_rounded),
-                visualDensity: VisualDensity.compact,
-              ),
-            ),
-            // Status pill, centred.
+            // Status pill, centred — small (v1.4.4): the old pill
+            // read too big. No X button any more — tapping outside
+            // the dialog (or the back button) closes it.
             Center(
               child: Container(
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 8,
+                  horizontal: 10,
+                  vertical: 6,
                 ),
                 decoration: BoxDecoration(
                   color: pillBg,
@@ -283,20 +276,20 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                   children: [
                     if (_checking)
                       SizedBox(
-                        width: 14,
-                        height: 14,
+                        width: 12,
+                        height: 12,
                         child: CircularProgressIndicator(
                           strokeWidth: 2,
                           color: pillFg,
                         ),
                       )
                     else
-                      Icon(pillIcon, size: 16, color: pillFg),
-                    const SizedBox(width: 6),
+                      Icon(pillIcon, size: 14, color: pillFg),
+                    const SizedBox(width: 5),
                     Text(
                       pillLabel,
                       style: TextStyle(
-                        fontSize: 13,
+                        fontSize: 12,
                         fontWeight: FontWeight.w700,
                         color: pillFg,
                       ),
@@ -319,27 +312,28 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               ),
             const SizedBox(height: 16),
             // The only action. While downloading, the button
-            // becomes a ROUND progress ring with the % inside it;
-            // while installing, an indeterminate ring.
+            // becomes a BIG round progress ring with the % inside
+            // it (v1.4.4: 96 px, was 64); while installing, a
+            // bigger indeterminate ring too.
             if (latest != null && _downloadedPath == null) ...[
               if (_downloading)
                 Center(
                   child: SizedBox(
-                    width: 64,
-                    height: 64,
+                    width: 96,
+                    height: 96,
                     child: Stack(
                       alignment: Alignment.center,
                       children: [
                         SizedBox.expand(
                           child: CircularProgressIndicator(
                             value: _progress,
-                            strokeWidth: 5,
+                            strokeWidth: 6,
                           ),
                         ),
                         Text(
                           '${(_progress * 100).round()}%',
                           style: const TextStyle(
-                            fontSize: 14,
+                            fontSize: 16,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
@@ -362,9 +356,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               if (_installing)
                 const Center(
                   child: SizedBox(
-                    width: 40,
-                    height: 40,
-                    child: CircularProgressIndicator(strokeWidth: 4),
+                    width: 56,
+                    height: 56,
+                    child: CircularProgressIndicator(strokeWidth: 5),
                   ),
                 )
               else

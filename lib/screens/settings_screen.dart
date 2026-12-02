@@ -893,17 +893,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onTap: _changeAppLockPassword,
               ),
             _sectionLabel('About'),
-            // Live update-status card (v1.1.22, v1.1.25, v1.1.35):
-            // the real Buraq app icon left, app name + INSTALLED
-            // version + LATEST version (with its number, when the
-            // check has seen one) in the middle, live status on
-            // the right — "Checking update…" + spinner only while
-            // a check is running, GREEN "Latest version" + tick
-            // when up to date, RED new version when an update
-            // exists, chevron when unknown. Checks automatically
-            // when Settings opens; tapping re-checks and opens the
-            // update dialog ONLY when an update is available —
-            // never when up to date.
+            // Live update-status card (v1.1.22, v1.1.25, v1.1.35,
+            // v1.4.4): the real Buraq app icon left, the app name
+            // in the middle, live status on the right — "Checking
+            // update…" + spinner only while a check is running,
+            // GREEN tick + "Latest version vX" when up to date,
+            // RED new version when an update exists, chevron when
+            // unknown. Checks automatically when Settings opens;
+            // tapping re-checks and opens the update dialog ONLY
+            // when an update is available — never when up to date.
             _Entrance(
               index: 6,
               child: Card(
@@ -937,6 +935,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
                             children: [
+                              // Only the name now (v1.4.4): the two
+                              // version rows underneath are gone —
+                              // the version number lives next to
+                              // the tick on the right instead.
                               const Text(
                                 'Buraq',
                                 style: TextStyle(
@@ -944,30 +946,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
-                              const SizedBox(height: 2),
-                              Text(
-                                'Version $_appVersion',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                              // Latest version WITH its number
-                              // (v1.1.35): shown whenever the
-                              // GitHub check has actually seen a
-                              // release — so "up to date" is a
-                              // verifiable claim, not a bare tick.
-                              if (AppUpdater
-                                      .instance
-                                      .lastKnownLatestVersion !=
-                                  null)
-                                Text(
-                                  'Latest v${AppUpdater.instance.lastKnownLatestVersion}',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
-                                ),
                             ],
                           ),
                         ),
@@ -1012,9 +990,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 color: Colors.green,
                               ),
                               const SizedBox(width: 4),
+                              // The version number sits right here
+                              // with the tick (v1.4.4) — no separate
+                              // version rows any more.
                               Text(
-                                'Latest version',
-                                style: TextStyle(
+                                'Latest version v$_appVersion',
+                                style: const TextStyle(
                                   fontSize: 13,
                                   fontWeight: FontWeight.bold,
                                   color: Colors.green,
