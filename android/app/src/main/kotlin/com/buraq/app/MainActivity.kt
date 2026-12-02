@@ -370,7 +370,7 @@ class MainActivity : FlutterActivity() {
     private fun playSystemRingtone(): Boolean {
         stopRingtonePlayers()
         return try {
-            val uri: Uri? = RingtoneManager.getDefaultUri(
+            val uri: Uri = RingtoneManager.getDefaultUri(
                 RingtoneManager.TYPE_RINGTONE,
             ) ?: return false
             val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
