@@ -2666,13 +2666,14 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Selection bar (v1.4.2, restyled v1.4.4): replaces the
-  /// composer while a message is selected. Only the action row
-  /// now — Edit (my text only) | Delete (was "Delete for both")
-  /// | Delete for me. Both delete buttons are RED and taller;
-  /// there is no X button any more (tapping outside, or Back,
-  /// closes the selection), and the emoji row lives in the
-  /// middle of the screen instead of here.
+  /// Selection bar (v1.4.2, restyled v1.4.4, colors/labels
+  /// v1.4.10): replaces the composer while a message is selected.
+  /// Only the action row now — Edit (my text only, GREEN bg +
+  /// white icon/text) | "Everyone" (delete for both, delete icon,
+  /// RED bg) | "Only me" (delete for me, delete icon, DARK YELLOW
+  /// bg). There is no X button any more (tapping outside, or Back,
+  /// closes the selection), and the emoji row lives in the middle
+  /// of the screen instead of here.
   Widget _selectionBar(ColorScheme scheme) {
     final m = _selected!;
     final canEdit = m.isMine && m.kind == MessageKind.text;
@@ -2680,6 +2681,18 @@ class _ChatScreenState extends State<ChatScreen> {
     final deleteStyle = FilledButton.styleFrom(
       backgroundColor: scheme.error,
       foregroundColor: scheme.onError,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+    );
+    // Dark yellow (same as the Request pill) for "Only me".
+    final deleteForMeStyle = FilledButton.styleFrom(
+      backgroundColor: const Color(0xFFB45309),
+      foregroundColor: Colors.white,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+    );
+    // Green for Edit: green bg, white icon + label.
+    final editStyle = FilledButton.styleFrom(
+      backgroundColor: const Color(0xFF388E3C),
+      foregroundColor: Colors.white,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
     );
     return SafeArea(
@@ -2694,7 +2707,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   Expanded(
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: FilledButton.tonalIcon(
+                      child: FilledButton.icon(
                         onPressed: () => _editMessage(m),
                         icon: const Icon(Icons.edit_rounded, size: 18),
                         label: const Text(
@@ -2702,12 +2715,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 14,
-                          ),
-                        ),
+                        style: editStyle,
                       ),
                     ),
                   ),
@@ -2722,7 +2730,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           size: 18,
                         ),
                         label: const Text(
-                          'Delete',
+                          'Everyone',
                           style: TextStyle(fontSize: 12),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -2738,12 +2746,12 @@ class _ChatScreenState extends State<ChatScreen> {
                       onPressed: () => _deleteForMe(m),
                       icon: const Icon(Icons.delete_outline_rounded, size: 18),
                       label: const Text(
-                        'Delete for me',
+                        'Only me',
                         style: TextStyle(fontSize: 12),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      style: deleteStyle,
+                      style: deleteForMeStyle,
                     ),
                   ),
                 ),

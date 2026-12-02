@@ -35,14 +35,18 @@
              cache dir) with the system installer. See
              res/xml/filepaths.xml and MainActivity's "burak/install"
              channel (authority ${applicationId}.fileprovider).
-             open_filex (document open, v1.4.8) asks for its OWN
-             authority ${applicationId}.fileProvider.com.crazecoder.openfile
-             (capital P + suffix) — without it, getUriForFile throws
-             and tapping a PDF/APK/document does nothing at all.
-             Both authorities live on this one provider. -->
+             NOTE (v1.4.10): do NOT add open_filex's authority
+             (${applicationId}.fileProvider.com.crazecoder.openfile)
+             here — open_filex declares its OWN provider with that
+             exact authority in its library manifest, so declaring
+             it again here makes TWO providers claim one authority
+             and the APK refuses to install
+             (INSTALL_FAILED_CONFLICTING_PROVIDER). The v1.4.8
+             "fix" that added it was wrong and is reverted here;
+             document open goes through open_filex's own provider. -->
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider;${applicationId}.fileProvider.com.crazecoder.openfile"
+            android:authorities="${applicationId}.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data

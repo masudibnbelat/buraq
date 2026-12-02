@@ -123,7 +123,10 @@ class _AppLockScreenState extends State<AppLockScreen> {
   /// the pause is only used to move from the first field to confirm.
   void _scheduleAutoSubmit() {
     _autoTimer?.cancel();
-    if (_lockoutLeft > 0 || _busy) return;
+    // Never schedule after a success (v1.4.9): the focus-loss
+    // listener fires when the route pops, and without this guard
+    // it re-submitted the already-accepted PIN.
+    if (_lockoutLeft > 0 || _busy || _successFired) return;
     final passLen = _passCtrl.text.length;
     if (widget.mode == AppLockMode.setup) {
       final confirmLen = _confirmCtrl.text.length;
@@ -248,6 +251,13 @@ class _AppLockScreenState extends State<AppLockScreen> {
         final ok = await AppLockService.instance.setPassword(pass);
         if (!mounted) return;
         if (ok) {
+          // One success only (v1.4.9): the setup branch NEVER set
+          // _successFired, so a late re-submit (keyboard Go, or the
+          // focus-loss listener firing when the route pops) called
+          // onSuccess a second time and popped the route UNDER the
+          // setup screen (Settings, then Home) — empty navigator =
+          // black screen. Set it here, exactly like unlock does.
+          _successFired = true;
           widget.onSuccess();
         } else {
           setState(

@@ -336,6 +336,9 @@ class _ChatListPageState extends State<ChatListPage> {
   Set<String> _deletedGroupIds = {};
   bool _showArchived = false;
   bool _hiddenUnlocked = false;
+  // + button animation (v1.4.10): true while the New chat/group
+  // sheet is open — the + rotates 45° into an ×, then back.
+  bool _newSheetOpen = false;
   // Local display-name overrides, set from inside a chat.
   Map<String, String> _displayNames = {};
   StreamSubscription<LiveMessage>? _incomingSub;
@@ -1685,6 +1688,7 @@ class _ChatListPageState extends State<ChatListPage> {
   /// handle, two big modern tiles with tinted icon tiles and
   /// subtitles — each tile slides and fades in one after another.
   void _showNewSheet() {
+    setState(() => _newSheetOpen = true);
     showModalBottomSheet<void>(
       context: context,
       shape: const RoundedRectangleBorder(
@@ -1745,7 +1749,11 @@ class _ChatListPageState extends State<ChatListPage> {
           ),
         ),
       ),
-    );
+      // Sheet closed (tap outside, drag down, Back, or a tile) —
+      // the + rotates back (v1.4.10).
+    ).whenComplete(() {
+      if (mounted) setState(() => _newSheetOpen = false);
+    });
   }
 
   /// One big tile in the New chat / New group sheet: a
@@ -1846,9 +1854,18 @@ class _ChatListPageState extends State<ChatListPage> {
         heroTag: 'new-chat',
         tooltip: 'New chat or group',
         shape: const CircleBorder(),
+        // Dark blue bg (v1.4.10, same as the filter pills).
+        backgroundColor: const Color(0xFF1D4ED8),
+        foregroundColor: Colors.white,
         onPressed: _showNewSheet,
-        // + icon (was the old pen/edit icon).
-        child: const Icon(Icons.add_rounded, size: 30),
+        // + icon (was the old pen/edit icon). Rotates 45° into an
+        // × while the New sheet is open (v1.4.10 animation).
+        child: AnimatedRotation(
+          turns: _newSheetOpen ? 0.125 : 0,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeInOut,
+          child: const Icon(Icons.add_rounded, size: 30),
+        ),
       ),
       body: ResponsiveCenter(
         maxWidth: 720,

@@ -14,7 +14,7 @@ import '../widgets/common.dart';
 /// * Two buttons, always: "Skip update" (dismisses — and, on the
 ///   auto-show from Home, records the version so it does not nag
 ///   again for it) and "Update" (downloads, then becomes
-///   "Install update").
+///   "Install", green).
 /// * While downloading: a slim progress bar with the % and a
 ///   Cancel button. While installing: a spinner + "Installing…".
 ///
@@ -308,7 +308,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     right: FilledButton.icon(
                       onPressed: _install,
                       icon: const Icon(Icons.install_mobile_rounded, size: 18),
-                      label: const Text('Install update'),
+                      label: const Text('Install'),
+                      // Green Install button (v1.4.10): just "Install".
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF388E3C),
+                        foregroundColor: Colors.white,
+                      ),
                     ),
                   ),
               ] else ...[
