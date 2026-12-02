@@ -893,15 +893,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onTap: _changeAppLockPassword,
               ),
             _sectionLabel('About'),
-            // Live update-status card (v1.1.22, v1.1.25): round
-            // update-arrow icon left, app name + version in the
-            // middle, live status on the right — "Checking
-            // update…" + spinner only while a check is running,
-            // GREEN "Latest version" + tick when up to date, RED
-            // new version when an update exists, chevron when
-            // unknown. Checks automatically when Settings opens;
-            // tapping re-checks and opens the update dialog ONLY
-            // when an update is available — never when up to date.
+            // Live update-status card (v1.1.22, v1.1.25, v1.1.35):
+            // the real Buraq app icon left, app name + INSTALLED
+            // version + LATEST version (with its number, when the
+            // check has seen one) in the middle, live status on
+            // the right — "Checking update…" + spinner only while
+            // a check is running, GREEN "Latest version" + tick
+            // when up to date, RED new version when an update
+            // exists, chevron when unknown. Checks automatically
+            // when Settings opens; tapping re-checks and opens the
+            // update dialog ONLY when an update is available —
+            // never when up to date.
             _Entrance(
               index: 6,
               child: Card(
@@ -921,17 +923,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: Row(
                       children: [
-                        Container(
-                          width: 52,
-                          height: 52,
-                          decoration: BoxDecoration(
-                            color: scheme.primaryContainer,
-                            shape: BoxShape.circle,
-                          ),
-                          alignment: Alignment.center,
-                          child: CustomPaint(
-                            size: const Size(26, 26),
-                            painter: UpdateArrowPainter(scheme.primary),
+                        ClipOval(
+                          child: Image.asset(
+                            'assets/app_logo.png',
+                            width: 52,
+                            height: 52,
+                            fit: BoxFit.cover,
                           ),
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.035)),
@@ -955,6 +952,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   color: scheme.onSurfaceVariant,
                                 ),
                               ),
+                              // Latest version WITH its number
+                              // (v1.1.35): shown whenever the
+                              // GitHub check has actually seen a
+                              // release — so "up to date" is a
+                              // verifiable claim, not a bare tick.
+                              if (AppUpdater
+                                      .instance
+                                      .lastKnownLatestVersion !=
+                                  null)
+                                Text(
+                                  'Latest v${AppUpdater.instance.lastKnownLatestVersion}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
                             ],
                           ),
                         ),

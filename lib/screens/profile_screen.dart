@@ -5,7 +5,6 @@ import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
-import '../theme/app_theme.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/call_service.dart';
@@ -14,13 +13,13 @@ import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
-import 'qr_view_screen.dart';
 
 /// Profile — view-first, Signal-style. Layout, top to bottom:
 /// big circular picture (photo when the server has one, otherwise
 /// the initial letter), display name with a pen, @username, then
-/// (visitors only) round Message / Audio / Video buttons, then the
-/// QR code with Copy link + Share under it. Your own profile keeps
+/// (visitors only) round Message / Audio / Video buttons, then
+/// Copy link + Share for the invite link (the QR code itself is
+/// behind the top-right QR icon, v1.1.35). Your own profile keeps
 /// the Name and About edit rows below that.
 ///
 /// The pen on your own profile edits the server display name
@@ -53,11 +52,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   String? _localDisplayName;
 
   /// Chat settings moved here from the chat 3-dot menu (v1.1.14):
-  /// disappearing time (seconds, 0 = Off) and accent colour for
-  /// this person's chat. Same prefs keys the chat screen uses, so
-  /// a change here takes effect the next time the chat opens.
+  /// disappearing time (seconds, 0 = Off). Same prefs key the
+  /// chat screen uses, so a change here takes effect the next
+  /// time the chat opens. (Chat accent was removed in v1.1.35 —
+  /// every chat uses the default Buraq blue.)
   int _disappearingSecs = 0;
-  Color? _chatAccent;
 
   String get _chatId => 'live-$_username';
 
@@ -150,11 +149,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
     setState(() => _loading = true);
     final prefs = await SharedPreferences.getInstance();
     final secs = prefs.getInt('chat_disappearing_secs_$_chatId') ?? 0;
-    final accent = prefs.getInt('chat_accent_$_chatId');
+    // Chat accent REMOVED (v1.1.35): delete any colour an older
+    // build saved, so it can never come back.
+    await prefs.remove('chat_accent_$_chatId');
     if (mounted) {
       setState(() {
         _disappearingSecs = secs;
-        if (accent != null) _chatAccent = Color(accent);
       });
     }
     // A local rename (from the chat menu or this screen) wins over
@@ -515,54 +515,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Widget _quickChip(BuildContext ctx, String label, int secs) =>
       ActionChip(label: Text(label), onPressed: () => Navigator.pop(ctx, secs));
 
-  /// Chat accent colour for this person's chat — same presets the
-  /// chat menu had, saved under the same key the chat reads.
-  void _pickChatAccent() {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(
-              title: Text(
-                'Chat accent — only on this phone, only for this chat',
-              ),
-            ),
-            Wrap(
-              spacing: 8,
-              children: [
-                ChoiceChip(
-                  label: const Text('Global'),
-                  selected: _chatAccent == null,
-                  onSelected: (_) async {
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.remove('chat_accent_$_chatId');
-                    if (mounted) setState(() => _chatAccent = null);
-                    if (ctx.mounted) Navigator.pop(ctx);
-                  },
-                ),
-                ...accentPresets.map(
-                  (a) => ChoiceChip(
-                    label: Text(a.name),
-                    selected: _chatAccent == a.color,
-                    onSelected: (_) async {
-                      final prefs = await SharedPreferences.getInstance();
-                      await prefs.setInt('chat_accent_$_chatId', a.color.value);
-                      if (mounted) setState(() => _chatAccent = a.color);
-                      if (ctx.mounted) Navigator.pop(ctx);
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-          ],
-        ),
-      ),
-    );
-  }
-
   void _openChat() {
     final chat = ChatItem(
       id: 'live-$_username',
@@ -575,6 +527,77 @@ class _ProfileScreenState extends State<ProfileScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    );
+  }
+
+  /// QR code modal (v1.1.35): the QR code is no longer inline on
+  /// the profile page — the top-right QR icon opens this bottom
+  /// sheet with the SAME code (buraq://user/<username>) plus the
+  /// Copy link / Share actions.
+  void _showQrModal() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                _shownName,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '@$_username',
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: QrImageView(
+                  data: _qrData,
+                  version: QrVersions.auto,
+                  size: 200,
+                  backgroundColor: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _copyLink();
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 18),
+                    label: const Text('Copy link'),
+                  ),
+                  const SizedBox(width: 12),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _share();
+                    },
+                    icon: const Icon(Icons.share_rounded, size: 18),
+                    label: const Text('Share'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -658,7 +681,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final username = _username;
     final avatarRadius = Responsive.avatarRadiusPct(context, 56);
     return Scaffold(
-      appBar: AppBar(title: const Text('Profile')),
+      appBar: AppBar(
+        title: const Text('Profile'),
+        actions: [
+          // QR code (v1.1.35): no longer shown inline on this
+          // page — it lives behind this top-right icon, which
+          // opens a modal with the same QR code (same value,
+          // buraq://user/<username>).
+          IconButton(
+            icon: const Icon(Icons.qr_code_rounded),
+            tooltip: 'QR code',
+            onPressed: _showQrModal,
+          ),
+        ],
+      ),
       body: ResponsiveCenter(
         maxWidth: 600,
         child: ListView(
@@ -777,29 +813,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     ),
                   ],
                   SizedBox(height: Responsive.heightOf(context) * 0.025),
-                  // QR code, tap for the full-screen QR.
-                  GestureDetector(
-                    onTap: () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => QrViewScreen(username: username),
-                      ),
-                    ),
-                    child: Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: QrImageView(
-                        data: _qrData,
-                        version: QrVersions.auto,
-                        size: 200,
-                        backgroundColor: Colors.white,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
+                  // Invite link actions (Copy link / Share). The QR
+                  // code itself is no longer inline here (v1.1.35)
+                  // — it opens from the top-right QR icon instead.
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -839,24 +855,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 title: const Text('Disappearing messages'),
                 subtitle: Text(_disappearingLabel),
                 onTap: _showDisappearing,
-              ),
-              ListTile(
-                leading: const Icon(Icons.palette_outlined),
-                title: const Text('Chat accent colour'),
-                subtitle: Text(
-                  _chatAccent == null
-                      ? 'Global'
-                      : accentPresets
-                            .firstWhere(
-                              (a) => a.color == _chatAccent,
-                              orElse: () => accentPresets.first,
-                            )
-                            .name,
-                ),
-                trailing: _chatAccent == null
-                    ? null
-                    : CircleAvatar(radius: 10, backgroundColor: _chatAccent),
-                onTap: _pickChatAccent,
               ),
             ],
             if (_isMine) ...[

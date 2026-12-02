@@ -210,7 +210,6 @@ class ChatItem {
     this.pinned = false,
     this.disappearing = 'Off',
     required this.avatarColor,
-    this.accentSeed,
     this.isGroup = false,
     this.groupId,
     this.members = const [],
@@ -229,7 +228,6 @@ class ChatItem {
   final bool pinned;
   String disappearing;
   final Color avatarColor;
-  final Color? accentSeed;
   final bool isGroup;
 
   /// Server group id (only when isGroup is true).

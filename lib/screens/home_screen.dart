@@ -13,6 +13,7 @@ import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/local_db.dart';
+import '../services/media_downloader.dart';
 import '../services/app_updater.dart';
 import '../services/notification_service.dart';
 import '../services/share_service.dart';
@@ -246,6 +247,17 @@ class _ChatListPageState extends State<ChatListPage> {
   // Which pill is selected under the search bar.
   _InboxFilter _filter = _InboxFilter.all;
 
+  // Call-history rows written by CallService (v1.1.35): refresh
+  // the inbox preview at once instead of only on the next return
+  // from a chat.
+  StreamSubscription<ChatMessage>? _callHistorySub;
+  // Profile-refresh retry state (v1.1.35, inbox avatars): the
+  // launch-time refresh alone fails whenever Render is still
+  // waking up, so a failed run retries (bounded).
+  Timer? _profileRetryTimer;
+  int _profileRetryCount = 0;
+  bool _refreshingProfiles = false;
+
   // Who is typing right now (username -> last typing frame time).
   // ChatService.typingFrom only fires inside a chat before this —
   // the inbox list never showed it. Expired after 4s by the timer.
@@ -262,6 +274,10 @@ class _ChatListPageState extends State<ChatListPage> {
   // offline inbox avatar. Loaded from SQLite in _reloadFromStore
   // and refreshed by _refreshProfiles when online.
   Map<String, String> _avatarPaths = {};
+
+  // Smooth auto-follow (v1.1.35): the list is newest-first, so a
+  // new message lands at the top — glide there instead of jumping.
+  final ScrollController _listController = ScrollController();
 
   // Real chats only: accepted + outgoing-pending, from local state.
   List<ChatItem> _chats = <ChatItem>[];
@@ -307,6 +323,20 @@ class _ChatListPageState extends State<ChatListPage> {
       ChatService.instance.connect(auth.token!, username: auth.username ?? '');
     }
     _incomingSub = ChatService.instance.incoming.listen(_onIncoming);
+    // Call-history rows (connected / missed) written by
+    // CallService: refresh the inbox preview at once instead of
+    // only on the next return from a chat.
+    _callHistorySub = CallService.instance.callHistoryRows.listen((_) {
+      if (mounted) unawaited(_reloadFromStore());
+    });
+    // Profiles (avatars): the socket connecting means the server
+    // is awake — re-run the profile refresh then. The launch-time
+    // refresh alone fails whenever Render is still waking up (the
+    // profile call times out at 20 s, the server needs ~50 s to
+    // wake), and nothing ever retried it, so inbox photos never
+    // appeared for the whole session even though the photo exists
+    // on the server.
+    ChatService.instance.connected.addListener(_onConnectedChanged);
     // Typing in the LIST (v1.1.26): a typing frame updates the
     // tile subtitle to "typing…" and expires after 4s.
     _typingSub = ChatService.instance.typingFrom.listen((username) {
@@ -443,11 +473,22 @@ class _ChatListPageState extends State<ChatListPage> {
   void dispose() {
     _searchTimer?.cancel();
     _typingTimer?.cancel();
+    _profileRetryTimer?.cancel();
+    _listController.dispose();
     _searchCtrl.dispose();
     _incomingSub?.cancel();
     _typingSub?.cancel();
+    _callHistorySub?.cancel();
+    ChatService.instance.connected.removeListener(_onConnectedChanged);
     CallService.instance.incoming.removeListener(_onIncomingCall);
     super.dispose();
+  }
+
+  /// Socket just connected (server awake): profiles that failed
+  /// to load at launch get another chance now.
+  void _onConnectedChanged() {
+    if (!ChatService.instance.connected.value || !mounted) return;
+    unawaited(_refreshProfiles());
   }
 
   String get _owner => AuthService.instance.username ?? '';
@@ -598,24 +639,29 @@ class _ChatListPageState extends State<ChatListPage> {
     // placeholder gets its last message + time from the SQLite
     // message history, so the list preview is the actual last
     // message even for chats whose last message arrived while
-    // the app was closed.
+    // the app was closed. (v1.1.35, bug 4): the message history
+    // is the source of truth — whenever it holds a message NEWER
+    // than the contacts row's time, the preview follows it, so a
+    // call-history row written straight to ChatStore (connected /
+    // missed call) can never leave a stale preview behind.
     for (var i = 0; i < chats.length; i++) {
       final c = chats[i];
       if (c.isGroup) continue;
-      if (c.lastMessage != 'Tap to open chat' &&
-          c.lastMessage != 'Request sent — waiting for a reply' &&
-          c.lastMessage.isNotEmpty) {
-        continue;
-      }
+      final isPlaceholder =
+          c.lastMessage == 'Tap to open chat' ||
+          c.lastMessage == 'Request sent — waiting for a reply' ||
+          c.lastMessage.isEmpty;
       try {
         final msgs = await ChatStore.instance.load(c.id);
         if (msgs.isNotEmpty) {
           final m = msgs.last;
-          chats[i] = _withLast(
-            c,
-            m.text.isNotEmpty ? m.text : m.kind.name,
-            m.time,
-          );
+          if (isPlaceholder || m.time.isAfter(c.time)) {
+            chats[i] = _withLast(
+              c,
+              m.text.isNotEmpty ? m.text : m.kind.name,
+              m.time,
+            );
+          }
         }
       } catch (_) {}
     }
@@ -660,12 +706,25 @@ class _ChatListPageState extends State<ChatListPage> {
   /// setState only when something actually changed, so the list
   /// does not rebuild on every refresh.
   Future<void> _refreshProfiles() async {
+    // Never run two refreshes at once (launch + socket-connect
+    // can fire together): the second call just returns.
+    if (_refreshingProfiles) return;
+    _refreshingProfiles = true;
+    try {
+      await _refreshProfilesInner();
+    } finally {
+      _refreshingProfiles = false;
+    }
+  }
+
+  Future<void> _refreshProfilesInner() async {
     final usernames = _chats
         .where((c) => !c.isGroup && c.username.isNotEmpty)
         .map((c) => c.username)
         .toSet();
     if (usernames.isEmpty) return;
     var changed = false;
+    var anyFailed = false;
     for (final u in usernames) {
       try {
         final data = await ApiClient().getProfile(u);
@@ -695,8 +754,10 @@ class _ChatListPageState extends State<ChatListPage> {
         }
       } catch (_) {
         // Offline / unknown user: keep the cached profile + photo.
+        anyFailed = true;
       }
     }
+    if (changed) _profileRetryCount = 0;
     if (changed && mounted) {
       setState(() {
         _chats = _chats
@@ -710,6 +771,16 @@ class _ChatListPageState extends State<ChatListPage> {
                     ),
             )
             .toList();
+      });
+    }
+    // A failed run (usually the server still waking up) retries
+    // once after 30 s, up to 3 times — the old code never retried,
+    // so one failed launch meant no inbox photos all session.
+    if (anyFailed && mounted && _profileRetryCount < 3) {
+      _profileRetryCount++;
+      _profileRetryTimer?.cancel();
+      _profileRetryTimer = Timer(const Duration(seconds: 30), () {
+        if (mounted) unawaited(_refreshProfiles());
       });
     }
   }
@@ -855,22 +926,27 @@ class _ChatListPageState extends State<ChatListPage> {
     // Missed call (stored by the server when the call signal found
     // this phone offline, delivered on the next connect): a system
     // row in the chat list, NOT a friend request — the caller may
-    // not be an accepted contact yet.
+    // not be an accepted contact yet. Routed through
+    // CallService.recordMissedCall (v1.1.35): it drops the row
+    // while the call is still ringing from this peer (premature —
+    // the server stores the row at offer time), drops it when the
+    // call was answered, and dedups re-delivered stored envelopes
+    // (same id, or same label within 90 s) — the ~5 stacked rows
+    // for one call. The row + preview update + unread bump all
+    // happen inside; a dropped envelope changes nothing.
     if (msg.kind == 'missed-call') {
       final label = msg.text.isNotEmpty ? msg.text : 'Missed voice call';
-      final row = ChatMessage(
-        id: msg.id.isEmpty
-            ? 'missed${DateTime.now().millisecondsSinceEpoch}'
-            : msg.id,
-        chatId: chatId,
-        text: label,
-        isMine: false,
-        time: msg.time,
-        kind: MessageKind.system,
+      final isVideo = label.toLowerCase().contains('video');
+      unawaited(
+        CallService.instance.recordMissedCall(
+          peer: from,
+          label: label,
+          envelopeId: msg.id,
+          time: msg.time,
+          isVideo: isVideo,
+          unreadDelta: 1,
+        ),
       );
-      // Persist it: opening the chat later must still show it.
-      unawaited(ChatStore.instance.upsert(chatId, row));
-      _upsertChat(from, label, unread: 1);
       return;
     }
     if (msg.kind == 'accept') {
@@ -892,7 +968,15 @@ class _ChatListPageState extends State<ChatListPage> {
     // Group message: route to the group chat, prefixed by the sender.
     if (isGroupMsg) {
       final incoming = ChatScreen.messageFromLive(msg, chatId);
-      unawaited(ChatStore.instance.upsert(chatId, incoming));
+      // OFFLINE-FIRST (v1.1.35): save first, then download the
+      // media at once — the file must be on the phone before the
+      // user opens the chat (or goes offline). The upsert is
+      // awaited first so the download's upsert can never be
+      // overwritten by the bare one.
+      unawaited(() async {
+        await ChatStore.instance.upsert(chatId, incoming);
+        await MediaDownloader.downloadAndAttach(incoming);
+      }());
       if (_deletedGroupIds.contains(chatId)) {
         // Deleted group, new message: the user is still a member
         // (no leave-group endpoint), so the chat comes back
@@ -919,7 +1003,12 @@ class _ChatListPageState extends State<ChatListPage> {
       // arrived. ChatScreen dedups by id, so saving here can never
       // double the bubble when the chat is open too.
       final incoming = ChatScreen.messageFromLive(msg, chatId);
-      unawaited(ChatStore.instance.upsert(chatId, incoming));
+      // OFFLINE-FIRST (v1.1.35): save first, then download the
+      // media at once (see the group branch above).
+      unawaited(() async {
+        await ChatStore.instance.upsert(chatId, incoming);
+        await MediaDownloader.downloadAndAttach(incoming);
+      }());
       _upsertChat(from, msg.text.isEmpty ? 'New message' : msg.text, unread: 1);
     } else {
       // PERSIST (v1.1.30): a message that arrives BEFORE the
@@ -932,7 +1021,12 @@ class _ChatListPageState extends State<ChatListPage> {
       // preview still updates to the latest message below, and
       // the accept/decline flow itself is untouched.
       final incoming = ChatScreen.messageFromLive(msg, chatId);
-      unawaited(ChatStore.instance.upsert(chatId, incoming));
+      // OFFLINE-FIRST (v1.1.35): save first, then download the
+      // media at once (see the group branch above).
+      unawaited(() async {
+        await ChatStore.instance.upsert(chatId, incoming);
+        await MediaDownloader.downloadAndAttach(incoming);
+      }());
       store.addIncoming(from, msg.text, msg.time);
       if (mounted) setState(() {});
     }
@@ -972,6 +1066,21 @@ class _ChatListPageState extends State<ChatListPage> {
     );
   }
 
+  /// Smooth auto-follow (v1.1.35): the list is newest-first, so a
+  /// new message lands at the top — glide there instead of jumping,
+  /// but only when the user is already near the top; never yank a
+  /// list someone scrolled down to read. Called after the live
+  /// arrivals below (_upsertChat / _upsertGroup).
+  void _followNewest() {
+    if (!_listController.hasClients) return;
+    if (_listController.offset > 240) return;
+    _listController.animateTo(
+      0,
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOut,
+    );
+  }
+
   void _upsertChat(String username, String lastMessage, {int unread = 0}) {
     _touchContact(
       'live-$username',
@@ -993,6 +1102,7 @@ class _ChatListPageState extends State<ChatListPage> {
       // Newest first.
       _chats.sort((a, b) => b.time.compareTo(a.time));
     });
+    _followNewest();
   }
 
   void _upsertGroup(String groupId, String lastMessage, {int unread = 1}) {
@@ -1014,6 +1124,7 @@ class _ChatListPageState extends State<ChatListPage> {
         _chats.sort((a, b) => b.time.compareTo(a.time));
       }
     });
+    _followNewest();
   }
 
   /// Long-press a chat: pin it to the top (or unpin it).
@@ -1428,6 +1539,10 @@ class _ChatListPageState extends State<ChatListPage> {
       context,
       MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
     );
+    // Back on Home: the search bar is cleared (v1.1.35) — no
+    // leftover query / result card / filter from the search that
+    // opened this chat.
+    _clearSearch();
     _reloadFromStore();
   }
 
@@ -1723,6 +1838,7 @@ class _ChatListPageState extends State<ChatListPage> {
               child: AnimatedSwitcher(
                 duration: const Duration(milliseconds: 250),
                 child: ListView(
+                  controller: _listController,
                   key: ValueKey(
                     'list-${_filter.name}-${_chats.length}-${requests.length}-${_pinnedIds.length}-${_archivedIds.length}-${_hiddenIds.length}',
                   ),
@@ -2025,14 +2141,25 @@ class _ChatListPageState extends State<ChatListPage> {
         ],
       ),
       subtitle: typingLabel != null
-          ? Text(
-              typingLabel,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: scheme.primary,
-                fontWeight: FontWeight.w600,
-              ),
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    // The animated dots (below) carry the "…", so
+                    // the label itself is just the words.
+                    typingLabel.replaceAll('…', ''),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: scheme.primary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                _TypingDots(color: scheme.primary),
+              ],
             )
           : Text(
               chat.lastMessage,
@@ -2204,4 +2331,75 @@ class _MessengerBubblePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _MessengerBubblePainter old) =>
       old.color != color || old.filled != filled;
+}
+
+/// Animated typing dots (v1.1.35): three dots that fade in and out
+/// one after another, shown after "typing" / "@user typing" in the
+/// inbox tile subtitle. Loops while mounted; cheap (one controller,
+/// three opacity tweens) and stops with the tile.
+class _TypingDots extends StatefulWidget {
+  const _TypingDots({required this.color});
+
+  final Color color;
+
+  @override
+  State<_TypingDots> createState() => _TypingDotsState();
+}
+
+class _TypingDotsState extends State<_TypingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Widget _dot(double begin, double end) {
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (_, __) {
+        final t = _controller.value;
+        // Staggered fade: each dot peaks 0.2 of the cycle after
+        // the previous one, so the wave runs left to right.
+        final phase = ((t - begin) / (end - begin)).clamp(0.0, 1.0);
+        final opacity = 0.25 + 0.75 * (phase < 0.5 ? phase * 2 : (1 - phase) * 2);
+        return Opacity(
+          opacity: opacity,
+          child: Container(
+            width: 4,
+            height: 4,
+            decoration: BoxDecoration(
+              color: widget.color,
+              shape: BoxShape.circle,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _dot(0.0, 0.6),
+        const SizedBox(width: 2),
+        _dot(0.2, 0.8),
+        const SizedBox(width: 2),
+        _dot(0.4, 1.0),
+      ],
+    );
+  }
 }

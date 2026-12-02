@@ -5,17 +5,20 @@ import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
 import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
+import '../services/local_db.dart';
+import '../services/media_downloader.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
 import '../models/models.dart';
@@ -24,7 +27,9 @@ import '../widgets/responsive.dart';
 import '../widgets/voice_recorder.dart';
 import 'drawing_screen.dart';
 import 'calls_screen.dart';
+import 'camera_screen.dart';
 import 'image_viewer.dart';
+import 'media_gallery_panel.dart';
 import 'photo_editor_screen.dart';
 import 'profile_screen.dart';
 
@@ -116,7 +121,6 @@ class _ChatScreenState extends State<ChatScreen> {
   /// before it is deleted from this phone. 0 = Off. Stored per chat.
   int _disappearingSecs = 0;
   final Map<String, Timer> _disappearingTimers = {};
-  Color? _chatAccent;
 
   // Live WebSocket (real server, shared singleton — see ChatService).
   ChatService? _live;
@@ -125,7 +129,23 @@ class _ChatScreenState extends State<ChatScreen> {
   StreamSubscription<String>? _ackSub;
   StreamSubscription<String>? _typingSub;
   StreamSubscription<DeliveryReceipt>? _receiptSub;
+  // Call-history rows written by CallService (v1.1.35): a
+  // connected / missed call lands in this open chat at once.
+  StreamSubscription<ChatMessage>? _callHistorySub;
   DateTime? _lastTypingSent;
+
+  /// The peer's profile photo for the header avatar (v1.1.35):
+  /// the old header never passed a photo at all, so it always
+  /// showed the initial letter. Seeded from the ChatItem Home
+  /// already resolved, then refreshed live below.
+  String? _peerAvatarUrl;
+  String? _peerAvatarPath;
+  bool _peerHasAvatar = false;
+
+  /// True once _loadPeerAvatar's live fetch finished: from then
+  /// on the fields above are authoritative and Home's possibly
+  /// stale ChatItem values must not override them.
+  bool _peerAvatarLoaded = false;
 
   /// Message ids whose timestamp row is expanded (tap a bubble to
   /// toggle). Timestamps are hidden by default — only the tick row
@@ -155,12 +175,34 @@ class _ChatScreenState extends State<ChatScreen> {
     // This chat is open on screen — Home uses this to decide
     // whether an incoming message needs a notification.
     ChatService.currentOpenChatId = widget.chat.id;
-    _chatAccent = widget.chat.accentSeed;
-    _loadChatAccent();
+    // Chat accent REMOVED (v1.1.35): every chat uses the default
+    // Buraq blue. A custom accent saved by an older build is
+    // deleted here so it can never come back.
+    unawaited(
+      SharedPreferences.getInstance().then(
+        (prefs) => prefs.remove('chat_accent_${widget.chat.id}'),
+      ),
+    );
     _loadDisappearing();
     _input.addListener(_onInputChanged);
     _loadDisplayName();
     _loadPersisted();
+    // Header avatar: what Home already resolved (may be null on a
+    // first open); _loadPeerAvatar refreshes it live below.
+    _peerAvatarUrl = widget.chat.avatarUrl;
+    _peerAvatarPath = widget.chat.avatarPath;
+    _peerHasAvatar =
+        widget.chat.avatarUrl != null || widget.chat.avatarPath != null;
+    if (!_isNote && !_isGroup) _loadPeerAvatar();
+    // Call-history rows (connected / missed) land here live, with
+    // the same dedup by id as the envelope path below.
+    _callHistorySub = CallService.instance.callHistoryRows.listen((row) {
+      if (!mounted || row.chatId != widget.chat.id) return;
+      if (_messages.any((m) => m.id == row.id)) return;
+      setState(() => _messages.add(row));
+      _persist();
+      _scrollToBottom();
+    });
     if (!_isNote) {
       // Groups have no friend requests — but they still need the
       // shared socket to receive group messages.
@@ -198,6 +240,53 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  /// The peer's profile photo for the header avatar (v1.1.35).
+  /// Cached profile + saved file first (works offline), then the
+  /// live profile + AvatarCache refresh — the same chain Home
+  /// uses, so the header and the inbox agree. A photo set after
+  /// the cache was written still shows up via the live fetch.
+  Future<void> _loadPeerAvatar() async {
+    final username = widget.chat.username;
+    if (username.isEmpty) return;
+    try {
+      final cached = await LocalDb.instance.getProfileCached(username);
+      if (cached != null && cached.hasAvatar && mounted) {
+        final path = await AvatarCache.instance.localPath(username);
+        if (mounted) {
+          setState(() {
+            _peerHasAvatar = true;
+            _peerAvatarUrl = ApiClient().avatarUrl(username);
+            _peerAvatarPath = path;
+          });
+        }
+      }
+    } catch (_) {}
+    try {
+      final data = await ApiClient().getProfile(username);
+      final has = data['has_avatar'] as bool? ?? false;
+      final display = data['display_name'] as String?;
+      unawaited(
+        LocalDb.instance.setProfile(
+          CachedProfile(
+            username: username,
+            displayName: display,
+            hasAvatar: has,
+          ),
+        ),
+      );
+      final path = await AvatarCache.instance.refresh(username, has);
+      if (!mounted) return;
+      setState(() {
+        _peerHasAvatar = has;
+        _peerAvatarUrl = has ? ApiClient().avatarUrl(username) : null;
+        _peerAvatarPath = path;
+        _peerAvatarLoaded = true;
+      });
+    } catch (_) {}
+    // Live fetch failed (offline): _peerAvatarLoaded stays false
+    // and Home's ChatItem values stay in charge.
+  }
+
   String get _disappearingLabel {
     if (_disappearingSecs <= 0) return 'Off';
     final s = _disappearingSecs;
@@ -212,17 +301,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     final d = s ~/ 86400;
     return '$d day${d == 1 ? '' : 's'}';
-  }
-
-  /// Chat accent colour, persisted per chat so a colour picked
-  /// from the Profile screen survives reopening the chat. Stored
-  /// as the raw Color value int under 'chat_accent_<chatId>'.
-  Future<void> _loadChatAccent() async {
-    final prefs = await SharedPreferences.getInstance();
-    final value = prefs.getInt('chat_accent_${widget.chat.id}');
-    if (value != null && mounted) {
-      setState(() => _chatAccent = Color(value));
-    }
   }
 
   Future<void> _loadDisappearing() async {
@@ -300,6 +378,15 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       _pruneDisappearing();
       _scrollToBottom();
+      // Retry pending media downloads (v1.1.35, offline-first): a
+      // message that arrived while this chat was closed — or while
+      // the phone was offline — may still be waiting for its file.
+      // Download it now so it shows offline later.
+      for (final m in List.of(_messages)) {
+        if (m.mediaId != null && m.filePath == null) {
+          unawaited(_downloadIncoming(m));
+        }
+      }
       return;
     }
     if (!_isNote) return;
@@ -356,6 +443,29 @@ class _ChatScreenState extends State<ChatScreen> {
     _persist();
   }
 
+  /// One incoming 'missed-call' envelope for this open chat.
+  /// The gate + dedup live in CallService.recordMissedCall (null
+  /// = premature / answered / duplicate — show nothing). The
+  /// broadcast from the same write may already have added the row
+  /// via _callHistorySub, so dedup by id again before appending.
+  Future<void> _handleMissedCall(LiveMessage msg) async {
+    if (msg.id.isNotEmpty && _messages.any((m) => m.id == msg.id)) return;
+    final label = msg.text.isNotEmpty ? msg.text : 'Missed voice call';
+    final isVideo = label.toLowerCase().contains('video');
+    final row = await CallService.instance.recordMissedCall(
+      peer: widget.chat.username,
+      label: label,
+      envelopeId: msg.id,
+      time: msg.time,
+      isVideo: isVideo,
+    );
+    if (row == null || !mounted) return;
+    if (_messages.any((m) => m.id == row.id)) return;
+    setState(() => _messages.add(row));
+    _persist();
+    _scrollToBottom();
+  }
+
   /// This chat is open, so an incoming message is seen at once:
   /// tell the sender it was read (real `read` receipt — the blue
   /// double tick / seen avatar on their side). Once per message.
@@ -398,26 +508,12 @@ class _ChatScreenState extends State<ChatScreen> {
       // Missed call: the server stored this when the call signal
       // found this phone offline and delivered it on connect. A
       // system row in the chat — NOT a friend request, and never
-      // swallowed by the request check below.
+      // swallowed by the request check below. Routed through
+      // CallService.recordMissedCall (v1.1.35) — same gate + dedup
+      // as Home: premature (still ringing), answered, or
+      // re-delivered rows return null and change nothing.
       if (msg.kind == 'missed-call') {
-        if (_messages.any((m) => m.id == msg.id)) return;
-        final label = msg.text.isNotEmpty ? msg.text : 'Missed voice call';
-        setState(() {
-          _messages.add(
-            ChatMessage(
-              id: msg.id.isEmpty
-                  ? 'missed${DateTime.now().millisecondsSinceEpoch}'
-                  : msg.id,
-              chatId: widget.chat.id,
-              text: label,
-              isMine: false,
-              time: msg.time,
-              kind: MessageKind.system,
-            ),
-          );
-        });
-        _persist();
-        _scrollToBottom();
+        unawaited(_handleMissedCall(msg));
         return;
       }
       if (msg.kind == 'accept') {
@@ -511,57 +607,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// Download a received media file once from the server and save it
   /// into the app documents dir, then attach it to the message.
+  /// Delegates to MediaDownloader (v1.1.35, offline-first): the
+  /// same download runs from Home for chats that are NOT open, so
+  /// the file is on the phone the moment the message arrives.
   Future<void> _downloadIncoming(ChatMessage m) async {
-    final token = AuthService.instance.token;
-    if (token == null || m.mediaId == null) return;
-    try {
-      final bytes = await ApiClient().downloadMedia(token, m.mediaId!);
-      final dir = await getApplicationDocumentsDirectory();
-      final mediaDir = Directory('${dir.path}/media');
-      await mediaDir.create(recursive: true);
-      final ext = switch (m.mediaKind) {
-        'image' => 'jpg',
-        'video' => 'mp4',
-        'voice' => 'm4a',
-        'document' =>
-          (m.fileName ?? 'file').contains('.')
-              ? (m.fileName!.split('.').last)
-              : 'bin',
-        _ => 'bin',
-      };
-      final path =
-          '${mediaDir.path}/in_${m.id.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')}.$ext';
-      await File(path).writeAsBytes(bytes);
-      if (!mounted) return;
-      _replaceMessage(
-        m.id,
-        ChatMessage(
-          id: m.id,
-          chatId: m.chatId,
-          text: m.text,
-          isMine: m.isMine,
-          time: m.time,
-          kind: m.kind,
-          filePath: path,
-          fileName: m.fileName,
-          fileSizeBytes: bytes.length,
-          mediaId: m.mediaId,
-          mediaKind: m.mediaKind,
-          // Preserve these — dropping them here used to reset a
-          // downloaded voice to 0:00 and strip view-once/waveform.
-          durationSec: m.durationSec,
-          status: m.status,
-          clientMsgId: m.clientMsgId,
-          viewOnce: m.viewOnce,
-          viewOnceOpened: m.viewOnceOpened,
-          waveform: m.waveform,
-        ),
-      );
-    } catch (_) {
-      // Download failed (e.g. offline) — the bubble shows a
-      // "Tap to download" retry button instead of crashing.
-      if (mounted) setState(() {});
-    }
+    final attached = await MediaDownloader.downloadAndAttach(m);
+    if (attached == null || !mounted) return;
+    _replaceMessage(m.id, attached);
   }
 
   void _replaceMessage(String id, ChatMessage replacement) {
@@ -580,6 +632,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _ackSub?.cancel();
     _receiptSub?.cancel();
     _typingSub?.cancel();
+    _callHistorySub?.cancel();
     // Do NOT dispose _live: ChatService is a shared singleton — the
     // Home screen still needs the connection after this screen pops.
     for (final t in _disappearingTimers.values) {
@@ -984,11 +1037,67 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Future<void> _pickPhoto(ImageSource source) async {
-    final picked = await ImagePicker().pickImage(source: source);
-    if (picked == null || !mounted) return;
-    final path = await _copyToAppFiles(picked.path, 'media');
+  /// In-app camera (v1.1.35): opens Buraq's own CameraScreen —
+  /// never the phone's camera app. The captured photo then goes
+  /// through the same copy → caption → send flow as a picked
+  /// photo, so it is stored locally and shows offline.
+  Future<void> _openCamera() async {
+    final path = await Navigator.push<String?>(
+      context,
+      MaterialPageRoute(builder: (_) => const CameraScreen()),
+    );
+    if (path == null || !mounted) return;
+    final saved = await _copyToAppFiles(path, 'media');
     if (!mounted) return;
+    final caption = await Navigator.push<String?>(
+      context,
+      MaterialPageRoute(builder: (_) => PhotoEditorScreen(imagePath: saved)),
+    );
+    if (caption == null || !mounted) return;
+    await _sendMedia(
+      kind: MessageKind.image,
+      filePath: saved,
+      fileName: saved.split('/').last,
+      caption: caption,
+    );
+  }
+
+  /// Photo / video gallery panel (v1.1.35): a bottom sheet exactly
+  /// 1/3 of the screen high with the phone's gallery grid (see
+  /// media_gallery_panel.dart). Tapping an item sends it.
+  void _showGalleryPanel({required bool video}) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.of(context).size.height / 3,
+        child: MediaGalleryPanel(
+          type: video ? RequestType.video : RequestType.image,
+          onPick: (entity) {
+            Navigator.pop(ctx);
+            unawaited(_sendPickedAsset(entity, video: video));
+          },
+        ),
+      ),
+    );
+  }
+
+  /// Send one gallery asset picked from the panel above: copy it
+  /// into app files (local-first, offline rule), photos go
+  /// through the caption editor like before, videos send at once.
+  Future<void> _sendPickedAsset(AssetEntity entity, {required bool video}) async {
+    final file = await entity.loadFile();
+    if (file == null || !mounted) return;
+    final path = await _copyToAppFiles(file.path, 'media');
+    if (!mounted) return;
+    if (video) {
+      await _sendMedia(
+        kind: MessageKind.video,
+        filePath: path,
+        fileName: file.path.split('/').last,
+      );
+      return;
+    }
     final caption = await Navigator.push<String?>(
       context,
       MaterialPageRoute(builder: (_) => PhotoEditorScreen(imagePath: path)),
@@ -997,20 +1106,8 @@ class _ChatScreenState extends State<ChatScreen> {
     await _sendMedia(
       kind: MessageKind.image,
       filePath: path,
-      fileName: picked.name,
+      fileName: file.path.split('/').last,
       caption: caption,
-    );
-  }
-
-  Future<void> _pickVideo() async {
-    final picked = await ImagePicker().pickVideo(source: ImageSource.gallery);
-    if (picked == null || !mounted) return;
-    final path = await _copyToAppFiles(picked.path, 'media');
-    if (!mounted) return;
-    await _sendMedia(
-      kind: MessageKind.video,
-      filePath: path,
-      fileName: picked.name,
     );
   }
 
@@ -1407,60 +1504,111 @@ class _ChatScreenState extends State<ChatScreen> {
     if (mounted) showInfoSnack(context, 'Forwarded.');
   }
 
-  static const _stickers = [
-    '😀',
-    '😂',
-    '😍',
-    '🥳',
-    '😎',
-    '🤗',
-    '❤️',
-    '🔥',
-    '👍',
-    '🙏',
-    '🎉',
-    '👋',
-    '💪',
-    '🌸',
-    '⭐',
-    '🎈',
-    '🐱',
-    '🚀',
+  /// Sticker packs (v1.1.35): REAL sticker images, not emojis.
+  /// The sticker button opens THIS panel — the old emoji grid is
+  /// gone from the sticker path entirely. (There is no separate
+  /// emoji button in the composer; emojis come from the keyboard.)
+  /// Each pack is a tab in the panel; the built-in "Buraq Faces"
+  /// pack ships as bundled PNG assets under
+  /// assets/stickers/default/, so it works fully offline on both
+  /// phones. More packs plug in here as new entries.
+  static const _stickerPacks = [
+    (
+      name: 'Buraq Faces',
+      stickers: <String>[
+        'happy',
+        'laugh',
+        'love',
+        'cool',
+        'wow',
+        'sad',
+        'angry',
+        'sleepy',
+      ],
+    ),
   ];
 
+  static String _stickerAsset(String name) =>
+      'assets/stickers/default/$name.png';
+
+  /// A sticker reference, stored in the message text:
+  /// 'sticker:default:<name>'. Both phones have the bundled pack,
+  /// so the ref renders offline with no download.
+  static String _stickerRef(String name) => 'sticker:default:$name';
+
+  /// The sticker name behind a ref, or null for old emoji
+  /// stickers (plain glyphs, rendered as big text as before).
+  static String? _stickerNameFromRef(String text) {
+    const prefix = 'sticker:default:';
+    if (!text.startsWith(prefix)) return null;
+    final name = text.substring(prefix.length);
+    return name.isEmpty ? null : name;
+  }
+
   void _showStickerPicker() {
+    var packIndex = 0;
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: GridView.builder(
-            shrinkWrap: true,
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 6,
-              crossAxisSpacing: 8,
-              mainAxisSpacing: 8,
-            ),
-            itemCount: _stickers.length,
-            itemBuilder: (context, i) => GestureDetector(
-              onTap: () {
-                Navigator.pop(ctx);
-                _sendSticker(_stickers[i]);
-              },
-              child: Center(
-                child: Text(_stickers[i], style: const TextStyle(fontSize: 36)),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final pack = _stickerPacks[packIndex];
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // Pack tabs (one pack today; the row is the
+                  // structure more packs plug into).
+                  Row(
+                    children: [
+                      for (var i = 0; i < _stickerPacks.length; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: ChoiceChip(
+                            label: Text(_stickerPacks[i].name),
+                            selected: packIndex == i,
+                            onSelected: (_) =>
+                                setSheetState(() => packIndex = i),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  GridView.builder(
+                    shrinkWrap: true,
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 4,
+                          crossAxisSpacing: 12,
+                          mainAxisSpacing: 12,
+                        ),
+                    itemCount: pack.stickers.length,
+                    itemBuilder: (context, i) {
+                      final name = pack.stickers[i];
+                      return GestureDetector(
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _sendSticker(_stickerRef(name));
+                        },
+                        child: Image.asset(_stickerAsset(name)),
+                      );
+                    },
+                  ),
+                ],
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
 
-  /// Send a sticker for real: a big-emoji message, saved locally
-  /// and sent over the live socket (mediaKind 'sticker', no upload)
-  /// so the other side also sees it large. Offline it queues in
-  /// the outbox like any text message.
+  /// Send a sticker for real: a sticker message (mediaKind
+  /// 'sticker', no upload — the text IS the sticker ref, so the
+  /// other phone renders the same bundled image). Saved locally
+  /// and sent over the live socket like any message; offline it
+  /// queues in the outbox like any text message.
   Future<void> _sendSticker(String sticker) async {
     if (_isNote) {
       setState(() {
@@ -1543,64 +1691,100 @@ class _ChatScreenState extends State<ChatScreen> {
     _scrollToBottom();
   }
 
+  /// Attachment sheet (v1.1.35): a GRID of large icon tiles, not
+  /// the old vertical list — 3 columns, each tile a big rounded
+  /// icon with its label underneath. Same six actions, same
+  /// behaviour: Photo opens the 1/3-height gallery grid, Camera
+  /// opens Buraq's in-app camera, Video the 1/3-height video
+  /// grid, Drawing / Document / Sticker as before.
   void _showAttachments() {
+    final tiles = <_AttachmentTile>[
+      _AttachmentTile(
+        icon: Icons.photo_rounded,
+        label: 'Photo',
+        onTap: () => _showGalleryPanel(video: false),
+      ),
+      _AttachmentTile(
+        icon: Icons.camera_alt_rounded,
+        label: 'Camera',
+        onTap: _openCamera,
+      ),
+      _AttachmentTile(
+        icon: Icons.videocam_rounded,
+        label: 'Video',
+        onTap: () => _showGalleryPanel(video: true),
+      ),
+      _AttachmentTile(
+        icon: Icons.brush_rounded,
+        label: 'Drawing',
+        onTap: _openDrawing,
+      ),
+      _AttachmentTile(
+        icon: Icons.insert_drive_file_rounded,
+        label: 'Document',
+        onTap: _pickDocument,
+      ),
+      _AttachmentTile(
+        icon: Icons.emoji_emotions_rounded,
+        label: 'Sticker',
+        onTap: _showStickerPicker,
+      ),
+    ];
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo_rounded),
-              title: const Text('Photo'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _pickPhoto(ImageSource.gallery);
+      builder: (ctx) {
+        final scheme = Theme.of(context).colorScheme;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            child: GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    crossAxisSpacing: 16,
+                    mainAxisSpacing: 16,
+                    childAspectRatio: 1.05,
+                  ),
+              itemCount: tiles.length,
+              itemBuilder: (context, i) {
+                final tile = tiles[i];
+                return InkWell(
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    tile.onTap();
+                  },
+                  borderRadius: BorderRadius.circular(20),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Container(
+                        width: 64,
+                        height: 64,
+                        decoration: BoxDecoration(
+                          color: scheme.primaryContainer,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Icon(
+                          tile.icon,
+                          size: 32,
+                          color: scheme.onPrimaryContainer,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        tile.label,
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ],
+                  ),
+                );
               },
             ),
-            ListTile(
-              leading: const Icon(Icons.camera_alt_rounded),
-              title: const Text('Camera'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _pickPhoto(ImageSource.camera);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.videocam_rounded),
-              title: const Text('Video'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _pickVideo();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.brush_rounded),
-              title: const Text('Drawing'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _openDrawing();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.insert_drive_file_rounded),
-              title: const Text('Document'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _pickDocument();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.emoji_emotions_rounded),
-              title: const Text('Sticker'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _showStickerPicker();
-              },
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -1612,11 +1796,19 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = chatScheme(context, _chatAccent);
+    final scheme = chatScheme(context);
     final bubbleMine = scheme.primary;
     final width = Responsive.widthOf(context);
     final narrow = width < 400;
     final narrowInput = width < 380;
+    // Header avatar (v1.1.35): before the live load finishes,
+    // Home's ChatItem values; after it, the live values rule.
+    final headerAvatarUrl = _peerAvatarLoaded
+        ? (_peerHasAvatar ? _peerAvatarUrl : null)
+        : (_peerAvatarUrl ?? widget.chat.avatarUrl);
+    final headerAvatarPath = _peerAvatarLoaded
+        ? _peerAvatarPath
+        : (_peerAvatarPath ?? widget.chat.avatarPath);
     return Scaffold(
       // Signal dark chat background (#1B1B1B) in dark mode.
       backgroundColor: Theme.of(context).brightness == Brightness.dark
@@ -1654,6 +1846,13 @@ class _ChatScreenState extends State<ChatScreen> {
                   color: widget.chat.avatarColor,
                   radius: narrow ? 16 : 18,
                   online: widget.chat.online,
+                  // The peer's real photo when there is one (v1.1.35):
+                  // the saved file wins (offline), else the network
+                  // URL; the initial letter is only the fallback.
+                  imageUrl: headerAvatarUrl,
+                  imageFile: headerAvatarPath != null
+                      ? File(headerAvatarPath)
+                      : null,
                 ),
               ),
           ],
@@ -1698,9 +1897,9 @@ class _ChatScreenState extends State<ChatScreen> {
             tooltip: 'Video call',
             onPressed: () => _startCall(true),
           ),
-          // No 3-dot menu here any more (v1.1.14): Rename,
-          // Disappearing messages and Chat accent colour live on
-          // the person's Profile page instead. Call buttons stay.
+          // No 3-dot menu here any more (v1.1.14): Rename and
+          // Disappearing messages live on the person's Profile
+          // page instead. Call buttons stay.
         ],
       ),
       body: Column(
@@ -1913,7 +2112,21 @@ class _ChatScreenState extends State<ChatScreen> {
                                     onSubmitted: (_) => _send(),
                                   ),
                                 ),
-                              if (!_voiceRecording)
+                              if (!_voiceRecording) ...[
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.image_outlined,
+                                    size: 22,
+                                  ),
+                                  tooltip: 'Send a photo',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 40,
+                                    minHeight: 40,
+                                  ),
+                                  onPressed: () =>
+                                      _showGalleryPanel(video: false),
+                                ),
                                 IconButton(
                                   icon: const Icon(
                                     Icons.camera_alt_outlined,
@@ -1925,9 +2138,9 @@ class _ChatScreenState extends State<ChatScreen> {
                                     minWidth: 40,
                                     minHeight: 40,
                                   ),
-                                  onPressed: () =>
-                                      _pickPhoto(ImageSource.camera),
+                                  onPressed: _openCamera,
                                 ),
+                              ],
                               VoiceRecorderBar(
                                 onSendVoice: (path, secs, viewOnce, waveform) =>
                                     _sendVoice(
@@ -2049,8 +2262,8 @@ class _ChatScreenState extends State<ChatScreen> {
     final align = m.isMine ? Alignment.centerRight : Alignment.centerLeft;
     // Signal colours: own bubble = accent blue, other side = dark grey
     // (#262626) in dark mode.
-    // Stickers have no bubble — just the big emoji on the chat
-    // background, like other messengers.
+    // Stickers have no bubble — the sticker image sits on the
+    // chat background, like other messengers.
     final bg = m.kind == MessageKind.sticker
         ? Colors.transparent
         : m.isMine
@@ -2252,19 +2465,34 @@ class _ChatScreenState extends State<ChatScreen> {
                   // content (no fixed height, no clipping/overlap); the
                   // text runs at 15px so emoji glyphs sit on the same
                   // baseline as the words instead of overflowing them.
+                  // Stickers (v1.1.35): a sticker ref renders as the
+                  // bundled PNG image, larger than an emoji, on the
+                  // transparent background (no bubble). Old emoji
+                  // stickers (plain glyphs) still render as big text.
                   if (m.text.isNotEmpty && m.kind != MessageKind.voice)
-                    Padding(
-                      padding: EdgeInsets.only(
-                        top: (m.kind == MessageKind.text) ? 0 : 6,
-                      ),
-                      child: Text(
-                        m.text,
-                        style: TextStyle(
-                          color: fg,
-                          fontSize: m.kind == MessageKind.sticker ? 56 : 15,
+                    if (m.kind == MessageKind.sticker &&
+                        _stickerNameFromRef(m.text) != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Image.asset(
+                          _stickerAsset(_stickerNameFromRef(m.text)!),
+                          width: 140,
+                          height: 140,
+                        ),
+                      )
+                    else
+                      Padding(
+                        padding: EdgeInsets.only(
+                          top: (m.kind == MessageKind.text) ? 0 : 6,
+                        ),
+                        child: Text(
+                          m.text,
+                          style: TextStyle(
+                            color: fg,
+                            fontSize: m.kind == MessageKind.sticker ? 56 : 15,
+                          ),
                         ),
                       ),
-                    ),
                   // Voice bubbles show the WhatsApp footer: clock
                   // time + tick at the bottom-RIGHT, inside the
                   // bubble. Other bubbles keep the old footer (tick
@@ -2588,4 +2816,18 @@ class _TypingBubbleState extends State<_TypingBubble>
       ),
     );
   }
+}
+
+/// One tile of the attachment grid (v1.1.35): a big rounded icon
+/// with a label underneath.
+class _AttachmentTile {
+  const _AttachmentTile({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
 }

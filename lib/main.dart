@@ -4,6 +4,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/models.dart';
 import 'screens/app_lock_screen.dart';
@@ -114,6 +115,22 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
           data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
       final username = data['from'] as String? ?? '';
       final isVideo = data['is_video'] == 'true';
+      // Remember when this caller rang (v1.1.35): a 'missed_call'
+      // push arriving within ~25 s of it was sent at offer time,
+      // not after a real miss — the missed_call branch below
+      // drops it. The background isolate cannot read CallService
+      // state, so this timestamp in SharedPreferences is the
+      // bridge. Failures are swallowed: worst case the guard just
+      // does not apply for that push.
+      if (username.isNotEmpty) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setInt(
+            'last_call_push_$username',
+            DateTime.now().millisecondsSinceEpoch,
+          );
+        } catch (_) {}
+      }
       await plugin.show(
         id: 1002,
         title: 'Incoming ${isVideo ? 'video' : 'voice'} call',
@@ -140,6 +157,22 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       final caller =
           data['from_name'] as String? ?? data['from'] as String? ?? 'Buraq';
       final isVideo = data['is_video'] == 'true';
+      // Premature missed push? (v1.1.35 — see the 'call' branch
+      // above.) A real no-answer miss arrives >= 30 s after the
+      // offer, so a missed_call push within 25 s of the call push
+      // was sent at offer time and must not show over the ringing
+      // screen. Fail OPEN: if the prefs read fails, show it.
+      var premature = false;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final from = data['from'] as String? ?? '';
+        final at = prefs.getInt('last_call_push_$from');
+        if (at != null &&
+            DateTime.now().millisecondsSinceEpoch - at < 25000) {
+          premature = true;
+        }
+      } catch (_) {}
+      if (premature) return;
       await plugin.show(
         // Missed-call notification id — distinct from the per-chat
         // message ids, so it never overwrites a message notification.
@@ -218,6 +251,24 @@ Future<void> main() async {
 /// existed (cold start during the loading screen). Drained once the
 /// real app mounts — a tap is never silently dropped.
 String? _pendingNotificationPayload;
+
+/// The message that launched the app from fully closed (v1.1.35):
+/// FirebaseMessaging.getInitialMessage() returns it once. Routed
+/// through the same handleNotificationTap as every other tap, so a
+/// tapped chat opens and a tapped call rings instead of landing on
+/// Home with the payload dropped. Never throws; no message (normal
+/// launch) is a silent no-op.
+Future<void> _drainInitialMessage() async {
+  try {
+    final message = await FirebaseMessaging.instance.getInitialMessage();
+    if (message == null) return;
+    print('Buraq: FCM initial message type=${message.data['type'] ?? ''}');
+    final payload = FcmService.payloadFor(message);
+    if (payload != null) await handleNotificationTap(payload);
+  } catch (e) {
+    print('Buraq: FCM initial message handling failed: $e');
+  }
+}
 
 /// A notification tap, routed by payload. Top-level (not a State
 /// method) so main() can install it before the real app exists.
@@ -382,6 +433,12 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       final pending = _pendingNotificationPayload;
       _pendingNotificationPayload = null;
       if (pending != null) unawaited(handleNotificationTap(pending));
+      // CLOSED-APP TAP (v1.1.35): a notification tap that launched
+      // the app from fully closed arrives as the initial FCM
+      // message — without this it opened Buraq and dropped the
+      // payload, so the tapped chat/call never opened. Routed
+      // through the same handleNotificationTap as every other tap.
+      unawaited(_drainInitialMessage());
     });
   }
 

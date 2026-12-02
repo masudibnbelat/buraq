@@ -5,6 +5,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 
 import 'auth_service.dart';
+import 'call_service.dart';
 import 'notification_service.dart';
 
 /// Firebase Cloud Messaging — closed-app push (v1.1.29).
@@ -110,6 +111,16 @@ class FcmService {
       } else if (type == 'missed_call') {
         final chatId = data['chat_id'] as String? ?? '';
         if (chatId.isEmpty) return;
+        // Premature push (v1.1.35): the server can send this at
+        // offer time, while the call is still ringing from this
+        // caller — never show a missed notification over the
+        // ringing screen. The end paths write the real missed row
+        // when the call actually ends unanswered.
+        final from = data['from'] as String? ?? '';
+        if (from.isNotEmpty &&
+            CallService.instance.isRingingIncomingFrom(from)) {
+          return;
+        }
         await NotificationService.instance.showMessage(
           senderName:
               data['from_name'] as String? ??
@@ -127,7 +138,9 @@ class FcmService {
   /// A call push routes as `'incoming_call:<username>'` instead
   /// (its chat_id is `live-<caller>`, which is NOT a username).
   /// Null when there is no chat to open (plain tap just opens app).
-  String? _payloadFor(RemoteMessage message) {
+  /// Public + static (v1.1.35) so main.dart's getInitialMessage
+  /// drain uses the exact same mapping as onMessageOpenedApp.
+  static String? payloadFor(RemoteMessage message) {
     final data = message.data;
     if (data['type'] == 'call') {
       final username = data['from'] as String? ?? '';
@@ -139,20 +152,39 @@ class FcmService {
     return 'message:$chatId';
   }
 
+  String? _payloadFor(RemoteMessage message) => payloadFor(message);
+
   /// Send this device's FCM token to the server (POST
   /// /users/me/fcm-token). Only when logged in; first registration
   /// needs one app open after login. Never throws.
+  /// VISIBLE OUTCOME (v1.1.35): the old code swallowed every
+  /// failure — a token that never reached the server meant
+  /// closed-app push silently never worked, with no trace. The
+  /// result is now logged (print — release-visible); behaviour
+  /// is unchanged.
   Future<void> registerToken() async {
     try {
       final auth = AuthService.instance;
       if (!auth.isLoggedIn || auth.token == null) return;
       final fcmToken = await FirebaseMessaging.instance.getToken();
-      if (fcmToken == null || fcmToken.isEmpty) return;
-      await NotificationService.instance.registerFcmToken(
+      if (fcmToken == null || fcmToken.isEmpty) {
+        print('Buraq: FCM token registration skipped — no token');
+        return;
+      }
+      final ok = await NotificationService.instance.registerFcmToken(
         auth.token!,
         fcmToken,
       );
-    } catch (_) {}
+      if (ok) {
+        print('Buraq: FCM token registered on server');
+      } else {
+        print(
+          'Buraq: FCM token NOT registered on server (rejected) — closed-app push will not work',
+        );
+      }
+    } catch (e) {
+      print('Buraq: FCM token registration failed: $e');
+    }
   }
 
   /// Drop this device's FCM token so the server's stored token goes

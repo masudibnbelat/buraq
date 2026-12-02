@@ -1,11 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/models.dart';
 import 'auth_service.dart';
 import 'chat_service.dart';
+import 'chat_store.dart';
+import 'local_db.dart';
 import 'notification_service.dart';
 
 enum CallStatus { idle, calling, incoming, connected, ended }
@@ -40,6 +45,21 @@ enum CallStatus { idle, calling, incoming, connected, ended }
 /// envelope when a call is never answered (30 s timeout, decline,
 /// or hang-up while ringing); the server still covers the
 /// offline-callee case, so the two never double.
+///
+/// MISSED-CALL GUARDS (v1.1.35): the server stores the pending call
+/// at offer time (push-to-ring) and can deliver its missed-call row
+/// / push WHILE the phone is still ringing — and replay it on
+/// every reconnect. So a missed-call envelope is NEVER written on
+/// invite receipt: Home/ChatScreen route it through
+/// [recordMissedCall], which drops it while the call still rings,
+/// drops it when the call was answered, and dedups re-deliveries.
+/// The callee also writes its own missed row locally when the call
+/// actually ends unanswered (decline / no-answer timeout / caller
+/// hang-up while ringing), through [_writeCallHistoryRow] — so the
+/// row exists even if the caller's envelope is lost, and the
+/// envelope arriving later dedups against it instead of doubling.
+/// An answered call writes 'Incoming/Outgoing video|voice call •
+/// mm:ss' instead — never 'Missed'.
 class CallService {
   CallService._();
   static final CallService instance = CallService._();
@@ -188,6 +208,61 @@ class CallService {
   /// "Connecting…" instead of "Calling…" for this state.
   bool get wasAnswered => _wasAnswered;
 
+  /// True when I placed this call (startCall) rather than received
+  /// it (offer). Decides 'Outgoing' vs 'Incoming' in the
+  /// call-history row. Reset in [_resetState]/[_cleanup].
+  bool _iAmCaller = false;
+  bool get iAmCaller => _iAmCaller;
+
+  /// When the current incoming offer arrived. The premature-
+  /// missed-call gate ([isRingingIncomingFrom]) needs it: a
+  /// missed-call row arriving less than 25 s after the offer is
+  /// premature (the real no-answer row can only exist >= 30 s
+  /// after the offer, and a decline row only arrives after this
+  /// phone already left `incoming`).
+  DateTime? _incomingSince;
+
+  /// Stable id for this call attempt, set in startCall / on offer.
+  /// Call-history rows use `callhist-<id>` as their message id, so
+  /// every end path writing the same call's row upserts the SAME
+  /// row instead of stacking duplicates.
+  String _callId = '';
+
+  /// True once the call reached `connected` (media flowed).
+  /// Only then does the call get a duration row; an answered call
+  /// that never connected gets no row — but IS recorded in
+  /// [_answeredCalls], so a stale missed row for it is suppressed.
+  bool _wasConnected = false;
+
+  /// Answered calls, by peer username — in-memory (also persisted
+  /// to SharedPreferences, see [_answeredCallsKey], so a stale
+  /// server-stored missed row replayed after a restart is still
+  /// recognised as an answered call, not a missed one).
+  final Map<String, _AnsweredCall> _answeredCalls = {};
+  static const _answeredCallsKey = 'answered_calls_v1';
+
+  /// Pre-answer self preview (v1.1.35): true once the receiver's
+  /// front camera is live for an incoming video call. CallScreen
+  /// listens to this to show the self camera full-screen while
+  /// the call still rings. Voice calls never set it.
+  final ValueNotifier<bool> preAnswerPreviewNotifier = ValueNotifier(false);
+  bool get preAnswerPreviewReady => preAnswerPreviewNotifier.value;
+
+  /// Call-history rows written locally (connected-call rows and
+  /// callee-side missed rows). Home + ChatScreen listen so the
+  /// inbox preview and the open chat update at once, instead of
+  /// only on the next reload.
+  final StreamController<ChatMessage> _callHistoryController =
+      StreamController<ChatMessage>.broadcast();
+  Stream<ChatMessage> get callHistoryRows => _callHistoryController.stream;
+
+  /// 'mm:ss' for a call duration (00:15, never 0:15).
+  static String formatCallDuration(Duration d) {
+    final m = d.inMinutes.toString().padLeft(2, '0');
+    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
   /// True when the server rang the peer via push (v1.1.30,
   /// 'signal_ringing'): the pending call is stored server-side, so
   /// on no-answer timeout / hangup-before-answer the caller sends
@@ -302,6 +377,11 @@ class CallService {
     endReason = '';
     lastError = '';
     _wasAnswered = false;
+    _wasConnected = false;
+    _iAmCaller = true;
+    _callId =
+        'out_${peerUsername}_${DateTime.now().millisecondsSinceEpoch}';
+    _incomingSince = null;
     _peerRangViaPush = false;
     peerRinging.value = false;
     _mediaError = '';
@@ -403,6 +483,10 @@ class CallService {
       _remoteDescriptionSet = true;
       await _flushPendingIce();
       status.value = CallStatus.calling;
+      // The pre-answer preview hands over to the in-call PiP now:
+      // the SAME localRenderer feeds it, so there is no black
+      // flash and no renderer re-creation.
+      preAnswerPreviewNotifier.value = false;
       _noAnswerTimer?.cancel();
       _noAnswerTimer = Timer(_noAnswerTimeout, () {
         if (status.value == CallStatus.calling) {
@@ -421,20 +505,18 @@ class CallService {
       // code ran _cleanup() + status idle here, which blanked the
       // CallScreen while leaving it on the stack — the button
       // felt dead. Only tear down the half-built peer connection.
+      // The local media is KEPT (v1.1.35): if the pre-answer
+      // preview already started the camera, it stays live so the
+      // user still sees themself while retrying, and the retry
+      // reuses the same stream instead of re-acquiring it.
       try {
         await _pc?.close();
       } catch (_) {}
       _pc = null;
-      for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
-        try {
-          await track.stop();
-        } catch (_) {}
-      }
-      try {
-        await _localStream?.dispose();
-      } catch (_) {}
-      _localStream = null;
-      localRenderer.srcObject = null;
+      // The call went away while answering (declined / timed out
+      // mid-camera-start): _resetState already cleared the offer,
+      // so do NOT resurrect the incoming state here.
+      if (_pendingOffer == null) return false;
       status.value = CallStatus.incoming;
       incoming.value = true;
       return false;
@@ -444,6 +526,10 @@ class CallService {
   /// Decline an incoming call (tells the caller).
   void declineIncoming() {
     if (status.value != CallStatus.incoming) return;
+    // Snapshot BEFORE _resetState clears the call identity.
+    final peer = peerUsername;
+    final callId = _callId;
+    final video = isVideo;
     incoming.value = false;
     unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
@@ -453,11 +539,37 @@ class CallService {
         payload: {'kind': 'decline', 'from': _myUsername},
       );
     }
+    // I declined: this call IS missed. Write the row locally at
+    // once (v1.1.35) — the caller's missed-call envelope arriving
+    // later dedups against it in recordMissedCall instead of
+    // stacking a second row, and the row exists even if that
+    // envelope is lost.
+    if (peer.isNotEmpty && callId.isNotEmpty) {
+      unawaited(
+        _writeCallHistoryRow(
+          peer: peer,
+          callId: callId,
+          isMine: false,
+          label: 'Missed ${video ? 'video' : 'voice'} call',
+          unreadDelta: 1,
+        ),
+      );
+    }
     _resetState();
   }
 
   /// End an outgoing or connected call (tells the peer).
   Future<void> hangup() async {
+    // Snapshot BEFORE _cleanup zeroes the timers and the elapsed
+    // time: the history row needs the real duration, and the
+    // answered registry needs to know this call was picked up.
+    final wasConnected = _wasConnected;
+    final answered = _wasAnswered || wasConnected;
+    final duration = elapsed.value;
+    final peer = peerUsername;
+    final callId = _callId;
+    final iAmCaller = _iAmCaller;
+    final video = isVideo;
     final wasLive =
         status.value == CallStatus.calling ||
         status.value == CallStatus.connected;
@@ -480,6 +592,37 @@ class CallService {
         _sendSignal({'kind': 'cancel', 'from': _myUsername});
       } else {
         _sendMissedCall();
+      }
+      // MY side of the same call (v1.1.35, both-sides history):
+      // the callee gets the missed row; my own chat gets
+      // 'Outgoing … • No answer'. Same callId → one row even if
+      // another end path fires for this call too.
+      if (peer.isNotEmpty && callId.isNotEmpty) {
+        unawaited(
+          _writeCallHistoryRow(
+            peer: peer,
+            callId: callId,
+            isMine: true,
+            label: 'Outgoing ${video ? 'video' : 'voice'} call • No answer',
+          ),
+        );
+      }
+    }
+    // Answered call ending: record it (never 'Missed') + remember
+    // it was answered, so a stale server-stored missed row for
+    // this call is suppressed when it is replayed later.
+    if (answered && peer.isNotEmpty) {
+      unawaited(_persistAnsweredCall(peer, video, duration));
+      if (wasConnected && callId.isNotEmpty) {
+        unawaited(
+          _writeCallHistoryRow(
+            peer: peer,
+            callId: callId,
+            isMine: iAmCaller,
+            label:
+                '${iAmCaller ? 'Outgoing' : 'Incoming'} ${video ? 'video' : 'voice'} call • ${formatCallDuration(duration)}',
+          ),
+        );
       }
     }
     await _cleanup();
@@ -516,10 +659,17 @@ class CallService {
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _wasAnswered = false;
+    _wasConnected = false;
+    _iAmCaller = false;
+    _callId = '';
+    _incomingSince = null;
     _peerRangViaPush = false;
     peerRinging.value = false;
     _mediaError = '';
     unawaited(_stopRing());
+    // The pre-answer camera (if it ever started) goes off here:
+    // decline / timeout / auto-reset must never leave it running.
+    unawaited(_stopLocalMedia());
     status.value = CallStatus.idle;
     peerUsername = '';
     peerDisplayName = '';
@@ -544,6 +694,210 @@ class CallService {
       kind: 'missed-call',
       text: isVideo ? 'Missed video call' : 'Missed voice call',
     );
+  }
+
+  // -- call history (v1.1.35): one row per call, never 'Missed'
+  // for an answered call, never written on invite receipt --------
+
+  /// True while an incoming call from [peer] is still ringing AND
+  /// it arrived less than 25 s ago. A missed-call row or
+  /// notification for that peer inside this window is premature:
+  /// the server stores the pending call at offer time and can
+  /// deliver its missed row / push at once, and replay it on
+  /// connect. The legitimate no-answer row can only exist >= 30 s
+  /// after the offer (both sides' timers), and a decline row only
+  /// arrives after this phone already left `incoming` — so the
+  /// 25 s line separates a premature row from a real one.
+  bool isRingingIncomingFrom(String peer) {
+    if (status.value != CallStatus.incoming) return false;
+    if (peer.isEmpty || peerUsername != peer) return false;
+    final since = _incomingSince;
+    if (since == null) return true;
+    return DateTime.now().difference(since) < const Duration(seconds: 25);
+  }
+
+  /// Was the last call with [peer] answered? In-memory registry
+  /// first, then the persisted one, so a server-stored missed row
+  /// replayed after a restart is still recognised. [isVideo] must
+  /// match the row's label (a missed video call is not an answered
+  /// voice call). Only the last 10 minutes count: a stale row
+  /// older than that is a genuinely separate event.
+  Future<bool> hadAnsweredCall(String peer, bool isVideo) async {
+    final m = _answeredCalls[peer];
+    if (m != null &&
+        m.isVideo == isVideo &&
+        DateTime.now().difference(m.endedAt) <
+            const Duration(minutes: 10)) {
+      return true;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_answeredCallsKey);
+      if (raw == null) return false;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final e = map[peer] as Map<String, dynamic>?;
+      if (e == null) return false;
+      if ((e['isVideo'] as bool?) != isVideo) return false;
+      final endedAt = DateTime.fromMillisecondsSinceEpoch(
+        (e['endedAtMs'] as num?)?.toInt() ?? 0,
+      );
+      return DateTime.now().difference(endedAt) <
+          const Duration(minutes: 10);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Remember that the call with [peer] was answered (in-memory +
+  /// SharedPreferences). Called on every answered end path, before
+  /// [_cleanup] clears the call state.
+  Future<void> _persistAnsweredCall(
+    String peer,
+    bool isVideo,
+    Duration duration,
+  ) async {
+    _answeredCalls[peer] = _AnsweredCall(
+      isVideo: isVideo,
+      endedAt: DateTime.now(),
+      duration: duration,
+    );
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      Map<String, dynamic> map = {};
+      try {
+        map = Map<String, dynamic>.from(
+          jsonDecode(prefs.getString(_answeredCallsKey) ?? '{}') as Map,
+        );
+      } catch (_) {}
+      map[peer] = {
+        'isVideo': isVideo,
+        'endedAtMs': DateTime.now().millisecondsSinceEpoch,
+        'durationSec': duration.inSeconds,
+      };
+      await prefs.setString(_answeredCallsKey, jsonEncode(map));
+    } catch (_) {}
+  }
+
+  /// Write one call-history row for a call into the local chat
+  /// history (ChatStore) + the inbox preview (contacts table), and
+  /// broadcast it so Home / the open chat update at once. The row
+  /// id is `callhist-<callId>`: every end path for the same call
+  /// writes the same id, so ChatStore.upsert (REPLACE) can never
+  /// stack duplicates. All identity is passed in as parameters —
+  /// callers snapshot it before [_cleanup]/[_resetState] clears
+  /// the fields. Returns the row, or null when there is nothing
+  /// to write.
+  Future<ChatMessage?> _writeCallHistoryRow({
+    required String peer,
+    required String callId,
+    required bool isMine,
+    required String label,
+    int unreadDelta = 0,
+  }) async {
+    if (peer.isEmpty || callId.isEmpty) return null;
+    final chatId = 'live-$peer';
+    final row = ChatMessage(
+      id: 'callhist-$callId',
+      chatId: chatId,
+      text: label,
+      isMine: isMine,
+      time: DateTime.now(),
+      kind: MessageKind.system,
+    );
+    try {
+      await ChatStore.instance.upsert(chatId, row);
+    } catch (_) {}
+    try {
+      if (_myUsername.isNotEmpty) {
+        await LocalDb.instance.updateLastMessage(
+          _myUsername,
+          chatId,
+          text: label,
+          time: row.time,
+          unreadDelta: unreadDelta,
+          username: peer,
+        );
+      }
+    } catch (_) {}
+    _callHistoryController.add(row);
+    return row;
+  }
+
+  /// Handle one incoming 'missed-call' envelope (called by Home
+  /// and ChatScreen — the ONLY place an envelope becomes a row).
+  /// Returns the row to display, or null when the envelope must
+  /// NOT become a row:
+  /// * the call is still ringing from this peer (< 25 s) —
+  ///   premature (server stored the row at offer time / replayed
+  ///   it on connect); the end paths write the authoritative row;
+  /// * the call was answered (in-memory or persisted registry) —
+  ///   the connected-call row already covers it, so a replayed
+  ///   server row must never overwrite it with 'Missed';
+  /// * a row with the same envelope id, or the same label within
+  ///   the last 90 s, is already stored — a re-delivered stored
+  ///   envelope (the ~5 stacked duplicates: each re-delivery used
+  ///   to mint a fresh timestamp id and a fresh row).
+  /// Otherwise inserts the row and updates the inbox preview. The
+  /// fallback id is deterministic (`missed-<peer>-<video|voice>`)
+  /// — a timestamp id would mint a new row on every re-delivery.
+  /// [unreadDelta] is 1 from Home (chat not open) and 0 from an
+  /// open ChatScreen.
+  Future<ChatMessage?> recordMissedCall({
+    required String peer,
+    required String label,
+    required String envelopeId,
+    required DateTime time,
+    required bool isVideo,
+    int unreadDelta = 0,
+  }) async {
+    if (peer.isEmpty) return null;
+    if (isRingingIncomingFrom(peer)) return null;
+    if (await hadAnsweredCall(peer, isVideo)) return null;
+    final chatId = 'live-$peer';
+    List<ChatMessage> existing = [];
+    try {
+      existing = await ChatStore.instance.load(chatId);
+    } catch (_) {}
+    if (envelopeId.isNotEmpty &&
+        existing.any((m) => m.id == envelopeId)) {
+      return null;
+    }
+    final now = DateTime.now();
+    if (existing.any(
+      (m) =>
+          m.kind == MessageKind.system &&
+          m.text == label &&
+          now.difference(m.time) < const Duration(seconds: 90),
+    )) {
+      return null;
+    }
+    final row = ChatMessage(
+      id: envelopeId.isNotEmpty
+          ? envelopeId
+          : 'missed-$peer-${isVideo ? 'video' : 'voice'}',
+      chatId: chatId,
+      text: label,
+      isMine: false,
+      time: time,
+      kind: MessageKind.system,
+    );
+    try {
+      await ChatStore.instance.upsert(chatId, row);
+    } catch (_) {}
+    try {
+      if (_myUsername.isNotEmpty) {
+        await LocalDb.instance.updateLastMessage(
+          _myUsername,
+          chatId,
+          text: label,
+          time: time,
+          unreadDelta: unreadDelta,
+          username: peer,
+        );
+      }
+    } catch (_) {}
+    _callHistoryController.add(row);
+    return row;
   }
 
   void toggleMute() {
@@ -572,51 +926,42 @@ class CallService {
     }
   }
 
-  Future<void> _setupPeerConnection() async {
+  /// Start the receiver's front camera for an incoming VIDEO call
+  /// (v1.1.35, bug 3): the self preview shows full-screen while
+  /// the call still rings. Voice calls never call this. Best-
+  /// effort: a camera failure leaves the avatar UI and Receive
+  /// still works (accept re-tries media setup and reports errors).
+  Future<void> startPreAnswerPreview() async {
+    if (!isVideo || status.value != CallStatus.incoming) return;
+    try {
+      await _ensureLocalMedia();
+      if (status.value == CallStatus.incoming && _localStream != null) {
+        preAnswerPreviewNotifier.value = true;
+      }
+    } catch (_) {
+      // Avatar stays; Receive retries.
+    }
+  }
+
+  /// Renderers + getUserMedia, shared by the pre-answer preview
+  /// and the normal call setup. Reuses the existing stream when
+  /// the preview already started it — the camera is acquired once
+  /// per call, and the SAME localRenderer feeds both the
+  /// full-screen pre-answer view and the small PiP after answer
+  /// (no black flash, no renderer re-creation). If the call died
+  /// while the camera was starting (decline / timeout mid-
+  /// getUserMedia), the fresh stream is stopped at once instead
+  /// of leaking a live camera into the idle state.
+  Future<void> _ensureLocalMedia() async {
     if (!renderersReadyNotifier.value) {
       await localRenderer.initialize();
       await remoteRenderer.initialize();
       renderersReadyNotifier.value = true;
     }
-    _pc = await createPeerConnection({'iceServers': _iceServers});
-    _pc!.onIceCandidate = (candidate) {
-      if (candidate.candidate == null) return;
-      _sendSignal({
-        'kind': 'ice',
-        'candidate': candidate.toMap(),
-        'from': _myUsername,
-      });
-    };
-    _pc!.onTrack = (event) {
-      if (event.streams.isNotEmpty) {
-        remoteRenderer.srcObject = event.streams[0];
-      }
-    };
-    _pc!.onConnectionState = (state) {
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        _noAnswerTimer?.cancel();
-        // Connected — the ringback stops now.
-        unawaited(_stopRing());
-        if (status.value == CallStatus.calling ||
-            status.value == CallStatus.incoming) {
-          status.value = CallStatus.connected;
-          _startElapsedTimer();
-        }
-      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        // ICE gave up (STUN/TURN unreachable — the prime suspect
-        // for "answer does not connect" on real phones). Say so
-        // plainly on the ended screen instead of going black.
-        _endLocally('Call failed — check connection');
-      }
-    };
-    // ICE connection-state logging (v1.1.30): the next
-    // connect-then-cut failure is diagnosed from the log — e.g.
-    // stuck at `checking` = no usable candidate pair (TURN
-    // blocked), `disconnected`/`failed` after `connected` = the
-    // network dropped the pair. No behaviour change.
-    _pc!.onIceConnectionState = (state) {
-      print('Buraq: ICE connection state: $state');
-    };
+    if (_localStream != null) {
+      localRenderer.srcObject = _localStream;
+      return;
+    }
     // getUserMedia is the step that fails when the camera/mic
     // permission is denied (video calls especially — no camera, no
     // call). Record WHY it failed so startCall/acceptIncoming can
@@ -647,11 +992,91 @@ class CallService {
           : 'Microphone unavailable — allow microphone permission in Buraq\'s app settings';
       rethrow;
     }
+    if (status.value != CallStatus.incoming &&
+        status.value != CallStatus.calling) {
+      // The call ended while the camera was starting: stop the
+      // fresh stream instead of leaving it live with no call.
+      await _stopLocalMedia();
+      return;
+    }
     localRenderer.srcObject = _localStream;
     // DIAG (v1.1.34): proves the camera track exists at all — a
     // black self-view with hasLocalVideo=false means getUserMedia
     // gave audio only; true + black means the track has no frames.
     print('Buraq: local video track: $hasLocalVideo');
+  }
+
+  /// Stop the local camera/mic stream and clear the self view.
+  /// Idempotent (safe when nothing was ever started). Also clears
+  /// the pre-answer preview flag.
+  Future<void> _stopLocalMedia() async {
+    for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
+      try {
+        await track.stop();
+      } catch (_) {}
+    }
+    try {
+      await _localStream?.dispose();
+    } catch (_) {}
+    _localStream = null;
+    localRenderer.srcObject = null;
+    preAnswerPreviewNotifier.value = false;
+  }
+
+  Future<void> _setupPeerConnection() async {
+    await _ensureLocalMedia();
+    if (_localStream == null) {
+      // The call ended while the camera was starting (decline /
+      // timeout mid-getUserMedia): there is no stream to add
+      // tracks from. The caller (startCall / accept) reports this
+      // as a media failure.
+      throw StateError('Local media unavailable');
+    }
+    _pc = await createPeerConnection({'iceServers': _iceServers});
+    _pc!.onIceCandidate = (candidate) {
+      if (candidate.candidate == null) return;
+      _sendSignal({
+        'kind': 'ice',
+        'candidate': candidate.toMap(),
+        'from': _myUsername,
+      });
+    };
+    _pc!.onTrack = (event) {
+      if (event.streams.isNotEmpty) {
+        remoteRenderer.srcObject = event.streams[0];
+      }
+    };
+    _pc!.onConnectionState = (state) {
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        _noAnswerTimer?.cancel();
+        // Connected — the ringback stops now.
+        unawaited(_stopRing());
+        if (status.value == CallStatus.calling ||
+            status.value == CallStatus.incoming) {
+          // Media flowed: the call was answered AND connected,
+          // so its history row carries the real duration.
+          _wasConnected = true;
+          status.value = CallStatus.connected;
+          _startElapsedTimer();
+        }
+      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        // ICE gave up (STUN/TURN unreachable — the prime suspect
+        // for "answer does not connect" on real phones). Say so
+        // plainly on the ended screen instead of going black.
+        _endLocally('Call failed — check connection');
+      }
+    };
+    // ICE connection-state logging (v1.1.30): the next
+    // connect-then-cut failure is diagnosed from the log — e.g.
+    // stuck at `checking` = no usable candidate pair (TURN
+    // blocked), `disconnected`/`failed` after `connected` = the
+    // network dropped the pair. No behaviour change.
+    _pc!.onIceConnectionState = (state) {
+      print('Buraq: ICE connection state: $state');
+    };
+    // The local stream already exists here: _ensureLocalMedia
+    // acquired it above (or the pre-answer preview did), so the
+    // tracks below are added once — never re-acquired.
     for (final track in _localStream!.getTracks()) {
       final sender = await _pc!.addTrack(track, _localStream!);
       if (track.kind == 'video') {
@@ -726,6 +1151,11 @@ class CallService {
         isVideo = payload['isVideo'] as bool? ?? true;
         _pendingOffer = payload['sdp'] as Map<String, dynamic>?;
         endReason = '';
+        _wasAnswered = false;
+        _wasConnected = false;
+        _iAmCaller = false;
+        _callId = 'in_${from}_${DateTime.now().millisecondsSinceEpoch}';
+        _incomingSince = DateTime.now();
         status.value = CallStatus.incoming;
         incoming.value = true;
         // In-app ringtone, looped until accept/decline/timeout/
@@ -763,6 +1193,12 @@ class CallService {
             _endLocally('No answer');
           }
         });
+        // PRE-ANSWER SELF PREVIEW (v1.1.35): video only — the
+        // receiver's front camera turns on now and shows them
+        // full-screen until they tap Receive. Voice calls never
+        // touch the camera. A camera failure here is swallowed:
+        // the avatar stays and Receive retries media setup.
+        if (isVideo) unawaited(startPreAnswerPreview());
       case 'answer':
         if (status.value != CallStatus.calling) return;
         final sdp = payload['sdp'] as Map<String, dynamic>?;
@@ -777,6 +1213,17 @@ class CallService {
           _remoteDescriptionSet = true;
           await _flushPendingIce();
         } catch (_) {}
+        // The 30 s no-answer timer from startCall must not fire
+        // mid-call (v1.1.35): if the peer took > 28 s to answer,
+        // the old timer killed the call ~2 s after Receive. Re-arm
+        // it as a connecting timeout from the answer, exactly like
+        // the callee side does in _acceptIncomingInner.
+        _noAnswerTimer?.cancel();
+        _noAnswerTimer = Timer(_noAnswerTimeout, () {
+          if (status.value == CallStatus.calling) {
+            _endLocally('Call failed — check connection');
+          }
+        });
       case 'ringing':
         // The callee's phone started ringing (v1.1.34). Only the
         // caller cares: their screen switches from "Calling…" to
@@ -788,10 +1235,18 @@ class CallService {
         break;
       case 'ice':
         final candidate = payload['candidate'] as Map<String, dynamic>?;
-        if (candidate == null || _pc == null) return;
+        if (candidate == null) return;
+        // No peer connection yet (v1.1.35): the caller gathers
+        // candidates the moment it creates the offer — before I
+        // tap Receive and my peer connection exists. The old code
+        // returned here and those early candidates were LOST, so
+        // the call could sit at ICE 'checking' with no usable
+        // pair. Queue them like the not-yet-remote-description
+        // case; _acceptIncomingInner flushes them after the
+        // answer, and _flushPendingIce no-ops while _pc is null.
         // Remote description not set yet: queue it instead of
         // dropping it (addCandidate throws before setRemoteDescription).
-        if (!_remoteDescriptionSet) {
+        if (_pc == null || !_remoteDescriptionSet) {
           _pendingIce.add(candidate);
           return;
         }
@@ -811,6 +1266,17 @@ class CallService {
             status.value == CallStatus.ended) {
           return;
         }
+        // Snapshot BEFORE _cleanup zeroes the timers and the
+        // elapsed time (same reason as hangup()).
+        final remoteWasConnected = _wasConnected;
+        final remoteAnswered = _wasAnswered || remoteWasConnected;
+        final remoteDuration = elapsed.value;
+        final remotePeer = peerUsername;
+        final remoteCallId = _callId;
+        final remoteIAmCaller = _iAmCaller;
+        final remoteVideo = isVideo;
+        final remoteWasIncomingUnanswered =
+            status.value == CallStatus.incoming && !_wasAnswered;
         // Declined while still ringing, never answered: the callee
         // gets a missed-call row. (A hangup after connecting, or
         // after an answer, is not a missed call.)
@@ -818,6 +1284,51 @@ class CallService {
             status.value == CallStatus.calling &&
             !_wasAnswered) {
           _sendMissedCall();
+          // My side (v1.1.35, both-sides history): the callee's
+          // row is the missed one above; mine is 'Outgoing …
+          // • Declined'. Same callId → one row.
+          if (remotePeer.isNotEmpty && remoteCallId.isNotEmpty) {
+            unawaited(
+              _writeCallHistoryRow(
+                peer: remotePeer,
+                callId: remoteCallId,
+                isMine: true,
+                label:
+                    'Outgoing ${remoteVideo ? 'video' : 'voice'} call • Declined',
+              ),
+            );
+          }
+        }
+        // The peer ended it: an answered call gets its duration
+        // row (never 'Missed'); a hang-up while I was still
+        // ringing gets my own local missed row — the caller's
+        // missed-call envelope arriving later dedups against it
+        // in recordMissedCall instead of stacking a second row.
+        if (remoteAnswered && remotePeer.isNotEmpty) {
+          unawaited(_persistAnsweredCall(remotePeer, remoteVideo, remoteDuration));
+          if (remoteWasConnected && remoteCallId.isNotEmpty) {
+            unawaited(
+              _writeCallHistoryRow(
+                peer: remotePeer,
+                callId: remoteCallId,
+                isMine: remoteIAmCaller,
+                label:
+                    '${remoteIAmCaller ? 'Outgoing' : 'Incoming'} ${remoteVideo ? 'video' : 'voice'} call • ${formatCallDuration(remoteDuration)}',
+              ),
+            );
+          }
+        } else if (remoteWasIncomingUnanswered &&
+            remotePeer.isNotEmpty &&
+            remoteCallId.isNotEmpty) {
+          unawaited(
+            _writeCallHistoryRow(
+              peer: remotePeer,
+              callId: remoteCallId,
+              isMine: false,
+              label: 'Missed ${remoteVideo ? 'video' : 'voice'} call',
+              unreadDelta: 1,
+            ),
+          );
         }
         await _cleanup();
         _finishEnded(kind == 'decline' ? 'Declined' : 'Call ended');
@@ -830,6 +1341,68 @@ class CallService {
   }
 
   Future<void> _endLocally(String reason) async {
+    // Snapshot BEFORE _cleanup zeroes the timers and the elapsed
+    // time (same reason as hangup()).
+    final wasConnected = _wasConnected;
+    final answered = _wasAnswered || wasConnected;
+    final duration = elapsed.value;
+    final peer = peerUsername;
+    final callId = _callId;
+    final iAmCaller = _iAmCaller;
+    final video = isVideo;
+    final wasIncomingUnanswered =
+        status.value == CallStatus.incoming && !_wasAnswered;
+    final wasCallingUnanswered =
+        status.value == CallStatus.calling && !_wasAnswered;
+    // Answered call ending here (ICE failure / connecting timeout
+    // after answer): remember it was answered, and write the
+    // duration row when media actually flowed — never 'Missed'.
+    // A no-answer timeout on MY side (still ringing, never
+    // answered): write my own local missed row — the caller's
+    // missed-call envelope arriving later dedups against it.
+    if (answered && peer.isNotEmpty) {
+      unawaited(_persistAnsweredCall(peer, video, duration));
+      if (wasConnected && callId.isNotEmpty) {
+        unawaited(
+          _writeCallHistoryRow(
+            peer: peer,
+            callId: callId,
+            isMine: iAmCaller,
+            label:
+                '${iAmCaller ? 'Outgoing' : 'Incoming'} ${video ? 'video' : 'voice'} call • ${formatCallDuration(duration)}',
+          ),
+        );
+      }
+    } else if (wasIncomingUnanswered &&
+        peer.isNotEmpty &&
+        callId.isNotEmpty) {
+      unawaited(
+        _writeCallHistoryRow(
+          peer: peer,
+          callId: callId,
+          isMine: false,
+          label: 'Missed ${video ? 'video' : 'voice'} call',
+          unreadDelta: 1,
+        ),
+      );
+    } else if (wasCallingUnanswered &&
+        iAmCaller &&
+        peer.isNotEmpty &&
+        callId.isNotEmpty) {
+      // I placed this call and it was never answered (no-answer
+      // timeout / peer offline / ICE failure before answer): my
+      // own side gets 'Outgoing … • No answer'. The callee's
+      // missed row comes from the envelope / server row, never
+      // from here — so the two sides never double each other.
+      unawaited(
+        _writeCallHistoryRow(
+          peer: peer,
+          callId: callId,
+          isMine: true,
+          label: 'Outgoing ${video ? 'video' : 'voice'} call • No answer',
+        ),
+      );
+    }
     await _cleanup();
     _finishEnded(reason);
   }
@@ -851,6 +1424,10 @@ class CallService {
     _autoResetTimer = null;
     _pendingOffer = null;
     _wasAnswered = false;
+    _wasConnected = false;
+    _iAmCaller = false;
+    _callId = '';
+    _incomingSince = null;
     _peerRangViaPush = false;
     peerRinging.value = false;
     incoming.value = false;
@@ -860,16 +1437,7 @@ class CallService {
       await _pc?.close();
     } catch (_) {}
     _pc = null;
-    for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
-      try {
-        await track.stop();
-      } catch (_) {}
-    }
-    try {
-      await _localStream?.dispose();
-    } catch (_) {}
-    _localStream = null;
-    localRenderer.srcObject = null;
+    await _stopLocalMedia();
     remoteRenderer.srcObject = null;
     try {
       await Helper.setSpeakerphoneOn(false);
@@ -878,4 +1446,18 @@ class CallService {
     isSpeakerOn.value = false;
     elapsed.value = Duration.zero;
   }
+}
+
+/// One answered call, for the answered-call registry (bug 2): a
+/// stale server-stored missed row for this peer is suppressed
+/// while this record is fresh (10 min — see [CallService.hadAnsweredCall]).
+class _AnsweredCall {
+  _AnsweredCall({
+    required this.isVideo,
+    required this.endedAt,
+    required this.duration,
+  });
+  final bool isVideo;
+  final DateTime endedAt;
+  final Duration duration;
 }

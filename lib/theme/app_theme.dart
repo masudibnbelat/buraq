@@ -3,25 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// One accent preset. The plan (page 11) requires 8 presets + a custom
-/// seed colour picker + per-chat accent support.
-class AccentPreset {
-  const AccentPreset(this.name, this.color);
-  final String name;
-  final Color color;
-}
-
-const List<AccentPreset> accentPresets = [
-  AccentPreset('Blue', Color(0xFF2C6BED)),
-  AccentPreset('Teal', Color(0xFF00897B)),
-  AccentPreset('Green', Color(0xFF2E9E4F)),
-  AccentPreset('Purple', Color(0xFF7C4DFF)),
-  AccentPreset('Pink', Color(0xFFE91E63)),
-  AccentPreset('Red', Color(0xFFD32F2F)),
-  AccentPreset('Orange', Color(0xFFEF6C00)),
-  AccentPreset('Mono', Color(0xFF616161)),
-];
-
 enum AppThemeMode { system, light, dark, amoled }
 
 class ThemeSettings {
@@ -332,13 +313,10 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
   }
 }
 
-/// Per-chat accent: only the chat header, bubbles and send button use it.
-/// The other side's theme never changes (plan page 11).
-ColorScheme chatScheme(BuildContext context, Color? seed) {
-  if (seed == null) return Theme.of(context).colorScheme;
-  final dark = Theme.of(context).brightness == Brightness.dark;
-  return ColorScheme.fromSeed(
-    seedColor: seed,
-    brightness: dark ? Brightness.dark : Brightness.light,
-  );
-}
+/// Per-chat colour scheme (v1.1.35): there is NO per-chat accent
+/// any more — the feature was removed. Every chat uses the app
+/// theme's default Buraq blue (#2C6BED light / #6191F3 dark).
+/// This helper stays so call sites read one place, and so a
+/// previously saved custom accent can never leak back in.
+ColorScheme chatScheme(BuildContext context) =>
+    Theme.of(context).colorScheme;

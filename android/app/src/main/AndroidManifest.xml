@@ -47,6 +47,19 @@
     </application>
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Gallery panels (v1.1.35, photo_manager): read the phone's
+         photos/videos on Android 13+. On Android 12 and below the
+         photo_manager plugin falls back to READ_EXTERNAL_STORAGE,
+         which is not declared here on purpose — the app targets
+         Android 13+ media permissions only. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- Android 12 and below (incl. the user's realme 7 Pro):
+         READ_MEDIA_* does not exist there, so photo_manager
+         falls back to READ_EXTERNAL_STORAGE, capped at API 32. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- In-app update: install the downloaded APK (sideloaded app).

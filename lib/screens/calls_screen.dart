@@ -45,6 +45,10 @@ class _CallScreenState extends State<CallScreen>
     // otherwise never see change.
     _svc.renderersReadyNotifier.addListener(_onMediaReady);
     _svc.peerRinging.addListener(_onMediaReady);
+    // Pre-answer self preview (v1.1.35): rebuild the moment the
+    // receiver's camera goes live, so the full-screen self view
+    // appears while the call still rings.
+    _svc.preAnswerPreviewNotifier.addListener(_onMediaReady);
     _pulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1600),
@@ -251,6 +255,7 @@ class _CallScreenState extends State<CallScreen>
     _svc.status.removeListener(_onStatus);
     _svc.renderersReadyNotifier.removeListener(_onMediaReady);
     _svc.peerRinging.removeListener(_onMediaReady);
+    _svc.preAnswerPreviewNotifier.removeListener(_onMediaReady);
     super.dispose();
   }
 
@@ -283,6 +288,17 @@ class _CallScreenState extends State<CallScreen>
               case CallStatus.calling:
                 // "Calling…" for an outgoing call, "Connecting…"
                 // once the other side answered and ICE is working.
+                // Callee answered + connecting (v1.1.35): the
+                // normal in-call UI at once (remote full-screen +
+                // self PiP) — the old ringing body showed MY camera
+                // full-screen here, the "flash" in the video.
+                if (_svc.wasAnswered && !_svc.iAmCaller) {
+                  return _connectedBody(
+                    scheme: scheme,
+                    name: name,
+                    connecting: true,
+                  );
+                }
                 return _ringingBody(
                   scheme: scheme,
                   name: name,
@@ -357,8 +373,15 @@ class _CallScreenState extends State<CallScreen>
     // the caller sees themself until the other side answers, not
     // a black screen and not a tiny preview. After connect, the
     // remote video takes full screen and self becomes the PiP.
+    // INCOMING VIDEO (v1.1.35): the same full-screen self view
+    // while it rings — but only once the pre-answer preview is
+    // live (CallService starts the front camera on the offer).
+    // Until then the avatar shows, exactly as before.
     final showSelfFullScreen =
-        !accept && _svc.isVideo && _svc.renderersReady && _svc.hasLocalVideo;
+        _svc.isVideo &&
+        _svc.renderersReady &&
+        _svc.hasLocalVideo &&
+        (!accept || _svc.preAnswerPreviewReady);
     return Container(
       decoration: const BoxDecoration(gradient: _bgGradient),
       child: Stack(
@@ -472,11 +495,24 @@ class _CallScreenState extends State<CallScreen>
     );
   }
 
-  Widget _connectedBody({required ColorScheme scheme, required String name}) {
+  Widget _connectedBody({
+    required ColorScheme scheme,
+    required String name,
+    bool connecting = false,
+  }) {
     final video = _svc.isVideo;
     return Stack(
       children: [
-        // Remote video, or a dark backdrop for voice calls.
+        // Off-black backdrop behind everything: also what shows
+        // while the remote video has no frames yet (connecting).
+        Positioned.fill(
+          child: Container(
+            decoration: const BoxDecoration(gradient: _bgGradient),
+          ),
+        ),
+        // Remote video, or a dark backdrop for voice calls. While
+        // still connecting there is no remote frame yet, so the
+        // backdrop (gradient) shows with the "Connecting…" pill.
         if (video)
           Positioned.fill(
             child: RTCVideoView(
@@ -533,6 +569,10 @@ class _CallScreenState extends State<CallScreen>
                       fontWeight: FontWeight.w600,
                     ),
                   ),
+                if (connecting) ...[
+                  const SizedBox(height: 8),
+                  _statusPill('Connecting…'),
+                ],
                 ValueListenableBuilder<Duration>(
                   valueListenable: _svc.elapsed,
                   builder: (_, d, _) => Text(

@@ -121,7 +121,18 @@ class _DrawingScreenState extends State<DrawingScreen> {
               onPanStart: (d) {
                 setState(() => _current = DrawStroke([d.localPosition], _eraser ? (_darkBg ? Colors.black : Colors.white) : _color, _width, _eraser));
               },
-              onPanUpdate: (d) => setState(() => _current?.points.add(d.localPosition)),
+              onPanUpdate: (d) {
+                // Smooth + fast: only rebuild when the finger
+                // actually moved — raw touch events fire many
+                // near-duplicate points, and a full setState per
+                // one is what made strokes lag and stutter.
+                final current = _current;
+                if (current == null) return;
+                if ((d.localPosition - current.points.last).distance < 2) {
+                  return;
+                }
+                setState(() => current.points.add(d.localPosition));
+              },
               onPanEnd: (_) {
                 if (_current != null) {
                   setState(() { _strokes.add(_current!); _current = null; _redo.clear(); });
@@ -172,13 +183,23 @@ class _DrawingScreenState extends State<DrawingScreen> {
                         ),
                       ),
                     ),
-                    Flexible(
-                      child: FittedBox(
-                        child: FilledButton.icon(
-                            onPressed: _sending ? null : _sendDrawing,
-                            icon: const Icon(Icons.send),
-                            label: Text(_sending ? 'Saving…' : 'Send as image')),
+                    // Send (v1.1.35): one SMALL round button with
+                    // only the send icon — no long text. While
+                    // saving it shows a small spinner instead.
+                    FilledButton(
+                      onPressed: _sending ? null : _sendDrawing,
+                      style: FilledButton.styleFrom(
+                        shape: const CircleBorder(),
+                        padding: const EdgeInsets.all(12),
+                        minimumSize: const Size(44, 44),
                       ),
+                      child: _sending
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.send_rounded, size: 20),
                     ),
                   ],
                 ),
@@ -202,11 +223,33 @@ class _DrawingPainter extends CustomPainter {
         ..color = s.color
         ..strokeWidth = s.width
         ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
         ..style = PaintingStyle.stroke;
-      for (var i = 0; i < s.points.length - 1; i++) {
-        canvas.drawLine(s.points[i], s.points[i + 1], paint);
+      final points = s.points;
+      if (points.isEmpty) continue;
+      if (points.length == 1) {
+        canvas.drawCircle(
+          points.first,
+          s.width / 2,
+          paint..style = PaintingStyle.fill,
+        );
+        continue;
       }
-      if (s.points.length == 1) canvas.drawCircle(s.points.first, s.width / 2, paint..style = PaintingStyle.fill);
+      // SMOOTH strokes (v1.1.35): the old code drew straight
+      // lines between raw touch points, so fast strokes came out
+      // jagged. Now a quadratic-Bézier path runs through the
+      // midpoint of each point pair, curving the stroke instead
+      // of zig-zagging through every raw sample.
+      final path = Path()..moveTo(points.first.dx, points.first.dy);
+      for (var i = 1; i < points.length - 1; i++) {
+        final mid = Offset(
+          (points[i].dx + points[i + 1].dx) / 2,
+          (points[i].dy + points[i + 1].dy) / 2,
+        );
+        path.quadraticBezierTo(points[i].dx, points[i].dy, mid.dx, mid.dy);
+      }
+      path.lineTo(points.last.dx, points.last.dy);
+      canvas.drawPath(path, paint);
     }
   }
 
