@@ -10,6 +10,8 @@ import '../services/app_lock_service.dart';
 import '../services/auth_service.dart';
 import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
+import '../services/group_call_service.dart';
+import '../services/group_meta.dart';
 import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
@@ -25,7 +27,9 @@ import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
+import 'group_call_screen.dart';
 import 'group_create_screen.dart';
+import 'qr_scan_screen.dart';
 import 'share_screen.dart';
 import 'update_screen.dart';
 import 'invite_sheet.dart';
@@ -92,6 +96,16 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    // REJOIN AFTER SWIPE-AWAY (v1.4.13): if the app process died
+    // mid-call (Recents swipe / OS kill), CallService saved the
+    // live call — rejoin the SAME call now (the other side sees at
+    // most a brief interruption, never a hangup) and show the call
+    // screen. Home only mounts when unlocked + logged in, so this
+    // never runs under the lock screen. No-ops when there is no
+    // fresh saved call.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_maybeRejoinCall());
+    });
     _pages = <Widget>[
       ChatListPage(
         onLogout: widget.onLogout,
@@ -105,6 +119,14 @@ class _HomeScreenState extends State<HomeScreen> {
         scrollTopSignal: _settingsScrollSignal,
       ),
     ];
+  }
+
+  Future<void> _maybeRejoinCall() async {
+    final rejoined = await CallService.instance.tryRejoinPersistedCall();
+    if (!mounted || !rejoined) return;
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => const CallScreen()));
   }
 
   @override
@@ -404,6 +426,11 @@ class _ChatListPageState extends State<ChatListPage> {
     // Incoming calls: show the call screen even from inside a chat.
     CallService.instance.ensureListening();
     CallService.instance.incoming.addListener(_onIncomingCall);
+    // Incoming GROUP calls (v1.4.12) + incoming share invites:
+    // both arrive as ValueNotifiers — Home is the screen that is
+    // always mounted while logged in, so it owns the push/banner.
+    GroupCallService.instance.incoming.addListener(_onIncomingGroupCall);
+    ShareService.instance.incomingInvite.addListener(_onShareInvite);
     // In-app update: check GitHub once per launch; when a newer
     // release is out, offer it here. A failed check stays silent.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -483,6 +510,34 @@ class _ChatListPageState extends State<ChatListPage> {
     );
   }
 
+  void _onIncomingGroupCall() {
+    if (!GroupCallService.instance.incoming.value) return;
+    if (!NotificationService.isAppInForeground) return;
+    GroupCallService.instance.incoming.value = false;
+    if (!mounted) return;
+    final svc = GroupCallService.instance;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => GroupCallScreen(
+          groupId: svc.groupId,
+          groupName: svc.groupName,
+          members: svc.knownMembers,
+          isVideo: svc.isVideo,
+        ),
+      ),
+    );
+  }
+
+  /// A share invite arrived over the socket (v1.4.12): the old code
+  /// set ShareService.incomingInvite and NOTHING ever read it, so
+  /// the peer never knew a share was waiting — the host had to
+  /// send the link by hand. Rebuild so the banner below appears.
+  void _onShareInvite() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   void _onIncomingCall() {
     if (!CallService.instance.incoming.value) return;
     // Backgrounded? Do NOT push — there is no foreground Navigator
@@ -510,6 +565,8 @@ class _ChatListPageState extends State<ChatListPage> {
     _callHistorySub?.cancel();
     ChatService.instance.connected.removeListener(_onConnectedChanged);
     CallService.instance.incoming.removeListener(_onIncomingCall);
+    GroupCallService.instance.incoming.removeListener(_onIncomingGroupCall);
+    ShareService.instance.incomingInvite.removeListener(_onShareInvite);
     super.dispose();
   }
 
@@ -517,7 +574,10 @@ class _ChatListPageState extends State<ChatListPage> {
   /// to load at launch get another chance now.
   void _onConnectedChanged() {
     if (!ChatService.instance.connected.value || !mounted) return;
-    unawaited(_refreshProfiles());
+    // Force the photo re-download (v1.4.12): a contact may have
+    // changed their photo while this phone was offline — the normal
+    // 5-minute freshness window would keep showing the old one.
+    unawaited(_refreshProfiles(force: true));
   }
 
   String get _owner => AuthService.instance.username ?? '';
@@ -554,8 +614,16 @@ class _ChatListPageState extends State<ChatListPage> {
   /// source. Groups load in the background below and are merged
   /// in when they arrive.
   Future<void> _reloadFromStore() async {
+    // v1.4.12 — the inbox must NEVER vanish on a network issue.
+    // The old code awaited FriendRequestStore.load() unguarded: if
+    // that threw, the whole reload died and _chats stayed empty, so
+    // the inbox looked "gayeb" until the next successful reload.
+    // The list is built from SQLite below regardless of what fails
+    // up here.
     final store = FriendRequestStore.instance;
-    await store.load();
+    try {
+      await store.load();
+    } catch (_) {}
     final prefs = await SharedPreferences.getInstance();
     final names = <String, String>{};
     for (final k in prefs.getKeys()) {
@@ -735,19 +803,19 @@ class _ChatListPageState extends State<ChatListPage> {
   /// (v1.1.27), so the inbox photo survives going offline.
   /// setState only when something actually changed, so the list
   /// does not rebuild on every refresh.
-  Future<void> _refreshProfiles() async {
+  Future<void> _refreshProfiles({bool force = false}) async {
     // Never run two refreshes at once (launch + socket-connect
     // can fire together): the second call just returns.
     if (_refreshingProfiles) return;
     _refreshingProfiles = true;
     try {
-      await _refreshProfilesInner();
+      await _refreshProfilesInner(force: force);
     } finally {
       _refreshingProfiles = false;
     }
   }
 
-  Future<void> _refreshProfilesInner() async {
+  Future<void> _refreshProfilesInner({bool force = false}) async {
     final usernames = _chats
         .where((c) => !c.isGroup && c.username.isNotEmpty)
         .map((c) => c.username)
@@ -773,7 +841,7 @@ class _ChatListPageState extends State<ChatListPage> {
         }
         // Save the photo itself (no-op when a fresh file already
         // exists; deletes the file when the photo is gone).
-        final path = await AvatarCache.instance.refresh(u, has);
+        final path = await AvatarCache.instance.refresh(u, has, force: force);
         if (path != _avatarPaths[u]) {
           changed = true;
           if (path == null) {
@@ -944,13 +1012,27 @@ class _ChatListPageState extends State<ChatListPage> {
     // arriving while the user was anywhere else in the app was
     // silent. No buzz for the chat currently open.
     if (ChatService.currentOpenChatId != chatId) {
-      unawaited(
-        NotificationService.instance.showMessage(
-          senderName: from,
-          preview: msg.text.isEmpty ? 'New message' : msg.text,
-          chatId: chatId,
-        ),
-      );
+      // Muted group (v1.4.12): no notification for this group.
+      // _onIncoming is sync, so the mute check runs in a
+      // fire-and-forget block — the message save below never waits
+      // on it.
+      unawaited(() async {
+        var muted = false;
+        if (isGroupMsg && msg.groupId != null) {
+          try {
+            muted = (await GroupMeta.load(msg.groupId!)).muted;
+          } catch (_) {}
+        }
+        if (!muted) {
+          unawaited(
+            NotificationService.instance.showMessage(
+              senderName: from,
+              preview: msg.text.isEmpty ? 'New message' : msg.text,
+              chatId: chatId,
+            ),
+          );
+        }
+      }());
     }
 
     // Missed call (stored by the server when the call signal found
@@ -1727,6 +1809,23 @@ class _ChatListPageState extends State<ChatListPage> {
               ),
               const SizedBox(height: 12),
               SlideFadeIn(
+                delay: const Duration(milliseconds: 80),
+                child: _newSheetTile(
+                  ctx,
+                  icon: Icons.qr_code_scanner_rounded,
+                  title: 'Scan QR',
+                  subtitle: 'Scan a Buraq code to find someone',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const QrScanScreen()),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
                 delay: const Duration(milliseconds: 120),
                 child: _newSheetTile(
                   ctx,
@@ -1996,6 +2095,89 @@ class _ChatListPageState extends State<ChatListPage> {
                 ),
               ),
             SizedBox(height: Responsive.hPct(context, 0.008)),
+            // Current 1-1 call banner (v1.4.12): live elapsed time +
+            // tap to return to the call. Leaving the app no longer
+            // ends the call, so this is how the user gets back to it.
+            ValueListenableBuilder<CallStatus>(
+              valueListenable: CallService.instance.status,
+              builder: (context, status, _) {
+                if (status != CallStatus.calling &&
+                    status != CallStatus.connected) {
+                  return const SizedBox.shrink();
+                }
+                return ValueListenableBuilder<Duration>(
+                  valueListenable: CallService.instance.elapsed,
+                  builder: (context, elapsed, _) => CurrentCallBanner(
+                    peerName: CallService.instance.peerDisplayName.isNotEmpty
+                        ? CallService.instance.peerDisplayName
+                        : CallService.instance.peerUsername,
+                    elapsed: elapsed,
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const CallScreen()),
+                    ),
+                  ),
+                );
+              },
+            ),
+            // Incoming share invite banner (v1.4.12): the peer's
+            // share used to be invisible — the invite notifier was
+            // never read anywhere. Join opens the share screen in
+            // Join mode; Dismiss clears it.
+            ValueListenableBuilder<ShareInvite?>(
+              valueListenable: ShareService.instance.incomingInvite,
+              builder: (context, invite, _) {
+                if (invite == null) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                  child: Card(
+                    child: ListTile(
+                      leading: Icon(
+                        invite.kind == ShareKind.camera
+                            ? Icons.videocam_rounded
+                            : Icons.desktop_windows_rounded,
+                        color: scheme.primary,
+                      ),
+                      title: Text(
+                        '@${invite.hostUsername} is sharing '
+                        '${invite.kind == ShareKind.camera ? 'their camera' : 'their screen'}',
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextButton(
+                            onPressed: () {
+                              ShareService.instance.incomingInvite.value = null;
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => ShareScreen(
+                                    chatName: invite.hostUsername,
+                                    kind: invite.kind,
+                                    peerUsername: invite.hostUsername,
+                                    roomId: invite.roomId,
+                                    hostUsername: invite.hostUsername,
+                                    initialJoin: true,
+                                  ),
+                                ),
+                              );
+                            },
+                            child: const Text('Join'),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded, size: 20),
+                            tooltip: 'Dismiss',
+                            onPressed: () {
+                              ShareService.instance.incomingInvite.value = null;
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
             Expanded(
               child: AnimatedSwitcher(
                 duration: const Duration(milliseconds: 250),

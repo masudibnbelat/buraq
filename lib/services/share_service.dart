@@ -101,17 +101,40 @@ class ShareService {
       'username': 'openrelayproject',
       'credential': 'openrelayproject',
     },
+    // TCP TURN (v1.4.12): mobile carriers often block TURN UDP, so
+    // a UDP-only share connected on Wi-Fi and never on mobile data
+    // — the same fix CallService got in v1.1.30, which share never
+    // received. TCP on 80/443 looks like ordinary web traffic.
+    {
+      'urls': 'turn:openrelay.metered.ca:80?transport=tcp',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
+    {
+      'urls': 'turn:openrelay.metered.ca:443?transport=tcp',
+      'username': 'openrelayproject',
+      'credential': 'openrelayproject',
+    },
   ];
 
-  /// Link format the viewer pastes back into the app. `buraq://`
-  /// is our own scheme (no web page exists for it); the app parses
-  /// it, it is never opened in a browser.
+  /// Link format (v1.4.13): a plain https link to the server's
+  /// browser viewer page — paste it into ANY browser (Chrome on a
+  /// phone or desktop) and it plays the live share, no Buraq app
+  /// needed. The old `buraq://share/…` link only worked inside the
+  /// app. The 8-char password in the URL is the only credential.
   static String shareLink(String roomId, String password) =>
-      'buraq://share/$roomId?pwd=$password';
+      '${ApiConfig.baseUrl}/share/$roomId?p=$password';
 
   /// Parses a pasted link. Returns (roomId, password), or null when
-  /// the text is not a share link.
+  /// the text is not a share link. Accepts BOTH formats: the new
+  /// https browser link and the old `buraq://share/…` link (old
+  /// links already sent in chats must keep working). The link may
+  /// be embedded in a longer message — firstMatch, not anchored.
   static (String, String)? parseShareLink(String text) {
+    final web = RegExp(
+      r'/share/([A-Za-z0-9\-_]+)[^ \n]*?[?&]p(?:wd)?=([A-Za-z0-9]+)',
+    ).firstMatch(text);
+    if (web != null) return (web.group(1)!, web.group(2)!);
     final m = RegExp(
       r'buraq://share/([A-Za-z0-9\-_]+)\?pwd=([A-Za-z0-9]+)',
     ).firstMatch(text.trim());
@@ -144,6 +167,66 @@ class ShareService {
   StreamSubscription<Map<String, dynamic>>? _signalSub;
   Timer? _elapsedTimer;
   bool _renderersReady = false;
+
+  /// v1.4.12 — why the viewer "connected" but saw NOTHING:
+  /// * ICE candidates arriving before the remote description was
+  ///   set were added straight away, threw, and were swallowed by
+  ///   `catch (_) {}` — the relay candidates that would have
+  ///   connected the share (especially on mobile data) were lost.
+  ///   They are queued now and flushed after setRemoteDescription,
+  ///   exactly like CallService's _pendingIce (v1.1.35).
+  /// * An offer arriving before the viewer's PeerConnection existed
+  ///   was dropped with a bare `return` — no retry, black screen.
+  ///   It is stored as [_pendingOffer] and processed once the PC
+  ///   is ready.
+  /// * Nothing ever told the viewer the video was not coming: the
+  ///   screen said LIVE over a black box. [_remoteTrackTimer] fires
+  ///   after 25 s with no remote track and surfaces a real error.
+  final List<Map<String, dynamic>> _pendingIce = [];
+  bool _remoteDescriptionSet = false;
+  Map<String, dynamic>? _pendingOffer;
+  Timer? _remoteTrackTimer;
+  bool _remoteTrackSeen = false;
+
+  Future<void> _flushPendingIce() async {
+    if (_pc == null || _pendingIce.isEmpty) return;
+    final queued = List<Map<String, dynamic>>.of(_pendingIce);
+    _pendingIce.clear();
+    for (final c in queued) {
+      try {
+        await _pc!.addCandidate(
+          RTCIceCandidate(
+            c['candidate'] as String?,
+            c['sdpMid'] as String?,
+            c['sdpMLineIndex'] as int?,
+          ),
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _flushPendingOffer() async {
+    final offer = _pendingOffer;
+    if (offer == null || _pc == null) return;
+    _pendingOffer = null;
+    await _handleOffer(offer);
+  }
+
+  /// Viewer-side watchdog: joining "succeeds" (server session +
+  /// signal) but no video track ever arrives = a black LIVE box.
+  /// After 25 s, say so plainly instead of leaving the black box.
+  void _armRemoteTrackWatchdog() {
+    _remoteTrackTimer?.cancel();
+    _remoteTrackSeen = false;
+    _remoteTrackTimer = Timer(const Duration(seconds: 25), () async {
+      if (_remoteTrackSeen || state.value != ShareState.live) return;
+      lastError =
+          'Connected, but no video arrived. The sharer may have stopped, '
+          'or the connection is blocked — try again on Wi-Fi.';
+      await stopShare();
+      state.value = ShareState.error;
+    });
+  }
 
   /// True once both video renderers are initialised. ShareScreen
   /// only builds an RTCVideoView when this is true — showing one
@@ -321,6 +404,9 @@ class ShareService {
       });
       state.value = ShareState.live;
       _startElapsedTimer();
+      // No video in 25 s = a real error, not a black LIVE box.
+      _armRemoteTrackWatchdog();
+      unawaited(_flushPendingOffer());
       return true;
     } catch (e) {
       lastError = e is ShareException ? e.message : e.toString();
@@ -437,7 +523,11 @@ class ShareService {
     // same connection instead of capturing a second stream.
     if (_pc != null) return;
     await _ensureRenderers();
-    _pc = await createPeerConnection({'iceServers': _iceServers});
+    _pc = await createPeerConnection({
+      'iceServers': _iceServers,
+      'iceTransportPolicy': 'all',
+      'sdpSemantics': 'unified-plan',
+    });
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null) return;
       _sendSignal({
@@ -449,6 +539,11 @@ class ShareService {
     };
     _pc!.onTrack = (event) {
       if (event.streams.isNotEmpty) {
+        // The remote track actually arrived — the viewer genuinely
+        // sees the screen/camera now. Attach it to the (already
+        // initialised) remote renderer.
+        _remoteTrackSeen = true;
+        _remoteTrackTimer?.cancel();
         remoteRenderer.srcObject = event.streams[0];
       }
     };
@@ -463,9 +558,17 @@ class ShareService {
     };
     if (host) {
       await _captureLocal();
+      // Capture BEFORE adding tracks (v1.4.12): the old order could
+      // build the PC with no live track when the capture was still
+      // starting — the viewer then got an offer with no video.
+      if (_localStream == null) {
+        throw ShareException('Could not capture the screen/camera.');
+      }
       for (final track in _localStream!.getTracks()) {
         await _pc!.addTrack(track, _localStream!);
       }
+    } else {
+      unawaited(_flushPendingOffer());
     }
   }
 
@@ -492,20 +595,15 @@ class ShareService {
       case 'share-offer':
         if (_roleIsHost || roomId != session?.roomId) return;
         final sdp = payload['sdp'] as Map<String, dynamic>?;
-        if (sdp == null || _pc == null) return;
-        try {
-          await _pc!.setRemoteDescription(
-            RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
-          );
-          final answer = await _pc!.createAnswer();
-          await _pc!.setLocalDescription(answer);
-          _sendSignal({
-            'kind': 'share-answer',
-            'room_id': roomId,
-            'sdp': answer.toMap(),
-            'from': _myUsername,
-          });
-        } catch (_) {}
+        if (sdp == null) return;
+        // No PeerConnection yet (offer beat the join setup): STORE
+        // it instead of dropping it — the viewer would otherwise
+        // sit on a black screen with no retry (v1.4.12).
+        if (_pc == null) {
+          _pendingOffer = sdp;
+          return;
+        }
+        await _handleOffer(sdp);
       case 'share-answer':
         if (!_roleIsHost || roomId != session?.roomId) return;
         final sdp = payload['sdp'] as Map<String, dynamic>?;
@@ -514,11 +612,21 @@ class ShareService {
           await _pc!.setRemoteDescription(
             RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
           );
+          _remoteDescriptionSet = true;
+          await _flushPendingIce();
         } catch (_) {}
       case 'share-ice':
         if (roomId != session?.roomId) return;
         final candidate = payload['candidate'] as Map<String, dynamic>?;
-        if (candidate == null || _pc == null) return;
+        if (candidate == null) return;
+        // Before the remote description exists addCandidate throws
+        // and the candidate is lost — queue it (v1.4.12). This was
+        // the main "viewer sees nothing" cause on mobile data,
+        // where the TURN relay candidate arrives first.
+        if (_pc == null || !_remoteDescriptionSet) {
+          _pendingIce.add(candidate);
+          return;
+        }
         try {
           await _pc!.addCandidate(
             RTCIceCandidate(
@@ -530,6 +638,17 @@ class ShareService {
         } catch (_) {}
       case 'share-bye':
         if (roomId != session?.roomId) return;
+        // A BROWSER viewer closed their tab (v1.4.13, viewer_kind
+        // "web", sent by the server when the /share/ws socket
+        // closes): free the PeerConnection so the NEXT viewer can
+        // join, but do NOT revoke the session and do NOT end the
+        // share — the link stays live until the host presses Stop.
+        // An app viewer leaving still ends the share (old rule
+        // below).
+        if (payload['viewer_kind'] == 'web') {
+          if (_roleIsHost) await _resetViewerConnection();
+          return;
+        }
         // Either side ending ends the share for both. If I am the
         // host, the link must die too — revoke it server-side.
         if (_roleIsHost) {
@@ -540,6 +659,56 @@ class ShareService {
         session = null;
         incomingInvite.value = null;
     }
+  }
+
+  /// Viewer side of an offer: set the remote description, flush
+  /// any ICE queued while it was missing, then answer. Errors are
+  /// surfaced (lastError + error state) instead of swallowed — the
+  /// old `catch (_) {}` left the viewer on a black LIVE box.
+  Future<void> _handleOffer(Map<String, dynamic> sdp) async {
+    if (_pc == null) {
+      _pendingOffer = sdp;
+      return;
+    }
+    try {
+      await _pc!.setRemoteDescription(
+        RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
+      );
+      _remoteDescriptionSet = true;
+      await _flushPendingIce();
+      final answer = await _pc!.createAnswer();
+      await _pc!.setLocalDescription(answer);
+      _sendSignal({
+        'kind': 'share-answer',
+        'room_id': session?.roomId ?? '',
+        'sdp': answer.toMap(),
+        'from': _myUsername,
+      });
+    } catch (e) {
+      lastError = 'Could not join the share ($e). Try again.';
+      await stopShare();
+      // stopShare sets state=ended — put the error back after it.
+      state.value = ShareState.error;
+    }
+  }
+
+  /// Free ONLY the viewer PeerConnection after a browser viewer
+  /// leaves (v1.4.13). The local capture, the live state, the
+  /// session and the elapsed timer all stay: the next viewer
+  /// (browser or app) re-joins the same live share and the host
+  /// offers again on their share-join. Never call _cleanup here —
+  /// that stops the capture and ends the share.
+  Future<void> _resetViewerConnection() async {
+    try {
+      await _pc?.close();
+    } catch (_) {}
+    _pc = null;
+    _pendingIce.clear();
+    _remoteDescriptionSet = false;
+    _pendingOffer = null;
+    _remoteTrackSeen = false;
+    _remoteTrackTimer?.cancel();
+    peerUsername = '';
   }
 
   Future<void> _revokeSession() async {
@@ -565,6 +734,11 @@ class ShareService {
 
   Future<void> _cleanup() async {
     _elapsedTimer?.cancel();
+    _remoteTrackTimer?.cancel();
+    _pendingIce.clear();
+    _remoteDescriptionSet = false;
+    _pendingOffer = null;
+    _remoteTrackSeen = false;
     try {
       await _pc?.close();
     } catch (_) {}

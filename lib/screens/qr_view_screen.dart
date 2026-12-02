@@ -15,10 +15,9 @@ import 'package:share_plus/share_plus.dart';
 ///     the username — the app must still confirm the account with
 ///     GET /users/:username/profile before opening the chat.
 ///
-/// There is NO QR scanner in the app yet — when one is added, it
-/// must call this, then `ApiClient().getProfile(username)` (404 =
-/// no such user, do not open a chat), then open
-/// `ProfileScreen(username: username)`.
+/// The QR scanner (v1.4.12, QrScanScreen) calls this, then
+/// `ApiClient().userExists(username)` (false = no such user, do not
+/// open a chat), then opens `ProfileScreen(username: username)`.
 String? parseBuraqUserLink(String scanned) {
   final text = scanned.trim();
   const scheme = 'buraq://user/';

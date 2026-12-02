@@ -168,8 +168,7 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
         final prefs = await SharedPreferences.getInstance();
         final from = data['from'] as String? ?? '';
         final at = prefs.getInt('last_call_push_$from');
-        if (at != null &&
-            DateTime.now().millisecondsSinceEpoch - at < 25000) {
+        if (at != null && DateTime.now().millisecondsSinceEpoch - at < 25000) {
           premature = true;
         }
       } catch (_) {}
@@ -476,6 +475,17 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       }
     }
     if (!_loggedIn || !AppLockService.instance.enabled) return;
+    // v1.4.12: NEVER lock over a live call. Locking rebuilds the
+    // app home to the lock screen, which drops the CallScreen route
+    // — the user came back to a lock screen and a dead call. A call
+    // in progress defers the lock until the call ends (the next
+    // backgrounding after that locks as normal).
+    final callStatus = CallService.instance.status.value;
+    if (callStatus == CallStatus.calling ||
+        callStatus == CallStatus.connected ||
+        callStatus == CallStatus.incoming) {
+      return;
+    }
     final delay = AppLockService.instance.lockDelaySeconds;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {

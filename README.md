@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.7-blue" alt="version 1.4.7">
+  <img src="https://img.shields.io/badge/version-1.4.11-blue" alt="version 1.4.11">
   <img src="https://img.shields.io/badge/flutter-3.50-02569B" alt="Flutter 3.50">
   <img src="https://img.shields.io/badge/android-minSdk%2026-3DDC84" alt="Android minSdk 26">
   <img src="https://img.shields.io/badge/free-forever-brightgreen" alt="Free forever">

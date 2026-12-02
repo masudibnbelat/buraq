@@ -1,13 +1,27 @@
+// Location: lib/screens/group_create_screen.dart
 import 'package:flutter/material.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/friend_requests.dart';
+import '../services/group_meta.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 
-/// Create a group: a name + optional members (by username).
+/// Create a group: a name + optional members.
 /// 0 members is allowed (a group of just me), 1 member is allowed,
-/// and so is any number after that — every member is checked live
-/// against the server before being added.
+/// and so is any number after that.
+///
+/// v1.4.12 — the "+" button "didn't work": it called
+/// [_addMember], which does a live `userExists` check against the
+/// server. On a waking/slow server (or offline) that call hung or
+/// failed with no clear message, so tapping + looked dead — and
+/// there was no friend list at all, only a bare username field.
+/// Now the screen shows a real friend list (accepted contacts, with
+/// search + multi-select checkboxes) so adding members works
+/// offline from the local list, and the username field is only a
+/// fallback for people who are not friends yet. [_addMember] also
+/// catches ALL errors now (it used to catch only ApiException, so a
+/// timeout left the button spinning with no message).
 class GroupCreateScreen extends StatefulWidget {
   const GroupCreateScreen({super.key});
 
@@ -18,17 +32,46 @@ class GroupCreateScreen extends StatefulWidget {
 class _GroupCreateScreenState extends State<GroupCreateScreen> {
   final _nameCtrl = TextEditingController();
   final _memberCtrl = TextEditingController();
+  final _searchCtrl = TextEditingController();
   final _members = <String>[];
+  List<String> _friends = [];
   bool _checking = false;
   bool _creating = false;
 
   String get _me => AuthService.instance.username ?? '';
 
   @override
+  void initState() {
+    super.initState();
+    _loadFriends();
+  }
+
+  Future<void> _loadFriends() async {
+    await FriendRequestStore.instance.load();
+    if (!mounted) return;
+    setState(() {
+      _friends =
+          FriendRequestStore.instance.accepted.where((u) => u != _me).toList()
+            ..sort();
+    });
+  }
+
+  @override
   void dispose() {
     _nameCtrl.dispose();
     _memberCtrl.dispose();
+    _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _toggleFriend(String username, bool selected) {
+    setState(() {
+      if (selected) {
+        if (!_members.contains(username)) _members.add(username);
+      } else {
+        _members.remove(username);
+      }
+    });
   }
 
   Future<void> _addMember() async {
@@ -44,12 +87,19 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
     }
     setState(() => _checking = true);
     bool exists = false;
+    String? error;
     try {
       exists = await ApiClient().userExists(username);
-    } on ApiException catch (e) {
-      if (mounted) showInfoSnack(context, e.message);
+    } catch (e) {
+      // Was: only ApiException was caught, so a timeout / socket
+      // error fell through and the + button looked dead.
+      error = e is ApiException ? e.message : 'Could not reach the server.';
     } finally {
       if (mounted) setState(() => _checking = false);
+    }
+    if (error != null) {
+      if (mounted) showInfoSnack(context, error);
+      return;
     }
     if (!exists) {
       if (mounted) showInfoSnack(context, 'No user named @$username.');
@@ -72,10 +122,22 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
     setState(() => _creating = true);
     try {
       final group = await ApiClient().createGroup(token, name, _members);
+      // The creator is the admin (server lists the creator first
+      // in members) — record it locally so Group Info shows the
+      // role and admin actions at once.
+      final groupId = group['group_id'] as String?;
+      if (groupId != null && groupId.isNotEmpty && _me.isNotEmpty) {
+        final meta = await GroupMeta.load(groupId);
+        await meta.setAdmins([_me]);
+      }
       if (!mounted) return;
       Navigator.pop(context, group);
     } on ApiException catch (e) {
       if (mounted) showInfoSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not create the group. Try again.');
+      }
     } finally {
       if (mounted) setState(() => _creating = false);
     }
@@ -85,9 +147,11 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final pad = Responsive.horizontalPadding(context);
-    // Live group avatar: the first letter of the typed name, or a
-    // group icon while the name is empty.
     final name = _nameCtrl.text.trim();
+    final q = _searchCtrl.text.trim().toLowerCase();
+    final shownFriends = _friends
+        .where((u) => q.isEmpty || u.toLowerCase().contains(q))
+        .toList();
     return Scaffold(
       appBar: AppBar(title: const Text('New group')),
       body: ResponsiveCenter(
@@ -96,8 +160,6 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
         child: ListView(
           padding: EdgeInsets.all(pad),
           children: [
-            // Hero avatar (v1.4.5): big blue tile with the live
-            // first letter of the group name.
             SlideFadeIn(
               delay: Duration.zero,
               child: Center(
@@ -177,6 +239,7 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.add_rounded),
+                    tooltip: 'Add member',
                     onPressed: _checking ? null : _addMember,
                   ),
                 ],
@@ -196,7 +259,6 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
-                // Each new chip pops in as it mounts (v1.4.5).
                 children: _members
                     .map(
                       (m) => SlideFadeIn(
@@ -210,6 +272,56 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
                     )
                     .toList(),
               ),
+            SizedBox(height: Responsive.hPct(context, 0.02)),
+            // Friend list (v1.4.12): real friends with search +
+            // multi-select checkboxes — the username field above is
+            // only for people who are not friends yet.
+            Text(
+              'Friends',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: scheme.primary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _searchCtrl,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                labelText: 'Search friends',
+                prefixIcon: const Icon(Icons.search_rounded),
+                filled: true,
+                fillColor: scheme.surfaceContainerHigh,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  borderSide: BorderSide.none,
+                ),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+            if (_friends.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text('No friends yet — add someone by username above.'),
+              )
+            else if (shownFriends.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text('No friends match.'),
+              )
+            else
+              for (final u in shownFriends)
+                CheckboxListTile(
+                  value: _members.contains(u),
+                  onChanged: (v) => _toggleFriend(u, v == true),
+                  title: Text('@$u'),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                ),
             SizedBox(height: Responsive.hPct(context, 0.03)),
             SlideFadeIn(
               delay: const Duration(milliseconds: 240),

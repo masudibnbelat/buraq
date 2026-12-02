@@ -7,6 +7,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
+            android:supportsPictureInPicture="true"
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
@@ -31,6 +32,15 @@
             android:name=".MediaProjectionService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+        <!-- Ongoing call (v1.4.12): a foreground service of type
+             phoneCall keeps the WebRTC audio alive when the user
+             leaves the app — without it Android cut the call on
+             backgrounding. Started/stopped from Dart via the
+             "burak/call" channel in MainActivity. -->
+        <service
+            android:name=".CallForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall" />
         <!-- In-app update: shares the downloaded APK (in the app
              cache dir) with the system installer. See
              res/xml/filepaths.xml and MainActivity's "burak/install"

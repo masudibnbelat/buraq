@@ -47,10 +47,30 @@ class _UserAvatarState extends State<UserAvatar> {
   @override
   void didUpdateWidget(UserAvatar old) {
     super.didUpdateWidget(old);
-    // A different photo URL gets a fresh load attempt.
-    if (old.imageUrl != widget.imageUrl) _imageFailed = false;
-    // A different saved file gets a fresh load attempt.
-    if (old.imageFile?.path != widget.imageFile?.path) _fileFailed = false;
+    // A different photo URL gets a fresh load attempt — and the OLD
+    // image is evicted from Flutter's image cache, otherwise the
+    // cache (keyed by URL) keeps painting the old photo even though
+    // the URL's cache-busting query changed (v1.4.12).
+    if (old.imageUrl != widget.imageUrl) {
+      _imageFailed = false;
+      if (old.imageUrl != null) {
+        try {
+          NetworkImage(old.imageUrl!).evict();
+        } catch (_) {}
+      }
+    }
+    // A different saved file gets a fresh load attempt, with the
+    // old file evicted too (v1.4.12: AvatarCache now writes a new
+    // filename per download, so this also fires on every photo
+    // change instead of silently keeping the stale file image).
+    if (old.imageFile?.path != widget.imageFile?.path) {
+      _fileFailed = false;
+      if (old.imageFile != null) {
+        try {
+          FileImage(old.imageFile!).evict();
+        } catch (_) {}
+      }
+    }
   }
 
   @override
@@ -182,6 +202,80 @@ class SectionTitle extends StatelessWidget {
         style: TextStyle(
           color: Theme.of(context).colorScheme.primary,
           fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+  }
+}
+
+/// Persistent "current call" banner (v1.4.12): while a call is
+/// active (calling / ringing / connected), Home and the inbox show
+/// this green pill — peer name + live elapsed time — so the user
+/// always sees the call is ongoing. Tapping it returns to the live
+/// call screen; the call itself is never ended by leaving it.
+class CurrentCallBanner extends StatelessWidget {
+  const CurrentCallBanner({
+    super.key,
+    required this.peerName,
+    required this.elapsed,
+    required this.onTap,
+  });
+  final String peerName;
+  final Duration elapsed;
+  final VoidCallback onTap;
+
+  String _format(Duration d) {
+    final m = d.inMinutes.toString().padLeft(2, '0');
+    final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1B7A3D),
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Row(
+            children: [
+              const Icon(Icons.call_rounded, color: Colors.white, size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'On call with $peerName',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 14,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              Text(
+                _format(elapsed),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 14,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+              const SizedBox(width: 6),
+              const Icon(
+                Icons.keyboard_arrow_up_rounded,
+                color: Colors.white,
+                size: 20,
+              ),
+            ],
+          ),
         ),
       ),
     );

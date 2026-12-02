@@ -669,19 +669,63 @@ class ChatService {
   /// Call signaling (Phase 3): SDP offer/answer, ICE candidates,
   /// hangup/decline. Live-only relay — the server never stores it,
   /// and drops it silently when the peer is offline.
+  /// Send a call/share signal. v1.4.12 — the old version dropped
+  /// the frame SILENTLY when the socket was down at that exact
+  /// moment (mobile data, network switch, Render asleep): the
+  /// caller kept ringing, the callee never got the offer, the
+  /// answerer sent an answer into the void and the call never
+  /// connected. The server ALSO only stores `offer` frames for an
+  /// offline peer — an `answer`/`ice` to a dead socket is dropped
+  /// server-side with no trace. So: when the socket is down, open
+  /// a fresh one and retry the frame once (up to ~4 s). A signal
+  /// that still cannot be sent is a real failure the caller
+  /// reports, not a silent drop.
   void sendSignal({
     required String toUsername,
     required Map<String, dynamic> payload,
   }) {
-    if (_channel == null || !connected.value) return;
-    try {
-      _channel!.sink.add(
-        jsonEncode({'type': 'signal', 'to': toUsername, 'payload': payload}),
-      );
-    } catch (_) {
-      // Socket died mid-write — the call/share signal is lost, but
-      // the reconnect (not a crash) is what matters here.
+    unawaited(_sendSignalWithRetry(toUsername, payload));
+  }
+
+  Future<void> _sendSignalWithRetry(
+    String toUsername,
+    Map<String, dynamic> payload,
+  ) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (_channel != null && connected.value) {
+        try {
+          _channel!.sink.add(
+            jsonEncode({
+              'type': 'signal',
+              'to': toUsername,
+              'payload': payload,
+            }),
+          );
+          return;
+        } catch (_) {
+          // Socket died mid-write — fall through to reconnect.
+        }
+      }
+      reconnectIfNeeded();
+      // Wait for the fresh socket (ready-gated `connected`) before
+      // the one retry — a blind immediate resend would hit the
+      // same dead socket.
+      final deadline = DateTime.now().add(const Duration(seconds: 4));
+      while (DateTime.now().isBefore(deadline)) {
+        if (_channel != null && connected.value) break;
+        if (_manualDisconnect || _token == null) return;
+        await Future.delayed(const Duration(milliseconds: 250));
+      }
     }
+  }
+
+  /// Re-open the socket (if needed) and flush the offline outbox.
+  /// Called when the user taps a stuck Pending message: the old
+  /// code had no manual retry at all — a message whose flush was
+  /// missed (socket half-open, ack lost) sat Pending forever.
+  void retryPending() {
+    reconnectIfNeeded();
+    unawaited(flushOutbox());
   }
 
   void _onFrame(dynamic event) {

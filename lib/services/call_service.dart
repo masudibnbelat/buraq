@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -64,7 +65,17 @@ enum AudioOutput { earpiece, speaker, bluetooth }
 /// An answered call writes 'Incoming/Outgoing video|voice call •
 /// mm:ss' instead — never 'Missed'.
 class CallService {
-  CallService._();
+  CallService._() {
+    // PiP state comes back from MainActivity (onPictureInPicture-
+    // ModeChanged) over the "burak/pip" channel — CallScreen
+    // listens to this and renders the video-only PiP layout.
+    _pipChannel.setMethodCallHandler((call) async {
+      if (call.method == 'pipChanged') {
+        isInPip.value = call.arguments as bool? ?? false;
+      }
+      return null;
+    });
+  }
   static final CallService instance = CallService._();
 
   static const _stun = 'stun:stun.l.google.com:19302';
@@ -141,6 +152,24 @@ class CallService {
   final ValueNotifier<bool> isVideoOn = ValueNotifier(true);
 
   final ValueNotifier<Duration> elapsed = ValueNotifier(Duration.zero);
+
+  /// True while the activity is in Android picture-in-picture
+  /// (v1.4.13). Set from MainActivity over the "burak/pip" channel;
+  /// CallScreen renders a video-only layout while this is true.
+  final ValueNotifier<bool> isInPip = ValueNotifier(false);
+
+  static const _pipChannel = MethodChannel('burak/pip');
+
+  /// Persisted active call (v1.4.13, swipe-away survival): the
+  /// peer / call id / kind / who called, written on start, answer
+  /// and connect, cleared on every real end. If Android kills the
+  /// app process while a call is live, the next launch reads this
+  /// and rejoins the SAME call (see tryRejoinPersistedCall) instead
+  /// of the other side getting a hangup. `savedAtMs` is refreshed
+  /// on every save, so the rejoin window runs from the last time
+  /// the call was known alive, not from when the call started.
+  static const _persistedCallKey = 'active_call_v1';
+  static const _rejoinWindow = Duration(seconds: 120);
 
   final RTCVideoRenderer localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
@@ -295,6 +324,12 @@ class CallService {
   /// Reset in startCall and in _resetState/_cleanup.
   bool _peerRangViaPush = false;
 
+  /// True once the user picked an audio route by hand in this
+  /// call (audio sheet / speaker toggle, v1.4.11): the
+  /// connect-time default below must not undo their choice.
+  /// Reset in startCall and in _resetState.
+  bool _routeManuallySet = false;
+
   /// True once the callee's phone started ringing (v1.1.34
   /// 'ringing' signal): CallScreen shows "Ringing…" instead of
   /// "Calling…" so the caller can see the call actually went
@@ -351,23 +386,35 @@ class CallService {
   /// silent catch is why a missing/failed ringtone could never be
   /// diagnosed. A silent call is still better than a crashed one.
   ///
-  /// [viaCallRoute]: the outgoing ringback follows the call's audio
-  /// route (v1.4.5) — speaker for video, earpiece for voice. The
-  /// default media usage is routed to the earpiece once WebRTC
-  /// switches the phone to communication mode, which is why the
-  /// caller heard no ringback at all. The incoming ringtone always
-  /// plays loud on the speaker instead.
-  Future<void> _playRing(String asset, {bool viaCallRoute = false}) async {
+  /// Both sounds ALWAYS play loud on the speaker (v1.4.11).
+  /// The old code routed the outgoing ringback through the call's
+  /// audio route — earpiece for a voice call — but while the phone
+  /// rings the user holds it in front of them, not at their ear,
+  /// so a voice-call ringback through the earpiece was inaudible
+  /// (and the old ringback.wav was quiet too: peak 28% of full
+  /// scale). For video calls the audioplayers speaker flag alone
+  /// never moved the route while WebRTC owns MODE_IN_COMMUNICATION
+  /// after getUserMedia, so the caller heard nothing there either.
+  /// The route is therefore forced through flutter_webrtc's own
+  /// Helper.setSpeakerphoneOn(true) — the same call that already
+  /// works for the in-call speaker — before playing, and the
+  /// AudioContext still asks for the speaker as well. The in-call
+  /// route (earpiece for voice, speaker for video) is applied when
+  /// the call connects instead (_applyCallRoute).
+  Future<void> _playRing(String asset) async {
     try {
       await _ringPlayer.stop();
       await _ringPlayer.setVolume(1.0);
       await _ringPlayer.setReleaseMode(ReleaseMode.loop);
+      try {
+        await Helper.setSpeakerphoneOn(true);
+      } catch (_) {}
       await _ringPlayer.setAudioContext(
         AudioContext(
           android: AudioContextAndroid(
             usageType: AndroidUsageType.voiceCommunicationSignalling,
             contentType: AndroidContentType.sonification,
-            isSpeakerphoneOn: viaCallRoute ? isVideo : true,
+            isSpeakerphoneOn: true,
             audioFocus: AndroidAudioFocus.gainTransient,
           ),
         ),
@@ -426,9 +473,12 @@ class CallService {
     _callId = 'out_${peerUsername}_${DateTime.now().millisecondsSinceEpoch}';
     _incomingSince = null;
     _peerRangViaPush = false;
+    _routeManuallySet = false;
     peerRinging.value = false;
     _mediaError = '';
     status.value = CallStatus.calling;
+    unawaited(_persistCallSession());
+    unawaited(_syncPipEnabled());
     try {
       await _setupPeerConnection();
       final offer = await _pc!.createOffer();
@@ -440,7 +490,7 @@ class CallService {
         'isVideo': isVideo,
       });
       // Ringback while it rings — "Calling…" is now audible.
-      unawaited(_playRing('ringback.wav', viaCallRoute: true));
+      unawaited(_playRing('ringback.wav'));
       _noAnswerTimer?.cancel();
       _noAnswerTimer = Timer(_noAnswerTimeout, () {
         if (status.value == CallStatus.calling) {
@@ -526,6 +576,8 @@ class CallService {
       _remoteDescriptionSet = true;
       await _flushPendingIce();
       status.value = CallStatus.calling;
+      unawaited(_persistCallSession());
+      unawaited(_syncPipEnabled());
       // The pre-answer preview hands over to the in-call PiP now:
       // the SAME localRenderer feeds it, so there is no black
       // flash and no renderer re-creation.
@@ -697,6 +749,11 @@ class CallService {
   }
 
   void _resetState() {
+    unawaited(_clearPersistedCallSession());
+    isInPip.value = false;
+    try {
+      _pipChannel.invokeMethod<bool>('setPipEnabled', {'enabled': false});
+    } catch (_) {}
     _autoResetTimer?.cancel();
     _autoResetTimer = null;
     _pendingIce.clear();
@@ -707,6 +764,7 @@ class CallService {
     _callId = '';
     _incomingSince = null;
     _peerRangViaPush = false;
+    _routeManuallySet = false;
     peerRinging.value = false;
     _mediaError = '';
     isVideoOn.value = true;
@@ -994,6 +1052,9 @@ class CallService {
   /// headset and falls back to speaker otherwise.
   /// [isSpeakerOn] stays in sync so old callers still work.
   Future<void> setAudioOutput(AudioOutput output) async {
+    // Hand-picked route (v1.4.11): the connect-time default in
+    // _applyCallRoute must not undo it.
+    _routeManuallySet = true;
     try {
       switch (output) {
         case AudioOutput.earpiece:
@@ -1028,6 +1089,21 @@ class CallService {
       }
     } catch (_) {}
     audioOutput.value = output;
+  }
+
+  /// Apply the in-call default route when the call connects
+  /// (v1.4.11): voice -> earpiece, video -> speaker. A wired or
+  /// Bluetooth headset wins over both on its own (platform
+  /// default — no extra detection needed). Only called when the
+  /// user did not pick a route by hand while it rang: the
+  /// ringback forced the speaker on, so without this a voice call
+  /// would stay on speaker after answer.
+  Future<void> _applyCallRoute() async {
+    try {
+      await Helper.setSpeakerphoneOn(isVideo);
+    } catch (_) {}
+    isSpeakerOn.value = isVideo;
+    audioOutput.value = isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
   }
 
   /// Speaker toggle kept for old callers: on = speaker, off =
@@ -1153,7 +1229,22 @@ class CallService {
       // as a media failure.
       throw StateError('Local media unavailable');
     }
-    _pc = await createPeerConnection({'iceServers': _iceServers});
+    // v1.4.12 (mobile-data calls): explicit unified-plan + allow-all
+    // transport. The defaults already do this on most builds, but
+    // leaving it implicit meant a plugin default change could silently
+    // drop TURN relay candidates — the exact "calls never connect on
+    // mobile data" failure. ICE servers themselves (STUN + OpenRelay
+    // TURN incl. TCP 80/443) were already present and are unchanged.
+    _pc = await createPeerConnection({
+      'iceServers': _iceServers,
+      'iceTransportPolicy': 'all',
+      'sdpSemantics': 'unified-plan',
+    });
+    // v1.4.12 (call survives leaving the app): the WebRTC audio must
+    // keep running in the background, so start the phone-call
+    // foreground service now — Android kills background audio without
+    // one. Stopped in _cleanup (hangup / remote hangup / error).
+    unawaited(_startCallForegroundService());
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null) return;
       _sendSignal({
@@ -1178,7 +1269,14 @@ class CallService {
           // so its history row carries the real duration.
           _wasConnected = true;
           status.value = CallStatus.connected;
+          unawaited(_persistCallSession());
+          unawaited(_syncPipEnabled());
           _startElapsedTimer();
+          // Default route (v1.4.11): voice -> earpiece, video ->
+          // speaker — unless the user picked one by hand already.
+          if (!_routeManuallySet) {
+            unawaited(_applyCallRoute());
+          }
         }
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
         // ICE gave up (STUN/TURN unreachable — the prime suspect
@@ -1382,6 +1480,48 @@ class CallService {
             ),
           );
         } catch (_) {}
+      case 'rejoin':
+        // The other side's app died mid-call (Recents swipe / OS
+        // kill) and relaunched into the SAME call (v1.4.13). Only
+        // honour it when I am still in that exact call — same peer,
+        // same call id — otherwise it is a stranger's frame. A
+        // rejoin to an idle phone is ignored (never rings again).
+        if (from != peerUsername) return;
+        final rejoinCallId = payload['call_id'] as String? ?? '';
+        if (rejoinCallId != _callId || _callId.isEmpty) return;
+        final rejoinSdp = payload['sdp'] as Map<String, dynamic>?;
+        if (rejoinSdp == null) return;
+        if (status.value == CallStatus.incoming) {
+          // I had not answered yet when they were swiped away:
+          // their rejoin is a fresh offer for the same call —
+          // answer it through the normal accept path.
+          _pendingOffer = rejoinSdp;
+          unawaited(acceptIncoming());
+          return;
+        }
+        if (status.value != CallStatus.calling &&
+            status.value != CallStatus.connected) {
+          return;
+        }
+        if (_pc == null) return;
+        try {
+          await _pc!.setRemoteDescription(
+            RTCSessionDescription(
+              rejoinSdp['sdp'] as String,
+              rejoinSdp['type'] as String,
+            ),
+          );
+          _remoteDescriptionSet = true;
+          await _flushPendingIce();
+          final rejoinAnswer = await _pc!.createAnswer();
+          await _pc!.setLocalDescription(rejoinAnswer);
+          _sendSignal({
+            'kind': 'answer',
+            'sdp': rejoinAnswer.toMap(),
+            'from': _myUsername,
+          });
+          _wasAnswered = true;
+        } catch (_) {}
       case 'hangup':
       case 'decline':
         if (from != peerUsername) return;
@@ -1465,6 +1605,166 @@ class CallService {
     ChatService.instance.sendSignal(toUsername: peerUsername, payload: payload);
   }
 
+  /// Picture-in-picture eligibility (v1.4.13): only a VIDEO call
+  /// that is ringing (outgoing) or connected may enter PiP — an
+  /// audio call just keeps going on audio + the ongoing-call
+  /// notification + the Home banner. MainActivity reads this flag
+  /// in onUserLeaveHint and enters PiP when the user presses Home.
+  Future<void> _syncPipEnabled() async {
+    final enable =
+        isVideo &&
+        (status.value == CallStatus.calling ||
+            status.value == CallStatus.connected);
+    try {
+      await _pipChannel.invokeMethod<bool>('setPipEnabled', {
+        'enabled': enable,
+      });
+    } catch (_) {}
+  }
+
+  /// Save the live call so a relaunch after a swipe-away / process
+  /// kill can rejoin it. Fire-and-forget; never throws.
+  Future<void> _persistCallSession() async {
+    if (peerUsername.isEmpty || _callId.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _persistedCallKey,
+        jsonEncode({
+          'peer': peerUsername,
+          'displayName': peerDisplayName,
+          'isVideo': isVideo,
+          'callId': _callId,
+          'iAmCaller': _iAmCaller,
+          'savedAtMs': DateTime.now().millisecondsSinceEpoch,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearPersistedCallSession() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_persistedCallKey);
+    } catch (_) {}
+  }
+
+  /// Rejoin the call that was live when the app process died
+  /// (v1.4.13, Recents swipe / OS kill). Returns true once the
+  /// rejoin offer was sent — the caller then shows CallScreen.
+  /// Returns false (and clears nothing, so a later resume can
+  /// retry inside the window) when there is no fresh session or
+  /// the socket never comes back. A stale session (older than the
+  /// window) is cleared, and the zombie foreground service is
+  /// stopped with it — otherwise its "On a call" notification
+  /// would linger with no call behind it.
+  Future<bool> tryRejoinPersistedCall() async {
+    if (status.value != CallStatus.idle) return false;
+    Map<String, dynamic>? saved;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_persistedCallKey);
+      if (raw == null) return false;
+      saved = jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      return false;
+    }
+    final savedAt = DateTime.fromMillisecondsSinceEpoch(
+      (saved['savedAtMs'] as num?)?.toInt() ?? 0,
+    );
+    if (DateTime.now().difference(savedAt) > _rejoinWindow) {
+      await _clearPersistedCallSession();
+      await _stopCallForegroundService();
+      return false;
+    }
+    final peer = saved['peer'] as String? ?? '';
+    final callId = saved['callId'] as String? ?? '';
+    if (peer.isEmpty || callId.isEmpty) return false;
+    // The socket must be back before the offer can go anywhere —
+    // wait for the reconnect (up to ~15 s) instead of offering
+    // into the void.
+    if (!ChatService.instance.isConnected) {
+      ChatService.instance.reconnectIfNeeded();
+      final deadline = DateTime.now().add(const Duration(seconds: 15));
+      while (!ChatService.instance.isConnected &&
+          DateTime.now().isBefore(deadline)) {
+        await Future.delayed(const Duration(milliseconds: 250));
+      }
+    }
+    if (!ChatService.instance.isConnected) return false;
+    ensureListening();
+    peerUsername = peer;
+    peerDisplayName = saved['displayName'] as String? ?? peer;
+    isVideo = saved['isVideo'] as bool? ?? true;
+    _callId = callId;
+    _iAmCaller = saved['iAmCaller'] as bool? ?? false;
+    _wasAnswered = true;
+    // _wasConnected is NOT set here: it is only set when ICE
+    // actually connects again (onConnectionState), so a rejoin of
+    // a still-ringing call never writes a duration row for a call
+    // that never connected.
+    endReason = '';
+    lastError = '';
+    _mediaError = '';
+    _peerRangViaPush = false;
+    _routeManuallySet = false;
+    peerRinging.value = false;
+    status.value = CallStatus.calling;
+    try {
+      await _setupPeerConnection();
+      final offer = await _pc!.createOffer();
+      await _pc!.setLocalDescription(offer);
+      _sendSignal({
+        'kind': 'rejoin',
+        'sdp': offer.toMap(),
+        'call_id': _callId,
+        'from': _myUsername,
+        'isVideo': isVideo,
+      });
+      unawaited(_persistCallSession());
+      unawaited(_syncPipEnabled());
+      // The peer has 30 s to answer the rejoin; after that this
+      // is a failed connection, never a missed call.
+      _noAnswerTimer?.cancel();
+      _noAnswerTimer = Timer(_noAnswerTimeout, () {
+        if (status.value == CallStatus.calling) {
+          _endLocally('Call failed — check connection');
+        }
+      });
+      return true;
+    } catch (_) {
+      lastError = _mediaError.isNotEmpty
+          ? _mediaError
+          : 'Could not rejoin the call. Check mic/camera permission.';
+      await _cleanup();
+      status.value = CallStatus.idle;
+      return false;
+    }
+  }
+
+  /// Ongoing-call foreground service (v1.4.13): "App theke ber hole
+  /// call kete jay" — leaving the app killed the call because there
+  /// was NO foreground service behind the WebRTC audio (the
+  /// FOREGROUND_SERVICE_PHONE_CALL permission was declared but never
+  /// used). The native service (CallForegroundService.kt, channel
+  /// "burak/call") shows an ongoing "On a call" notification and
+  /// keeps the audio alive while the app is backgrounded. Both calls
+  /// are best-effort and never throw: an old build without the
+  /// channel must not break the call itself.
+  static const _callChannel = MethodChannel('burak/call');
+
+  Future<void> _startCallForegroundService() async {
+    try {
+      await _callChannel.invokeMethod<bool>('startCallService');
+    } catch (_) {}
+  }
+
+  Future<void> _stopCallForegroundService() async {
+    try {
+      await _callChannel.invokeMethod<bool>('stopCallService');
+    } catch (_) {}
+  }
+
   Future<void> _endLocally(String reason) async {
     // Snapshot BEFORE _cleanup zeroes the timers and the elapsed
     // time (same reason as hangup()).
@@ -1539,6 +1839,15 @@ class CallService {
   }
 
   Future<void> _cleanup() async {
+    // The call is really over — no rejoin, no PiP, no foreground
+    // service after this (v1.4.13). _cleanup runs on every end
+    // path (hangup / remote hangup / error), so this is the one
+    // place the persisted session is cleared.
+    unawaited(_clearPersistedCallSession());
+    isInPip.value = false;
+    try {
+      await _pipChannel.invokeMethod<bool>('setPipEnabled', {'enabled': false});
+    } catch (_) {}
     _noAnswerTimer?.cancel();
     _pendingIce.clear();
     _remoteDescriptionSet = false;
@@ -1552,10 +1861,12 @@ class CallService {
     _callId = '';
     _incomingSince = null;
     _peerRangViaPush = false;
+    _routeManuallySet = false;
     peerRinging.value = false;
     incoming.value = false;
     unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
+    unawaited(_stopCallForegroundService());
     try {
       await _pc?.close();
     } catch (_) {}

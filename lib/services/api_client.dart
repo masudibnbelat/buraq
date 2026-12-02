@@ -156,19 +156,20 @@ class ApiClient {
 
   /// Direct avatar image URL for a username (404 when they have none).
   ///
-  /// Cache-busting (v1.1.18): `?v=<version>_<hour>`. Flutter's
-  /// image cache is keyed by URL, so a bare URL kept showing the
-  /// OLD photo (or a stuck failed load) for the rest of the
-  /// session after a photo changed. The version bumps whenever I
-  /// upload a new photo, so my new photo shows everywhere at once;
-  /// the hour bucket forces a fresh load at least hourly, so a
-  /// photo someone ELSE re-uploaded also appears without waiting
-  /// for an app restart.
+  /// Cache-busting (v1.1.18, tightened v1.4.12): `?v=<version>_<slot>`.
+  /// Flutter's image cache is keyed by URL, so a bare URL kept showing the
+  /// OLD photo (or a stuck failed load) for the rest of the session after
+  /// a photo changed. The version bumps whenever I upload a new photo, so
+  /// my new photo shows everywhere at once; the 15-minute bucket forces a
+  /// fresh load, so a photo someone ELSE re-uploaded also appears within
+  /// ~15 minutes without waiting for an app restart. (The saved local
+  /// file is the main offline path — AvatarCache writes a NEW filename
+  /// on every re-download, so its FileImage cache key changes too.)
   static int _avatarVersion = 0;
 
   String avatarUrl(String username) {
-    final hour = DateTime.now().millisecondsSinceEpoch ~/ 3600000;
-    return '${ApiConfig.baseUrl}/users/${Uri.encodeComponent(username)}/avatar?v=${_avatarVersion}_$hour';
+    final slot = DateTime.now().millisecondsSinceEpoch ~/ 900000;
+    return '${ApiConfig.baseUrl}/users/${Uri.encodeComponent(username)}/avatar?v=${_avatarVersion}_$slot';
   }
 
   /// Set my display name (1-32 chars, server-enforced). Returns the

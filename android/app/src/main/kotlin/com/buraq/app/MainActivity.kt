@@ -1,9 +1,13 @@
 // Location: android/app/src/main/kotlin/com/buraq/app/MainActivity.kt
 package com.buraq.app
 
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import android.util.Rational
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -13,8 +17,61 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : FlutterActivity() {
+    // Picture-in-picture (v1.4.13): Dart sets this true only while
+    // a VIDEO call is ringing (outgoing) or connected — audio calls
+    // never enter PiP, they just keep going on audio. When the user
+    // presses Home, onUserLeaveHint enters PiP so they keep SEEING
+    // the call in a small floating window; tapping it returns to
+    // the full CallScreen. PiP entry/exit is reported back to Dart
+    // so CallScreen can render its video-only layout.
+    private var pipEnabled = false
+    private var pipChannel: MethodChannel? = null
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!pipEnabled) return
+        try {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(9, 16))
+                .apply {
+                    // Android 12+: enter PiP automatically on Home
+                    // too, not only via this callback.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        setAutoEnterEnabled(true)
+                    }
+                }
+                .build()
+            enterPictureInPictureMode(params)
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        pipChannel?.invokeMethod("pipChanged", isInPictureInPictureMode)
+    }
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // Picture-in-picture (channel "burak/pip", v1.4.13).
+        // CallService sets pipEnabled only for a live VIDEO call;
+        // MainActivity enters PiP on Home and reports entry/exit
+        // back so CallScreen can switch to its video-only layout.
+        pipChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "burak/pip",
+        ).apply {
+            setMethodCallHandler { call, result ->
+                if (call.method == "setPipEnabled") {
+                    pipEnabled = call.argument<Boolean>("enabled") ?: false
+                    result.success(true)
+                } else {
+                    result.notImplemented()
+                }
+            }
+        }
         // In-app update installer (channel "burak/install"). The
         // open_file_plus plugin cannot be used: it still uses the
         // old v1 embedding (PluginRegistry.Registrar), which Flutter
@@ -78,6 +135,39 @@ class MainActivity : FlutterActivity() {
                         try {
                             stopService(
                                 Intent(this, MediaProjectionService::class.java),
+                            )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        // Ongoing-call foreground service (channel "burak/call",
+        // v1.4.12). CallService starts it when a call's
+        // PeerConnection is built and stops it on hangup / remote
+        // hangup / error, so leaving the app no longer cuts the
+        // call. Both calls always answer and never throw to Dart.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/call")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startCallService" -> {
+                        try {
+                            val intent = Intent(
+                                this,
+                                CallForegroundService::class.java,
+                            )
+                            ContextCompat.startForegroundService(this, intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "stopCallService" -> {
+                        try {
+                            stopService(
+                                Intent(this, CallForegroundService::class.java),
                             )
                             result.success(true)
                         } catch (e: Exception) {

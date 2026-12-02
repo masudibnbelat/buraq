@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -15,6 +16,8 @@ import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
+import '../services/group_meta.dart';
+import '../services/share_service.dart';
 import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
@@ -33,7 +36,10 @@ import 'camera_screen.dart';
 import 'image_viewer.dart';
 import 'media_gallery_panel.dart';
 import 'photo_editor_screen.dart';
+import 'group_call_screen.dart';
+import 'group_info_screen.dart';
 import 'profile_screen.dart';
+import 'share_screen.dart';
 
 /// Chat screen. Messages are PERSISTED locally (ChatStore) — text,
 /// media and voice survive leaving the chat and restarting the app.
@@ -119,6 +125,13 @@ class _ChatScreenState extends State<ChatScreen> {
   ChatMessage? _replying;
   bool _typing = false;
 
+  /// Who is typing right now (group chats: "X is typing…").
+  String? _typingUser;
+
+  /// Group meta (v1.4.12): nicknames, pinned message, mute. Loaded
+  /// for group chats only.
+  GroupMeta? _groupMeta;
+
   /// Disappearing messages: seconds after a message is sent/received
   /// before it is deleted from this phone. 0 = Off. Stored per chat.
   int _disappearingSecs = 0;
@@ -134,6 +147,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // Call-history rows written by CallService (v1.1.35): a
   // connected / missed call lands in this open chat at once.
   StreamSubscription<ChatMessage>? _callHistorySub;
+  StreamSubscription<Map<String, dynamic>>? _signalSub;
   DateTime? _lastTypingSent;
 
   /// The peer's profile photo for the header avatar (v1.1.35):
@@ -383,6 +397,9 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Load persisted history; migrate saved Note-to-self notes
   /// (text-only) once, if the new store is empty.
   Future<void> _loadPersisted() async {
+    if (_isGroup && widget.chat.groupId != null) {
+      _groupMeta = await GroupMeta.load(widget.chat.groupId!);
+    }
     final loaded = await ChatStore.instance.load(widget.chat.id);
     final total = await ChatStore.instance.count(widget.chat.id);
     if (loaded.isNotEmpty) {
@@ -489,6 +506,10 @@ class _ChatScreenState extends State<ChatScreen> {
     if (m.isMine || senderUsername.isEmpty) return;
     if (_readSentFor.contains(m.id)) return;
     _readSentFor.add(m.id);
+    if (_isGroup) {
+      _sendGroupRead(m);
+      return;
+    }
     _live?.sendRead(m.id, senderUsername);
   }
 
@@ -662,12 +683,49 @@ class _ChatScreenState extends State<ChatScreen> {
       });
       _persist();
     });
-    _typingSub = live.typingFrom.listen((_) {
+    _typingSub = live.typingFrom.listen((from) {
       if (!mounted) return;
-      setState(() => _typing = true);
-      Future.delayed(const Duration(seconds: 3), () {
-        if (mounted) setState(() => _typing = false);
+      // Group chats: only show it when the typer is a member of
+      // THIS group (typing frames carry no group id, so membership
+      // is the filter). 1-1: any typing event is the peer.
+      if (_isGroup && !widget.chat.members.contains(from)) return;
+      setState(() {
+        _typing = true;
+        _typingUser = _isGroup ? _nicknameFor(from) : null;
       });
+      Future.delayed(const Duration(seconds: 3), () {
+        if (mounted) {
+          setState(() {
+            _typing = false;
+            _typingUser = null;
+          });
+        }
+      });
+    });
+    // Group read receipts + group-call invites ride the signal
+    // channel (v1.4.12): the server has no group-receipt endpoint,
+    // so members tell each other directly — 'group-read' {groupId,
+    // msgId, by} updates the readBy list on every open phone.
+    _signalSub = live.signals.listen((frame) {
+      if (!mounted || !_isGroup) return;
+      final payload = frame['payload'] as Map<String, dynamic>?;
+      if (payload == null) return;
+      if (payload['kind'] == 'group-read' &&
+          payload['group_id'] == widget.chat.groupId) {
+        final msgId = payload['msg_id'] as String? ?? '';
+        final by = payload['by'] as String? ?? '';
+        if (msgId.isEmpty || by.isEmpty) return;
+        final i = _messages.indexWhere((m) => m.id == msgId);
+        if (i < 0) return;
+        setState(() {
+          final m = _messages[i];
+          if (!m.readBy.contains(by)) m.readBy.add(by);
+          if (m.status.index < MessageStatus.read.index) {
+            m.status = MessageStatus.read;
+          }
+        });
+        _persist();
+      }
     });
     live.connected.addListener(() {
       if (mounted) setState(() => _liveConnected = live.isConnected);
@@ -784,6 +842,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _ackSub?.cancel();
     _receiptSub?.cancel();
     _typingSub?.cancel();
+    _signalSub?.cancel();
     _callHistorySub?.cancel();
     // Do NOT dispose _live: ChatService is a shared singleton — the
     // Home screen still needs the connection after this screen pops.
@@ -815,7 +874,26 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 1-1 call to the person in this chat. Groups and notes have no
   /// call yet — the buttons keep saying so there.
   Future<void> _startCall(bool isVideo) async {
-    if (_isGroup || _isNote) {
+    if (_isGroup) {
+      // Group call (v1.4.12): small-group mesh, up to 4 members —
+      // see GroupCallService. The old code showed "coming soon".
+      if (widget.chat.groupId == null) return;
+      if (!mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => GroupCallScreen(
+            groupId: widget.chat.groupId!,
+            groupName: _titleName,
+            members: widget.chat.members,
+            isVideo: isVideo,
+            startAsCaller: true,
+          ),
+        ),
+      );
+      return;
+    }
+    if (_isNote) {
       _comingSoon(isVideo ? 'Video calls' : 'Voice calls');
       return;
     }
@@ -1461,7 +1539,36 @@ class _ChatScreenState extends State<ChatScreen> {
         now.difference(_lastTypingSent!).inSeconds < 3)
       return;
     _lastTypingSent = now;
+    if (_isGroup) {
+      // Typing has no group channel server-side: tell every member
+      // directly (v1.4.12). Their chat screen filters by membership.
+      final me = AuthService.instance.username ?? '';
+      for (final member in widget.chat.members) {
+        if (member != me) _live?.sendTyping(member);
+      }
+      return;
+    }
     _live?.sendTyping(widget.chat.username);
+  }
+
+  /// Tell the other members I read this group message (v1.4.12):
+  /// a 'group-read' signal per member — the server has no
+  /// group-receipt endpoint, so this is the receipt channel.
+  void _sendGroupRead(ChatMessage m) {
+    if (!_isGroup || _live == null) return;
+    final me = AuthService.instance.username ?? '';
+    for (final member in widget.chat.members) {
+      if (member == me) continue;
+      _live!.sendSignal(
+        toUsername: member,
+        payload: {
+          'kind': 'group-read',
+          'group_id': widget.chat.groupId,
+          'msg_id': m.id,
+          'by': me,
+        },
+      );
+    }
   }
 
   void _scrollToBottom() {
@@ -1613,12 +1720,109 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   /// Delete for me: removes the message from THIS phone only.
-  void _deleteForMe(ChatMessage m) {
+  /// v1.4.12 — this button did NOTHING visible: it removed the
+  /// bubble from the in-memory list and then called [_persist],
+  /// but [_persist] -> ChatStore.save -> LocalDb.saveMessages only
+  /// INSERTS/REPLACES rows — it never deletes a row that is absent
+  /// from the list. The message came straight back on the next
+  /// load. The fix deletes the SQLite row itself (and its outbox
+  /// row when it was still pending), so it stays gone; the other
+  /// phone is never told, so their copy is unaffected.
+  Future<void> _deleteForMe(ChatMessage m) async {
     setState(() {
-      _messages.remove(m);
+      _messages.removeWhere((x) => x.id == m.id);
       _selected = null;
     });
-    _persist();
+    await ChatStore.instance.deleteMessage(m.id);
+    if (m.clientMsgId != null) {
+      await LocalDb.instance.removeFromOutbox(m.clientMsgId!);
+    }
+    if (mounted) showInfoSnack(context, 'Deleted for you only.');
+  }
+
+  /// Copy the selected text message (v1.4.12): the long-press bar
+  /// had no Copy at all. Text only — media/stickers have no text
+  /// to copy.
+  Future<void> _copyMessage(ChatMessage m) async {
+    if (m.text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: m.text));
+    if (mounted) {
+      setState(() => _selected = null);
+      showInfoSnack(context, 'Copied.');
+    }
+  }
+
+  /// Retry a TEXT message stuck on Pending (v1.4.12): tapping a
+  /// pending text bubble now resends it with the SAME client_msg_id
+  /// (the server dedups on it, so it can never double-send) and
+  /// kicks the socket + outbox flush. Media already had this on
+  /// tap; text never did — a network-issue text just sat there.
+  Future<void> _retryTextSend(ChatMessage m) async {
+    if (_isGroup || _isNote) return;
+    final live = _live;
+    if (live == null) return;
+    live.retryPending();
+    live.send(
+      toUsername: widget.chat.username,
+      text: m.text,
+      kind: 'message',
+      clientMsgId: m.clientMsgId ?? m.id,
+      chatId: widget.chat.id,
+    );
+    if (mounted) showInfoSnack(context, 'Retrying…');
+  }
+
+  /// Pin / unpin a message in a group (v1.4.12): the pinned message
+  /// shows in the banner at the top of the chat until unpinned.
+  /// Stored in GroupMeta (local, per group).
+  Future<void> _togglePin(ChatMessage m) async {
+    if (!_isGroup || widget.chat.groupId == null) return;
+    final meta = await GroupMeta.load(widget.chat.groupId!);
+    final pinned = meta.pinned;
+    if (pinned != null && pinned.messageId == m.id) {
+      await meta.setPinned(null);
+      if (mounted) showInfoSnack(context, 'Unpinned.');
+    } else {
+      await meta.setPinned(
+        PinnedMessage(
+          messageId: m.id,
+          text: m.text.isNotEmpty ? m.text : m.kind.name,
+          by: m.isMine ? 'You' : _nicknameFor(_senderOf(m)),
+          time: m.time,
+        ),
+      );
+      if (mounted) showInfoSnack(context, 'Pinned.');
+    }
+    if (mounted) {
+      setState(() {
+        _selected = null;
+        _groupMeta = meta;
+      });
+    }
+  }
+
+  /// Sender username of a group message, from its "@user: text"
+  /// prefix (see [ChatScreen.messageFromLive]).
+  String _senderOf(ChatMessage m) {
+    final match = RegExp(r'^@([^:]+): ').firstMatch(m.text);
+    return match?.group(1) ?? '';
+  }
+
+  /// Per-group nickname for a member (v1.4.12), or the username.
+  String _nicknameFor(String username) {
+    if (username.isEmpty) return username;
+    return _groupMeta?.nicknames[username] ?? username;
+  }
+
+  /// Group bubble text with nicknames applied: "@user: text"
+  /// becomes "@nickname: text" where a nickname is set.
+  String _groupDisplayText(ChatMessage m) {
+    if (!_isGroup) return m.text;
+    final sender = _senderOf(m);
+    if (sender.isEmpty) return m.text;
+    final nick = _groupMeta?.nicknames[sender];
+    if (nick == null || nick == sender) return m.text;
+    return m.text.replaceFirst('@$sender: ', '@$nick: ');
   }
 
   /// Forward this message to another chat. The copy is really sent
@@ -2201,10 +2405,18 @@ class _ChatScreenState extends State<ChatScreen> {
               },
             ),
             if (_isGroup)
-              CircleAvatar(
-                radius: narrow ? 16 : 18,
-                backgroundColor: widget.chat.avatarColor,
-                child: const Icon(Icons.group_rounded, color: Colors.white),
+              GestureDetector(
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => GroupInfoScreen(chat: widget.chat),
+                  ),
+                ),
+                child: CircleAvatar(
+                  radius: narrow ? 16 : 18,
+                  backgroundColor: widget.chat.avatarColor,
+                  child: const Icon(Icons.group_rounded, color: Colors.white),
+                ),
               )
             else
               GestureDetector(
@@ -2236,10 +2448,20 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         ),
         // Tap the name to visit this person's profile — the same
-        // page as tapping the avatar. Groups have no profile, and
-        // notes have no username, so the title is not tappable there.
+        // page as tapping the avatar. Groups open the group info
+        // page (v1.4.12: members, admin, media, mute, leave);
+        // notes have no profile, so the title is not tappable there.
         title: GestureDetector(
-          onTap: (_isGroup || _isNote) ? null : _openProfile,
+          onTap: _isNote
+              ? null
+              : _isGroup
+              ? () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => GroupInfoScreen(chat: widget.chat),
+                  ),
+                )
+              : _openProfile,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2313,6 +2535,69 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
+          // Pinned message (v1.4.12, groups): the pinned message
+          // stays at the top of the chat until unpinned. Tap the X
+          // to unpin.
+          if (_isGroup && _groupMeta?.pinned != null)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.push_pin_rounded, size: 16),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${_groupMeta!.pinned!.by}: ${_groupMeta!.pinned!.text}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () async {
+                      if (widget.chat.groupId == null) return;
+                      await _groupMeta!.setPinned(null);
+                      if (mounted) setState(() {});
+                    },
+                    tooltip: 'Unpin',
+                  ),
+                ],
+              ),
+            ),
+          // Current 1-1 call banner (v1.4.12): while a call is
+          // active, the inbox shows this pill so the user can jump
+          // back to the live call instead of losing it.
+          ValueListenableBuilder<CallStatus>(
+            valueListenable: CallService.instance.status,
+            builder: (context, status, _) {
+              if (status != CallStatus.calling &&
+                  status != CallStatus.connected) {
+                return const SizedBox.shrink();
+              }
+              return ValueListenableBuilder<Duration>(
+                valueListenable: CallService.instance.elapsed,
+                builder: (context, elapsed, _) => CurrentCallBanner(
+                  peerName: CallService.instance.peerDisplayName.isNotEmpty
+                      ? CallService.instance.peerDisplayName
+                      : CallService.instance.peerUsername,
+                  elapsed: elapsed,
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const CallScreen()),
+                  ),
+                ),
+              );
+            },
+          ),
           // No warning banner here any more — the user asked for no
           // extra text at the top of every chat. Upload progress
           // lives on the sending bubble now (v1.4.2), and the
@@ -2424,7 +2709,9 @@ class _ChatScreenState extends State<ChatScreen> {
                               }
                               final mi = hasEarlier ? i - 1 : i;
                               if (_typing && mi == _messages.length) {
-                                return const _TypingBubble();
+                                return _TypingBubble(
+                                  label: _isGroup ? _typingUser : null,
+                                );
                               }
                               return _bubble(_messages[mi], bubbleMine);
                             },
@@ -2739,6 +3026,40 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                     ),
                   ),
+                if (m.kind == MessageKind.text && m.text.isNotEmpty)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: FilledButton.icon(
+                        onPressed: () => _copyMessage(m),
+                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        label: const Text(
+                          'Copy',
+                          style: TextStyle(fontSize: 12),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        style: editStyle,
+                      ),
+                    ),
+                  ),
+                if (_isGroup)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: FilledButton.icon(
+                        onPressed: () => _togglePin(m),
+                        icon: const Icon(Icons.push_pin_rounded, size: 18),
+                        label: const Text(
+                          'Pin',
+                          style: TextStyle(fontSize: 12),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        style: editStyle,
+                      ),
+                    ),
+                  ),
                 Expanded(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -2955,18 +3276,26 @@ class _ChatScreenState extends State<ChatScreen> {
                         _selectMessage(m);
                         return;
                       }
+                      // A pending message I sent never left the phone:
+                      // tapping it retries the send (v1.4.12 — text
+                      // had no retry at all, only media did).
                       if (m.isMine &&
                           !_isGroup &&
-                          m.status == MessageStatus.pending &&
-                          m.mediaId == null &&
-                          m.filePath != null &&
-                          (m.kind == MessageKind.image ||
-                              m.kind == MessageKind.video ||
-                              m.kind == MessageKind.voice ||
-                              m.kind == MessageKind.document ||
-                              m.kind == MessageKind.drawing)) {
-                        unawaited(_retryMediaSend(m));
-                        return;
+                          m.status == MessageStatus.pending) {
+                        if (m.kind == MessageKind.text) {
+                          unawaited(_retryTextSend(m));
+                          return;
+                        }
+                        if (m.mediaId == null &&
+                            m.filePath != null &&
+                            (m.kind == MessageKind.image ||
+                                m.kind == MessageKind.video ||
+                                m.kind == MessageKind.voice ||
+                                m.kind == MessageKind.document ||
+                                m.kind == MessageKind.drawing)) {
+                          unawaited(_retryMediaSend(m));
+                          return;
+                        }
                       }
                       setState(() {
                         if (showTimestamp) {
@@ -3215,7 +3544,10 @@ class _ChatScreenState extends State<ChatScreen> {
                                   top: (m.kind == MessageKind.text) ? 0 : 6,
                                 ),
                                 child: Text(
-                                  m.text,
+                                  // Group nicknames (v1.4.12): the stored
+                                  // text keeps "@username: …", the bubble
+                                  // shows the nickname where one is set.
+                                  _groupDisplayText(m),
                                   style: TextStyle(
                                     color: fg,
                                     fontSize: m.kind == MessageKind.sticker
@@ -3224,6 +3556,44 @@ class _ChatScreenState extends State<ChatScreen> {
                                   ),
                                 ),
                               ),
+                          // Share links (v1.4.13): a share link sent
+                          // in chat used to be dead plain text — the
+                          // viewer had to copy it, open Share, paste
+                          // it. Now it is a real "Join share" button
+                          // under the bubble that opens Join at once.
+                          // The link itself is now an https browser
+                          // link (works in any browser, no app); the
+                          // app still parses old buraq://share links.
+                          if (ShareService.parseShareLink(m.text) != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: FilledButton.icon(
+                                onPressed: () {
+                                  final parsed = ShareService.parseShareLink(
+                                    m.text,
+                                  )!;
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => ShareScreen(
+                                        chatName: _titleName,
+                                        kind: ShareKind.screen,
+                                        peerUsername: widget.chat.username,
+                                        roomId: parsed.$1,
+                                        password: parsed.$2,
+                                        hostUsername: widget.chat.username,
+                                        initialJoin: true,
+                                      ),
+                                    ),
+                                  );
+                                },
+                                icon: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  size: 18,
+                                ),
+                                label: const Text('Join share'),
+                              ),
+                            ),
                           // Voice bubbles show the WhatsApp footer: clock
                           // time + tick at the bottom-RIGHT, inside the
                           // bubble. Other bubbles keep the old footer (tick
@@ -3567,7 +3937,11 @@ class _VideoBubbleState extends State<_VideoBubble> {
 /// The sender's app already sends a typing event (see _onTyping);
 /// this is only the receiving side's animation.
 class _TypingBubble extends StatefulWidget {
-  const _TypingBubble();
+  const _TypingBubble({this.label});
+
+  /// Group chats (v1.4.12): who is typing — "X is typing…".
+  /// 1-1 chats pass null and show just the dots, as before.
+  final String? label;
 
   @override
   State<_TypingBubble> createState() => _TypingBubbleState();
@@ -3607,33 +3981,53 @@ class _TypingBubbleState extends State<_TypingBubble>
           color: bg,
           borderRadius: BorderRadius.circular(16),
         ),
-        child: AnimatedBuilder(
-          animation: _ctrl,
-          builder: (context, _) {
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (var i = 0; i < 3; i++)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                    child: Transform.translate(
-                      offset: Offset(
-                        0,
-                        -4 * math.sin((_ctrl.value * 2 * math.pi) + (i * 2.1)),
-                      ),
-                      child: Container(
-                        width: 8,
-                        height: 8,
-                        decoration: BoxDecoration(
-                          color: scheme.onSurfaceVariant,
-                          shape: BoxShape.circle,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (widget.label != null) ...[
+              Text(
+                '${widget.label} is typing…',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: scheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+            ],
+            AnimatedBuilder(
+              animation: _ctrl,
+              builder: (context, _) {
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < 3; i++)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 2),
+                        child: Transform.translate(
+                          offset: Offset(
+                            0,
+                            -4 *
+                                math.sin(
+                                  (_ctrl.value * 2 * math.pi) + (i * 2.1),
+                                ),
+                          ),
+                          child: Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: scheme.onSurfaceVariant,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-              ],
-            );
-          },
+                  ],
+                );
+              },
+            ),
+          ],
         ),
       ),
     );

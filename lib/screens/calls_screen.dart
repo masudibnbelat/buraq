@@ -43,6 +43,10 @@ class _CallScreenState extends State<CallScreen>
   /// Camera-switch spin: half a turn per tap, animated (v1.1.36).
   double _switchTurns = 0;
 
+  /// Double-tap camera-switch feedback (v1.4.12): a brief
+  /// "Camera switched" chip in the middle of the video.
+  bool _cameraFlash = false;
+
   @override
   void initState() {
     super.initState();
@@ -56,6 +60,10 @@ class _CallScreenState extends State<CallScreen>
     // receiver's camera goes live, so the full-screen self view
     // appears while the call still rings.
     _svc.preAnswerPreviewNotifier.addListener(_onMediaReady);
+    // Picture-in-picture (v1.4.13): MainActivity reports PiP
+    // entry/exit over the "burak/pip" channel — rebuild so the
+    // screen drops to the video-only PiP layout.
+    _svc.isInPip.addListener(_onMediaReady);
     _pulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1600),
@@ -125,15 +133,37 @@ class _CallScreenState extends State<CallScreen>
     Navigator.of(context).maybePop();
   }
 
+  /// Back / leaving the call screen (v1.4.12): "App theke ber hole
+  /// call kete jay" — the old code hung up here, so pressing Back,
+  /// swiping away, or the app backgrounding (which drops this route
+  /// under the lock screen) ENDED the call. Now leaving the screen
+  /// only leaves the screen: the call keeps running (foreground
+  /// service + Home banner) and the user taps the banner to come
+  /// back. Only the red End button, a remote hangup, a decline of
+  /// an INCOMING call, or a timeout/error ends it.
   void _onPopped() {
     final s = _svc.status.value;
-    if (s == CallStatus.calling || s == CallStatus.connected) {
-      _svc.hangup();
-    } else if (s == CallStatus.incoming) {
+    if (s == CallStatus.incoming) {
       _svc.declineIncoming();
     } else if (s == CallStatus.ended) {
       _svc.reset();
     }
+    // calling / connected: deliberately NO hangup — the call lives on.
+  }
+
+  /// Double-tap the video to switch camera (v1.4.12): same path as
+  /// the Switch button, plus a brief on-screen flash so the user
+  /// knows the tap did something.
+  void _onDoubleTapVideo() {
+    if (!_svc.isVideo) return;
+    setState(() {
+      _switchTurns += 0.5;
+      _cameraFlash = true;
+    });
+    unawaited(_svc.switchCamera());
+    Future.delayed(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _cameraFlash = false);
+    });
   }
 
   String _format(Duration d) {
@@ -509,6 +539,7 @@ class _CallScreenState extends State<CallScreen>
   void dispose() {
     _pulse.dispose();
     _svc.status.removeListener(_onStatus);
+    _svc.isInPip.removeListener(_onMediaReady);
     _svc.renderersReadyNotifier.removeListener(_onMediaReady);
     _svc.peerRinging.removeListener(_onMediaReady);
     _svc.preAnswerPreviewNotifier.removeListener(_onMediaReady);
@@ -518,6 +549,24 @@ class _CallScreenState extends State<CallScreen>
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    // PICTURE-IN-PICTURE (v1.4.13): the window is tiny — show ONLY
+    // the remote video (or the self preview while it connects), no
+    // buttons, no text. Tapping the PiP window brings the full
+    // call screen back (Android handles that); the call itself is
+    // untouched by this layout switch.
+    if (_svc.isInPip.value && _svc.isVideo) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: _svc.renderersReady
+            ? RTCVideoView(
+                _svc.remoteRenderer.srcObject != null
+                    ? _svc.remoteRenderer
+                    : _svc.localRenderer,
+                mirror: _svc.remoteRenderer.srcObject == null,
+              )
+            : const SizedBox.shrink(),
+      );
+    }
     return PopScope(
       canPop: true,
       onPopInvokedWithResult: (didPop, _) {
@@ -871,13 +920,46 @@ class _CallScreenState extends State<CallScreen>
           ),
         // Tap the video area to hide / show the top bar +
         // controls (v1.1.36). Translucent so it never blocks the
-        // buttons sitting above it in the stack.
+        // buttons sitting above it in the stack. Double-tap
+        // switches the camera (v1.4.12) — a single tap still
+        // toggles the controls, the double-tap is a separate
+        // gesture and does not fire the single tap.
         Positioned.fill(
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
             onTap: () => setState(() => _controlsVisible = !_controlsVisible),
+            onDoubleTap: _onDoubleTapVideo,
           ),
         ),
+        // Double-tap camera-switch flash (v1.4.12).
+        if (_cameraFlash)
+          Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.switch_camera_rounded,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                  SizedBox(width: 8),
+                  Text(
+                    'Camera switched',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         // Name + timer on top.
         Positioned(
           top: 0,
