@@ -20,6 +20,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// lists the creator FIRST in the members array (create_group
 /// inserts the creator at index 0), so `admins` seeds to
 /// [members.first] when the meta has no admin recorded yet.
+/// v1.4.14: admins can promote/demote other admins (setAdmin) and
+/// remove any member — always keeping at least one admin.
 class PinnedMessage {
   PinnedMessage({
     required this.messageId,
@@ -133,6 +135,31 @@ class GroupMeta {
   }
 
   bool isAdmin(String username) => admins.contains(username);
+
+  /// v1.4.14 — promote / demote. An admin can promote any member
+  /// and demote any admin, EXCEPT the last admin: a group must
+  /// always keep at least one admin, so demoting the only admin
+  /// returns false and the UI shows a plain message instead.
+  /// The caller must already have checked the actor is an admin —
+  /// these methods only guard the last-admin rule, they do not
+  /// authenticate anyone (local-only data, see the header note).
+  bool canDemote(String username) =>
+      !(admins.length <= 1 && admins.contains(username));
+
+  Future<bool> setAdmin(String username, bool makeAdmin) async {
+    if (makeAdmin) {
+      if (!admins.contains(username)) admins.add(username);
+    } else {
+      if (!canDemote(username)) return false;
+      admins.remove(username);
+    }
+    await _save();
+    return true;
+  }
+
+  /// Removing a member who is an admin is allowed as long as at
+  /// least one admin remains (same last-admin rule as demote).
+  bool canRemove(String username) => canDemote(username) || !isAdmin(username);
 
   /// Record the admin list (e.g. the creator right after creating
   /// the group) and persist it.

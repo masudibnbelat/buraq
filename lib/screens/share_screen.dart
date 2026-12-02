@@ -76,6 +76,15 @@ class _ShareScreenState extends State<ShareScreen> {
   String? _error;
   bool _inviteSent = false;
   Timer? _clock;
+  Timer? _endedPopTimer;
+
+  /// v1.4.14 FULLSCREEN: the viewer must see the shared screen /
+  /// camera filling the whole phone — the old preview was a fixed
+  /// 38%-height box. Tap the video (or the fullscreen button) to
+  /// go immersive (no AppBar, no buttons, system UI hidden); tap
+  /// again to come back. The video itself uses cover fit so it
+  /// fills the screen with no black bars.
+  bool _fullscreen = false;
 
   bool get _isViewer => _joinMode;
   bool get _live => _service.state.value == ShareState.live;
@@ -104,6 +113,22 @@ class _ShareScreenState extends State<ShareScreen> {
 
   void _onServiceChanged() {
     if (!mounted) return;
+    // v1.4.14: a VIEWER whose share ended (host pressed Stop, or
+    // the host vanished) must CLOSE, not sit on a frozen frame or
+    // a dead "Share ended" page. Show the ended line briefly,
+    // then pop back to the chat automatically.
+    if (_service.state.value == ShareState.ended &&
+        _isViewer &&
+        _endedPopTimer == null) {
+      _exitFullscreen();
+      _endedPopTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (!mounted) return;
+        if (_service.state.value == ShareState.ended) {
+          _service.reset();
+          Navigator.of(context).maybePop();
+        }
+      });
+    }
     setState(() {
       if (_service.state.value == ShareState.error) {
         _error = _service.lastError.isEmpty
@@ -113,9 +138,27 @@ class _ShareScreenState extends State<ShareScreen> {
     });
   }
 
+  void _toggleFullscreen() {
+    if (!_live) return;
+    setState(() => _fullscreen = !_fullscreen);
+    if (_fullscreen) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+  }
+
+  void _exitFullscreen() {
+    if (!_fullscreen) return;
+    _fullscreen = false;
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
+
   @override
   void dispose() {
     _clock?.cancel();
+    _endedPopTimer?.cancel();
+    _exitFullscreen();
     _service.state.removeListener(_onServiceChanged);
     _linkCtrl.dispose();
     super.dispose();
@@ -222,6 +265,70 @@ class _ShareScreenState extends State<ShareScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final isScreen = widget.kind == ShareKind.screen;
+    // FULLSCREEN (v1.4.14): only the video, edge to edge. Tap
+    // anywhere to come back to the controls.
+    if (_fullscreen && _live) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: GestureDetector(
+          onTap: _toggleFullscreen,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (_service.renderersReady &&
+                  ((!_isViewer && _service.localRenderer.srcObject != null) ||
+                      (_isViewer && _service.remoteRenderer.srcObject != null)))
+                RTCVideoView(
+                  _isViewer ? _service.remoteRenderer : _service.localRenderer,
+                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                  mirror: !_isViewer && widget.kind == ShareKind.camera,
+                )
+              else
+                const Center(
+                  child: Text(
+                    'Connecting…',
+                    style: TextStyle(color: Colors.white54),
+                  ),
+                ),
+              Positioned(
+                top: 12,
+                left: 12,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.red,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    'LIVE · $_elapsedLabel',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 12,
+                right: 12,
+                child: IconButton(
+                  onPressed: _toggleFullscreen,
+                  icon: const Icon(
+                    Icons.fullscreen_exit_rounded,
+                    color: Colors.white,
+                  ),
+                  tooltip: 'Exit fullscreen',
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     return Scaffold(
       appBar: AppBar(title: Text(isScreen ? 'Screen Share' : 'Camera Share')),
       body: ResponsiveCenter(
@@ -413,8 +520,10 @@ class _ShareScreenState extends State<ShareScreen> {
             ],
             if (_service.state.value == ShareState.ended) ...[
               const SizedBox(height: 12),
-              const Text(
-                'Share ended. The link no longer works.',
+              Text(
+                _isViewer
+                    ? 'Share ended. Closing…'
+                    : 'Share ended. The link no longer works.',
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 8),
@@ -435,86 +544,108 @@ class _ShareScreenState extends State<ShareScreen> {
   Widget _previewBox(ColorScheme scheme, bool isScreen) {
     // Only build a video view once its renderer is initialised —
     // an uninitialised renderer in RTCVideoView closed the app.
+    // v1.4.14: cover fit (fill, no black bars) + tap to go
+    // fullscreen + an explicit fullscreen button.
     final showLocal = _live && !_isViewer && _service.renderersReady;
     final showRemote =
         _live && _isViewer && _service.renderersReady && !_waitingForVideo;
-    return Container(
-      height: Responsive.hPct(context, 0.38),
-      decoration: BoxDecoration(
-        color: Colors.black,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (showLocal)
-            RTCVideoView(
-              _service.localRenderer,
-              mirror: widget.kind == ShareKind.camera,
-            )
-          else if (showRemote)
-            RTCVideoView(_service.remoteRenderer)
-          else
-            Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    isScreen
-                        ? Icons.desktop_windows_rounded
-                        : Icons.videocam_rounded,
-                    size: 48,
-                    color: Colors.white54,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _waitingForVideo
-                        ? 'Connecting…'
-                        : _isViewer
-                        ? 'No live video yet — join a share below.'
-                        : 'Preview appears here once sharing starts.',
-                    style: const TextStyle(color: Colors.white54),
-                    textAlign: TextAlign.center,
-                  ),
-                  if (_waitingForVideo) ...[
-                    const SizedBox(height: 12),
-                    const SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white70,
-                      ),
+    return GestureDetector(
+      onTap: (_live && (showLocal || showRemote)) ? _toggleFullscreen : null,
+      child: Container(
+        height: Responsive.hPct(context, 0.38),
+        decoration: BoxDecoration(
+          color: Colors.black,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (showLocal)
+              RTCVideoView(
+                _service.localRenderer,
+                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                mirror: widget.kind == ShareKind.camera,
+              )
+            else if (showRemote)
+              RTCVideoView(
+                _service.remoteRenderer,
+                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+              )
+            else
+              Center(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      isScreen
+                          ? Icons.desktop_windows_rounded
+                          : Icons.videocam_rounded,
+                      size: 48,
+                      color: Colors.white54,
                     ),
+                    const SizedBox(height: 8),
+                    Text(
+                      _waitingForVideo
+                          ? 'Connecting…'
+                          : _isViewer
+                          ? 'No live video yet — join a share below.'
+                          : 'Preview appears here once sharing starts.',
+                      style: const TextStyle(color: Colors.white54),
+                      textAlign: TextAlign.center,
+                    ),
+                    if (_waitingForVideo) ...[
+                      const SizedBox(height: 12),
+                      const SizedBox(
+                        width: 24,
+                        height: 24,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
-            ),
-          if (_live)
-            Positioned(
-              top: 12,
-              left: 12,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.red,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text(
-                  _waitingForVideo ? 'CONNECTING' : 'LIVE · $_elapsedLabel',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12,
+            if (_live)
+              Positioned(
+                top: 12,
+                left: 12,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.red,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    _waitingForVideo ? 'CONNECTING' : 'LIVE · $_elapsedLabel',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
                   ),
                 ),
               ),
-            ),
-        ],
+            if (_live && (showLocal || showRemote))
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton(
+                  onPressed: _toggleFullscreen,
+                  icon: const Icon(
+                    Icons.fullscreen_rounded,
+                    color: Colors.white,
+                  ),
+                  tooltip: 'Fullscreen',
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

@@ -63,7 +63,21 @@ class NotificationService {
   NotificationService._();
   static final NotificationService instance = NotificationService._();
 
-  static const _messagesChannelId = 'buraq_messages';
+  /// v1.4.14: the channel id is `buraq_messages_v2`, NOT the old
+  /// `buraq_messages`. Root cause of the silent messages: Android
+  /// FREEZES a notification channel's sound/importance the first
+  /// time it is created — later app updates can never change it.
+  /// The old channel was created by an early build, so whatever
+  /// sound (or silence) it was born with is what the phone still
+  /// plays, no matter what the code says now. A new channel id
+  /// creates a FRESH channel with the system default sound, i.e.
+  /// the tone the user selected in the phone's own settings.
+  /// The old channel stays in the system settings (harmless, and
+  /// deleting channels needs the plugin's delete API — not worth
+  /// the churn). The calls channel is unchanged: its sound is a
+  /// one-shot notification sound and the real incoming ringtone is
+  /// the native looped player in CallService.
+  static const _messagesChannelId = 'buraq_messages_v2';
   static const _callsChannelId = 'buraq_calls';
 
   /// Channel ids, public so the FCM background handler in main.dart
@@ -213,6 +227,24 @@ class NotificationService {
         visibility: NotificationVisibility.public,
       );
 
+  /// The phone's selected message/notification tone, played once
+  /// (v1.4.14). Used when a message arrives while its chat is
+  /// OPEN — no notification is shown then, so the channel sound
+  /// never fires and the arrival was silent. The sound comes from
+  /// the device (RingtoneManager TYPE_NOTIFICATION via MainActivity's
+  /// "burak/ringtone" channel), never a hard-coded asset, and it
+  /// plays on the notification stream, so Silent mode stays silent
+  /// and the volume follows the phone. Best-effort: a failure just
+  /// means no tone, never a crash.
+  static const _ringtoneChannel = MethodChannel('burak/ringtone');
+
+  Future<void> playMessageTone() async {
+    if (kIsWeb) return;
+    try {
+      await _ringtoneChannel.invokeMethod<bool>('playNotificationSound');
+    } catch (_) {}
+  }
+
   /// Fast background message notification. Shows the sender + a
   /// short preview (never the full E2EE payload — the preview is
   /// what the app already displays in the chat list). Each chat
@@ -300,9 +332,7 @@ class NotificationService {
   /// system drops every banner silently and the plugin cannot tell
   /// us. Fail-open (true) on web / channel errors: never block
   /// messaging on a check that could not run.
-  static const _notificationsChannel = MethodChannel(
-    'burak/notifications',
-  );
+  static const _notificationsChannel = MethodChannel('burak/notifications');
 
   Future<bool> areNotificationsEnabled() async {
     if (kIsWeb) return true;

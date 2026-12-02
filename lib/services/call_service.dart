@@ -72,6 +72,10 @@ class CallService {
     _pipChannel.setMethodCallHandler((call) async {
       if (call.method == 'pipChanged') {
         isInPip.value = call.arguments as bool? ?? false;
+      } else if (call.method == 'pipDismissed') {
+        // v1.4.15: the PiP window was closed/dismissed (the activity
+        // is finishing) — NOT a hangup. Keep the whole call alive.
+        unawaited(onPipDismissed());
       }
       return null;
     });
@@ -187,6 +191,14 @@ class CallService {
 
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
+
+  /// The peer's stream, kept (v1.4.15) so the remote video can be
+  /// re-bound after the FlutterView is recreated (PiP dismiss /
+  /// activity relaunch). onTrack used to set the renderer and drop
+  /// the stream — after a view recreation there was then no way to
+  /// re-attach it, so the returning call could show a black remote
+  /// video even though the PeerConnection was still alive.
+  MediaStream? _remoteStream;
   Map<String, dynamic>? _pendingOffer;
 
   /// ICE candidates that arrived before the remote description was
@@ -386,6 +398,26 @@ class CallService {
   /// silent catch is why a missing/failed ringtone could never be
   /// diagnosed. A silent call is still better than a crashed one.
   ///
+  /// v1.4.14 — NATIVE FIRST, asset fallback. The user hears NO
+  /// ringback at all in testing, although the code has called
+  /// _playRing('ringback.wav') since v1.1.24 and the asset itself
+  /// is fine (2 s loop, 88% peak). The remaining suspect is the
+  /// audioplayers path: it plays through an AudioPlayer whose
+  /// audio-focus request loses to WebRTC's MODE_IN_COMMUNICATION
+  /// session (started by getUserMedia before the ring starts), so
+  /// the player is ducked/paused into silence — and nothing in
+  /// the code could ever see it, because audioplayers reports no
+  /// error for a focus-ducked player. The fix plays the sound
+  /// natively instead: MainActivity's "burak/ringtone" channel
+  /// uses android.media.MediaPlayer, which is not subject to that
+  /// focus dance — incoming calls play the DEVICE's own ringtone
+  /// (what the user picked in the phone's settings), outgoing
+  /// calls play the bundled ringback.wav, both looped, both loud
+  /// on the speaker, both audible backgrounded/locked. When the
+  /// native player fails (no default ringtone, old build), the
+  /// audioplayers path below is the fallback — never silence by
+  /// default. Both paths stop on EVERY end path via _stopRing.
+  ///
   /// Both sounds ALWAYS play loud on the speaker (v1.4.11).
   /// The old code routed the outgoing ringback through the call's
   /// audio route — earpiece for a voice call — but while the phone
@@ -401,7 +433,33 @@ class CallService {
   /// AudioContext still asks for the speaker as well. The in-call
   /// route (earpiece for voice, speaker for video) is applied when
   /// the call connects instead (_applyCallRoute).
+  static const _ringtoneChannel = MethodChannel('burak/ringtone');
+  bool _nativeRingPlaying = false;
+
+  Future<bool> _playNativeRing(String asset) async {
+    try {
+      final ok = await _ringtoneChannel.invokeMethod<bool>(
+        asset == 'ringtone.wav' ? 'playSystemRingtone' : 'playAssetRingback',
+      );
+      if (ok == true) {
+        _nativeRingPlaying = true;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<void> _stopNativeRing() async {
+    if (!_nativeRingPlaying) return;
+    _nativeRingPlaying = false;
+    try {
+      await _ringtoneChannel.invokeMethod<bool>('stopRingtone');
+    } catch (_) {}
+  }
+
   Future<void> _playRing(String asset) async {
+    // Native first (device ringtone / native ringback) — see above.
+    if (await _playNativeRing(asset)) return;
     try {
       await _ringPlayer.stop();
       await _ringPlayer.setVolume(1.0);
@@ -426,6 +484,9 @@ class CallService {
   }
 
   Future<void> _stopRing() async {
+    // Stop the native player too (v1.4.14) — it loops on its own
+    // and would otherwise ring forever after the call ends.
+    unawaited(_stopNativeRing());
     try {
       await _ringPlayer.stop();
     } catch (_) {}
@@ -1255,7 +1316,8 @@ class CallService {
     };
     _pc!.onTrack = (event) {
       if (event.streams.isNotEmpty) {
-        remoteRenderer.srcObject = event.streams[0];
+        _remoteStream = event.streams[0];
+        remoteRenderer.srcObject = _remoteStream;
       }
     };
     _pc!.onConnectionState = (state) {
@@ -1622,6 +1684,112 @@ class CallService {
     } catch (_) {}
   }
 
+  /// PiP window closed / dismissed (v1.4.15) — MainActivity sends
+  /// this when the PiP window goes away AND the activity is
+  /// finishing, and again from onDestroy as a backup. It is NEVER
+  /// a hangup: the user only closed the small window. The whole
+  /// PeerConnection stays alive — audio sender AND video sender —
+  /// so the peer keeps hearing me AND keeps seeing my live video.
+  /// Idempotent (the signal can arrive twice: mode-change + destroy)
+  /// and a no-op when no call is live.
+  /// * PiP is switched off for the dying activity instance, so a
+  ///   relaunch does not pop straight back into a PiP window the
+  ///   user just closed; [onAppResumed] re-arms it for the next
+  ///   Home press while the call is still live.
+  /// * The foreground service is re-started (idempotent) and the
+  ///   persisted session refreshed, so the process stays anchored
+  ///   and a later relaunch can still rejoin the same call.
+  Future<void> onPipDismissed() async {
+    isInPip.value = false;
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected) {
+      return;
+    }
+    try {
+      await _pipChannel.invokeMethod<bool>('setPipEnabled', {'enabled': false});
+    } catch (_) {}
+    unawaited(_startCallForegroundService());
+    unawaited(_persistCallSession());
+  }
+
+  /// The activity went away under a live call (v1.4.15, Dart
+  /// `AppLifecycleState.detached` — the engine is detaching because
+  /// the PiP window was dismissed or the activity was destroyed).
+  /// No UI exists to touch here; just keep the call anchored: the
+  /// foreground service is re-started and the session re-persisted.
+  /// No-op when no call is live. Never hangs up, never stops the
+  /// camera, never touches the PeerConnection.
+  Future<void> onActivityDetached() async {
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected) {
+      return;
+    }
+    unawaited(_startCallForegroundService());
+    unawaited(_persistCallSession());
+  }
+
+  /// Re-bind both video renderers to their live streams (v1.4.15).
+  /// When the FlutterView is recreated (PiP dismiss → activity
+  /// relaunch, or a plain return to the app), the native textures
+  /// behind the renderers are gone, so the video can come back
+  /// black even though the PeerConnection never died. Re-setting
+  /// srcObject re-attaches the renderers to the streams that are
+  /// still flowing. No-op when nothing is streaming. Safe to call
+  /// repeatedly (CallScreen calls it on open, main.dart on resume).
+  Future<void> reattachRenderers() async {
+    try {
+      if (!renderersReadyNotifier.value) {
+        await localRenderer.initialize();
+        await remoteRenderer.initialize();
+        renderersReadyNotifier.value = true;
+      }
+    } catch (_) {}
+    try {
+      if (_localStream != null) localRenderer.srcObject = _localStream;
+    } catch (_) {}
+    try {
+      if (_remoteStream != null) remoteRenderer.srcObject = _remoteStream;
+    } catch (_) {}
+  }
+
+  /// Make sure my camera is still SENDING (v1.4.15, the user's
+  /// clarification: the peer must keep SEEING my video after PiP
+  /// closes, not just hear me). If a video track exists and I did
+  /// NOT turn the camera off myself ([isVideoOn] is true) but the
+  /// track somehow ended up disabled — e.g. the plugin paused the
+  /// capturer across the activity teardown — re-enable it. A
+  /// user-toggled camera-off is always respected (track stays
+  /// disabled). Never stops or disposes a track here.
+  void ensureLocalTracksLive() {
+    if (!isVideo || !isVideoOn.value) return;
+    for (final track
+        in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+      try {
+        if (!track.enabled) track.enabled = true;
+      } catch (_) {}
+    }
+  }
+
+  /// The app came back to the foreground with a live call (v1.4.15).
+  /// Called from main.dart on resume. Re-binds the videos (they can
+  /// come back black after a view recreation), makes sure my camera
+  /// is still sending, re-arms PiP for the next Home press (the new
+  /// MainActivity instance starts with pipEnabled == false and
+  /// nothing else re-enables it), and re-anchors the foreground
+  /// service + persisted session. Never starts a new call, never
+  /// rings the peer again.
+  Future<void> onAppResumed() async {
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected) {
+      return;
+    }
+    await reattachRenderers();
+    ensureLocalTracksLive();
+    unawaited(_syncPipEnabled());
+    unawaited(_startCallForegroundService());
+    unawaited(_persistCallSession());
+  }
+
   /// Save the live call so a relaunch after a swipe-away / process
   /// kill can rejoin it. Fire-and-forget; never throws.
   Future<void> _persistCallSession() async {
@@ -1835,6 +2003,15 @@ class CallService {
     elapsed.value = Duration.zero;
     _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       elapsed.value = elapsed.value + const Duration(seconds: 1);
+      // v1.4.15: re-persist the live call every 30 s. The rejoin
+      // window (120 s) used to run from the last save — start /
+      // answer / connect only — so a call older than 2 minutes
+      // that died (PiP dismiss + process kill) could never rejoin
+      // and just ended. Refreshing the timestamp keeps any
+      // still-live call rejoinable for its whole duration.
+      if (elapsed.value.inSeconds % 30 == 0) {
+        unawaited(_persistCallSession());
+      }
     });
   }
 
@@ -1871,6 +2048,7 @@ class CallService {
       await _pc?.close();
     } catch (_) {}
     _pc = null;
+    _remoteStream = null;
     await _stopLocalMedia();
     remoteRenderer.srcObject = null;
     try {

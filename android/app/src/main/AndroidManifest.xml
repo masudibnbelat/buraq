@@ -31,16 +31,24 @@
         <service
             android:name=".MediaProjectionService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|camera" />
         <!-- Ongoing call (v1.4.12): a foreground service of type
              phoneCall keeps the WebRTC audio alive when the user
              leaves the app — without it Android cut the call on
              backgrounding. Started/stopped from Dart via the
-             "burak/call" channel in MainActivity. -->
+             "burak/call" channel in MainActivity.
+             v1.4.15: phoneCall|camera|microphone — phoneCall alone
+             covers the mic for a call, but NOT the camera: once the
+             activity is gone (PiP dismissed) the process is
+             backgrounded, and on Android 12+ a backgrounded process
+             needs the matching FGS type to keep using the camera.
+             Without the camera type the video sender could lose
+             camera access when PiP closed, so the peer saw a frozen
+             / black frame while the audio kept going. -->
         <service
             android:name=".CallForegroundService"
             android:exported="false"
-            android:foregroundServiceType="phoneCall" />
+            android:foregroundServiceType="phoneCall|camera|microphone" />
         <!-- In-app update: shares the downloaded APK (in the app
              cache dir) with the system installer. See
              res/xml/filepaths.xml and MainActivity's "burak/install"
@@ -89,5 +97,14 @@
     <!-- Screen Share (MediaProjection) on Android 14+ needs its own
          foreground-service type, or the capture is refused. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Camera Share (v1.4.14): the camera foreground-service type
+         keeps the camera capture alive when the app is backgrounded
+         or swiped from Recents. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- Ongoing call (v1.4.15): the call foreground service is now
+         phoneCall|camera|microphone, so the microphone type must be
+         declared too or Android 14+ refuses to start it with that
+         type. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 </manifest>

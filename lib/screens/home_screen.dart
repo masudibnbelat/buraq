@@ -105,6 +105,7 @@ class _HomeScreenState extends State<HomeScreen> {
     // fresh saved call.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_maybeRejoinCall());
+      unawaited(_maybeReportStaleShare());
     });
     _pages = <Widget>[
       ChatListPage(
@@ -123,10 +124,35 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _maybeRejoinCall() async {
     final rejoined = await CallService.instance.tryRejoinPersistedCall();
-    if (!mounted || !rejoined) return;
-    Navigator.of(
+    if (!mounted) return;
+    // v1.4.15: show the full call screen again when a call is live
+    // but no CallScreen is open — either because this relaunch
+    // rejoined a call that died with the process (`rejoined`), or
+    // because the engine survived a PiP dismiss / activity teardown
+    // but the widget tree was rebuilt and the live call lost its
+    // screen. Guarded by CallScreen.isOpen, so this can never
+    // stack a second call screen on top of the live one.
+    if (CallScreen.isOpen) return;
+    if (rejoined ||
+        CallService.instance.status.value == CallStatus.calling ||
+        CallService.instance.status.value == CallStatus.connected) {
+      Navigator.of(
+        context,
+      ).push(MaterialPageRoute(builder: (_) => const CallScreen()));
+    }
+  }
+
+  /// v1.4.14: a host share that was live when the app process died
+  /// (Force Stop / OS kill) cannot be resumed — the capture is
+  /// gone. Tell the user plainly instead of leaving them wondering
+  /// why the viewers see nothing.
+  Future<void> _maybeReportStaleShare() async {
+    final kind = await ShareService.instance.consumeStaleHostShare();
+    if (!mounted || kind == null) return;
+    showInfoSnack(
       context,
-    ).push(MaterialPageRoute(builder: (_) => const CallScreen()));
+      'Your ${kind == 'camera' ? 'camera' : 'screen'} share ended when the app was closed. Start it again to share.',
+    );
   }
 
   @override
@@ -1033,6 +1059,12 @@ class _ChatListPageState extends State<ChatListPage> {
           );
         }
       }());
+    } else {
+      // v1.4.14: the message arrived while this chat is OPEN — no
+      // notification is shown, so nothing would sound. Play the
+      // phone's selected message tone once (same tone the
+      // notification channel would have played).
+      unawaited(NotificationService.instance.playMessageTone());
     }
 
     // Missed call (stored by the server when the call signal found

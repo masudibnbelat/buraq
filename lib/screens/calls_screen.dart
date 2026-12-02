@@ -25,6 +25,14 @@ import '../widgets/common.dart';
 class CallScreen extends StatefulWidget {
   const CallScreen({super.key});
 
+  /// True while a CallScreen is on the navigation stack (v1.4.15).
+  /// Home / main.dart use this to avoid pushing a second CallScreen
+  /// on top of the live one when the app returns from PiP / a
+  /// relaunch — and to know when the live call has NO screen open,
+  /// so one must be pushed. Set in initState, cleared in dispose.
+  static bool get isOpen => _openCount > 0;
+  static int _openCount = 0;
+
   @override
   State<CallScreen> createState() => _CallScreenState();
 }
@@ -50,6 +58,7 @@ class _CallScreenState extends State<CallScreen>
   @override
   void initState() {
     super.initState();
+    CallScreen._openCount++;
     _svc.status.addListener(_onStatus);
     // Rebuild when the renderers become ready or the peer starts
     // ringing (v1.1.34): both are state the status builder would
@@ -70,6 +79,17 @@ class _CallScreenState extends State<CallScreen>
     )..repeat();
     if (_svc.status.value == CallStatus.ended) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _leave());
+    }
+    // v1.4.15: returning to the call after PiP was dismissed (or
+    // the activity was recreated) can leave both videos black even
+    // though the PeerConnection never died — the native textures
+    // behind the renderers are gone with the old view. Re-bind the
+    // live local + remote streams to the renderers now.
+    if (_svc.status.value == CallStatus.calling ||
+        _svc.status.value == CallStatus.connected) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => unawaited(_svc.reattachRenderers()),
+      );
     }
     _loadPeerAvatar();
   }
@@ -537,6 +557,7 @@ class _CallScreenState extends State<CallScreen>
 
   @override
   void dispose() {
+    CallScreen._openCount--;
     _pulse.dispose();
     _svc.status.removeListener(_onStatus);
     _svc.isInPip.removeListener(_onMediaReady);

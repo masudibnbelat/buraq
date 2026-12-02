@@ -20,6 +20,7 @@ import 'services/chat_service.dart';
 import 'services/fcm_service.dart';
 import 'services/friend_requests.dart';
 import 'services/notification_service.dart';
+import 'services/share_service.dart';
 import 'theme/app_theme.dart';
 
 /// Navigator key for the whole app — notification taps are handled
@@ -454,6 +455,17 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     NotificationService.isAppInForeground = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) {
+      // v1.4.15: back from PiP dismiss / background with a LIVE
+      // call — re-bind the videos (they can come back black after
+      // the view was recreated), make sure my camera is still
+      // sending, re-arm PiP for the next Home press, and re-anchor
+      // the foreground service + persisted session. Never starts a
+      // new call, never rings the peer again.
+      final liveCall = CallService.instance;
+      if (liveCall.status.value == CallStatus.calling ||
+          liveCall.status.value == CallStatus.connected) {
+        unawaited(liveCall.onAppResumed());
+      }
       // The socket may have died while backgrounded (Render sleep,
       // network switch, Doze) — reconnect at once instead of
       // leaving messages queued until the app is killed.
@@ -474,6 +486,20 @@ class _SignalCloneAppState extends State<SignalCloneApp>
         });
       }
     }
+    // v1.4.15: engine detaching under a LIVE call (PiP dismissed /
+    // activity destroyed). The engine itself survives (cached
+    // engine), but this is the last Dart-side signal before the
+    // view goes away — re-anchor the foreground service and
+    // re-persist the call so the process and the rejoin path both
+    // survive the teardown. Never a hangup.
+    if (state == AppLifecycleState.detached) {
+      final liveCall = CallService.instance;
+      if (liveCall.status.value == CallStatus.calling ||
+          liveCall.status.value == CallStatus.connected) {
+        unawaited(liveCall.onActivityDetached());
+      }
+      return;
+    }
     if (!_loggedIn || !AppLockService.instance.enabled) return;
     // v1.4.12: NEVER lock over a live call. Locking rebuilds the
     // app home to the lock screen, which drops the CallScreen route
@@ -484,6 +510,17 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     if (callStatus == CallStatus.calling ||
         callStatus == CallStatus.connected ||
         callStatus == CallStatus.incoming) {
+      return;
+    }
+    // v1.4.14: NEVER lock over a live SHARE either. Same reason as
+    // a call: locking rebuilds the app home to the lock screen,
+    // which drops the ShareScreen route — and the share's
+    // foreground service is not the thing that dies, the route is.
+    // (The share itself keeps running behind the lock screen only
+    // if the route survives; dropping it would strand the host
+    // with a live share they cannot stop from the app.)
+    final shareState = ShareService.instance.state.value;
+    if (shareState == ShareState.live || shareState == ShareState.starting) {
       return;
     }
     final delay = AppLockService.instance.lockDelaySeconds;

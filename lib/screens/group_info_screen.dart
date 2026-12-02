@@ -140,8 +140,36 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     );
   }
 
+  Future<void> _toggleAdmin(String username) async {
+    if (!_iAmAdmin) return;
+    final isAdmin = _meta!.isAdmin(username);
+    if (!isAdmin) {
+      await _meta!.setAdmin(username, true);
+      if (mounted) {
+        setState(() {});
+        showInfoSnack(context, '@$username is now an admin.');
+      }
+      return;
+    }
+    final ok = await _meta!.setAdmin(username, false);
+    if (!mounted) return;
+    setState(() {});
+    showInfoSnack(
+      context,
+      ok
+          ? '@$username is now a member.'
+          : 'A group must keep at least one admin.',
+    );
+  }
+
   Future<void> _removeMember(String username) async {
     if (!_iAmAdmin || username == _me) return;
+    // Last-admin guard: removing the only admin would leave the
+    // group with no admin at all.
+    if (!_meta!.canRemove(username)) {
+      showInfoSnack(context, 'A group must keep at least one admin.');
+      return;
+    }
     final yes = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -423,49 +451,107 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
-            for (final u in _members)
-              ListTile(
-                leading: CircleAvatar(
-                  backgroundColor: scheme.primaryContainer,
-                  child: Text(
-                    u.isEmpty ? '?' : u[0].toUpperCase(),
-                    style: TextStyle(color: scheme.primary),
-                  ),
-                ),
-                title: Text(
-                  _meta?.nicknames[u] ?? '@$u',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: Text(
-                  [
-                    if (_meta?.isAdmin(u) ?? false) 'Admin',
-                    if (u == _me) 'You',
-                    if (_meta?.nicknames[u] != null) '@$u',
-                  ].join(' · '),
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.edit_rounded, size: 20),
-                      tooltip: 'Nickname',
-                      onPressed: () => _editNickname(u),
-                    ),
-                    if (_iAmAdmin && u != _me)
-                      IconButton(
-                        icon: const Icon(Icons.remove_circle_outline_rounded),
-                        tooltip: 'Remove',
-                        onPressed: () => _removeMember(u),
+            // v1.4.14 — one clean row per member: avatar, name,
+            // role pill, and (admins only) one ⋮ menu with every
+            // admin action. Members see no menu at all — the
+            // actions are hidden AND blocked in _toggleAdmin /
+            // _removeMember, not just hidden.
+            Card(
+              margin: EdgeInsets.zero,
+              child: Column(
+                children: [
+                  for (final u in _members)
+                    ListTile(
+                      leading: CircleAvatar(
+                        backgroundColor: scheme.primaryContainer,
+                        child: Text(
+                          u.isEmpty ? '?' : u[0].toUpperCase(),
+                          style: TextStyle(color: scheme.primary),
+                        ),
                       ),
-                  ],
-                ),
+                      title: Text(
+                        _meta?.nicknames[u] ?? '@$u',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: _meta?.nicknames[u] != null
+                          ? Text('@$u${u == _me ? ' · You' : ''}')
+                          : (u == _me ? const Text('You') : null),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          // Role pill: blue = admin, grey = member.
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: (_meta?.isAdmin(u) ?? false)
+                                  ? scheme.primary
+                                  : scheme.surfaceContainerHigh,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              (_meta?.isAdmin(u) ?? false) ? 'Admin' : 'Member',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: (_meta?.isAdmin(u) ?? false)
+                                    ? scheme.onPrimary
+                                    : scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                          if (_iAmAdmin && u != _me)
+                            PopupMenuButton<String>(
+                              icon: const Icon(Icons.more_vert_rounded),
+                              tooltip: 'Member actions',
+                              onSelected: (v) {
+                                if (v == 'admin') {
+                                  _toggleAdmin(u);
+                                } else if (v == 'nick') {
+                                  _editNickname(u);
+                                } else if (v == 'remove') {
+                                  _removeMember(u);
+                                }
+                              },
+                              itemBuilder: (ctx) => [
+                                PopupMenuItem(
+                                  value: 'admin',
+                                  child: Text(
+                                    (_meta?.isAdmin(u) ?? false)
+                                        ? 'Remove admin'
+                                        : 'Make admin',
+                                  ),
+                                ),
+                                const PopupMenuItem(
+                                  value: 'nick',
+                                  child: Text('Set nickname'),
+                                ),
+                                const PopupMenuItem(
+                                  value: 'remove',
+                                  child: Text('Remove from group'),
+                                ),
+                              ],
+                            )
+                          else if (u == _me)
+                            IconButton(
+                              icon: const Icon(Icons.edit_rounded, size: 20),
+                              tooltip: 'Nickname',
+                              onPressed: () => _editNickname(u),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
               ),
+            ),
             if (!_iAmAdmin)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: Text(
-                  'Only the group admin can add or remove members and change the name.',
+                  'Only the group admin can add or remove members, change the name, or make someone an admin.',
                   style: TextStyle(
                     fontSize: 12,
                     color: scheme.onSurfaceVariant,
@@ -488,7 +574,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
             ),
             const SizedBox(height: 12),
             Text(
-              'Group management is local to this phone for now — the server has no rename / add / remove endpoints yet.',
+              'Group management is local to this phone for now — the server has no rename / add / remove / admin endpoints yet. Admin changes, nicknames and pins show on this phone only.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
             ),

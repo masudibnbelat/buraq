@@ -38,10 +38,27 @@ class CallForegroundService : Service() {
         val notification = buildNotification()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // v1.4.15: phoneCall | camera | microphone. phoneCall
+                // alone covers the mic for a call, but NOT the camera:
+                // once the activity is gone (PiP dismissed) the
+                // process is backgrounded, and on Android 12+ a
+                // backgrounded process needs the matching FGS type
+                // to keep using the camera. Without the camera type
+                // the video sender could lose camera access when
+                // PiP closed, so the peer saw a frozen / black frame
+                // while the audio kept going. CAMERA needs API 29+,
+                // MICROPHONE API 30+ — both are guarded, and the
+                // manifest declares phoneCall|camera|microphone plus
+                // the FOREGROUND_SERVICE_MICROPHONE permission.
+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL,
+                    type,
                 )
             } else {
                 @Suppress("DEPRECATION")

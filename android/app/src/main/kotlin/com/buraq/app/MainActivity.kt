@@ -2,8 +2,15 @@
 package com.buraq.app
 
 import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.Intent
+import android.content.res.AssetFileDescriptor
 import android.content.res.Configuration
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -13,6 +20,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineCache
+import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
@@ -27,9 +36,60 @@ class MainActivity : FlutterActivity() {
     private var pipEnabled = false
     private var pipChannel: MethodChannel? = null
 
+    // v1.4.15: true while a 1-1 call's PeerConnection is live (set
+    // from Dart through the "burak/call" channel). onDestroy uses
+    // it to tell a real hangup apart from the activity merely
+    // dying under a live call (PiP dismissed): in the second case
+    // the foreground service must be kept / re-started, never
+    // stopped, and Dart must be told the PiP window went away so
+    // it can keep the whole PeerConnection alive.
+    private var callLive = false
+
+    // Native ringtones (v1.4.14, channel "burak/ringtone"): the
+    // device's own ringtone + the caller's ringback, played with
+    // android.media.MediaPlayer so they keep ringing when the app
+    // is backgrounded and are not subject to the audioplayers
+    // audio-focus pausing that silenced the old Dart ringback.
+    // One player per sound; stopRingtone releases both.
+    private var systemRingtonePlayer: MediaPlayer? = null
+    private var ringbackPlayer: MediaPlayer? = null
+    private var notificationRingtone: Ringtone? = null
+
+    // CACHED FLUTTER ENGINE (v1.4.14) — the Recents-swipe fix for
+    // calls AND share. Root cause of "swipe from Recents cuts the
+    // call / freezes the share": a FlutterActivity DESTROYS its
+    // engine on destroy by default, so swiping the task away killed
+    // the whole Dart isolate — PeerConnection, capture tracks and
+    // socket all died in the same instant, even though the
+    // foreground service kept the PROCESS alive. The service was
+    // never the problem; the engine was. With a cached engine the
+    // activity only detaches its view on destroy and Dart keeps
+    // running in the background process (anchored by the call /
+    // share foreground service), so the media keeps flowing and
+    // reopening the app re-attaches to the SAME live call/share
+    // screen. When nothing is live there is no foreground service,
+    // so Android still kills the idle process normally — no
+    // behaviour change when idle. A true Force Stop still kills
+    // everything; the rejoin paths are the fallback then.
+    override fun provideFlutterEngine(context: Context): FlutterEngine? {
+        FlutterEngineCache.getInstance().get(ENGINE_CACHE_ID)?.let { return it }
+        val engine = FlutterEngine(context)
+        engine.dartExecutor.executeDartEntrypoint(
+            DartExecutor.DartEntrypoint.createDefault(),
+        )
+        FlutterEngineCache.getInstance().put(ENGINE_CACHE_ID, engine)
+        return engine
+    }
+
+    override fun shouldDestroyEngineWithHost(): Boolean = false
+
+    companion object {
+        private const val ENGINE_CACHE_ID = "buraq_engine"
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (!pipEnabled) return
+        if (!pipEnabled || isFinishing) return
         try {
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(9, 16))
@@ -51,7 +111,54 @@ class MainActivity : FlutterActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        // v1.4.15: PiP CLOSE must never end the call. Closing the
+        // PiP window finishes this activity, and until now nothing
+        // told Dart that apart from the plain pipChanged(false) —
+        // which is ALSO what expanding back to fullscreen sends.
+        // The two are told apart here: expanding leaves the
+        // activity alive (isFinishing == false), dismissing
+        // finishes it. Only the dismiss sends "pipDismissed", and
+        // Dart answers by keeping the whole PeerConnection alive
+        // (audio sender + video sender), re-starting the foreground
+        // service and re-persisting the call — never a hangup.
+        if (!isInPictureInPictureMode && isFinishing) {
+            try {
+                pipChannel?.invokeMethod("pipDismissed", null)
+            } catch (_: Exception) {
+            }
+        }
         pipChannel?.invokeMethod("pipChanged", isInPictureInPictureMode)
+    }
+
+    // v1.4.15: backup for the PiP-dismiss signal above — the mode
+    // callback may not fire on every device / Android version, but
+    // onDestroy with isFinishing always runs when the activity
+    // dies. If a call is live, the foreground service is re-started
+    // (idempotent — it is already running; this only anchors the
+    // process if the system dropped it) and Dart is told the PiP
+    // window went away. Nothing here ever stops the service or
+    // touches the engine: the cached engine (shouldDestroyEngine-
+    // WithHost == false) keeps Dart + the PeerConnection alive.
+    // A real hangup stops the service from Dart (_cleanup), never
+    // from here. The try/catch matters: starting a foreground
+    // service from a dying activity can throw on Android 12+
+    // (ForegroundServiceStartNotAllowedException) — the already
+    // running service still anchors the process then.
+    override fun onDestroy() {
+        if (isFinishing && callLive) {
+            try {
+                pipChannel?.invokeMethod("pipDismissed", null)
+            } catch (_: Exception) {
+            }
+            try {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, CallForegroundService::class.java),
+                )
+            } catch (_: Exception) {
+            }
+        }
+        super.onDestroy()
     }
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -108,30 +215,37 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
-        // Screen Share foreground service (channel "burak/share").
-        // MediaProjection on Android 14+ must run from a foreground
-        // service of type mediaProjection, and on Android 12/13 the
-        // capture dies without one. Dart calls startProjectionService
-        // BEFORE getDisplayMedia and stopProjectionService when the
-        // share ends. Both calls always answer true/false and never
-        // throw to Dart — a missing/failed service must never block
-        // the capture itself, which reports its own error.
+        // Screen/Camera Share foreground service (channel
+        // "burak/share"). v1.4.14: startShareService(kind) starts
+        // the service for BOTH kinds (screen = mediaProjection,
+        // camera = camera type) — camera share never had a service
+        // before, so backgrounding stopped the camera at once.
+        // The old start/stopProjectionService names still work
+        // (screen). Dart calls start BEFORE the capture and stop
+        // when the share ends. Both calls always answer true/false
+        // and never throw to Dart — a missing/failed service must
+        // never block the capture itself, which reports its own
+        // error.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/share")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "startProjectionService" -> {
+                    "startShareService", "startProjectionService" -> {
                         try {
+                            val kind =
+                                call.argument<String>("kind") ?: "screen"
                             val intent = Intent(
                                 this,
                                 MediaProjectionService::class.java,
-                            )
+                            ).apply {
+                                putExtra("share_kind", kind)
+                            }
                             ContextCompat.startForegroundService(this, intent)
                             result.success(true)
                         } catch (e: Exception) {
                             result.success(false)
                         }
                     }
-                    "stopProjectionService" -> {
+                    "stopShareService", "stopProjectionService" -> {
                         try {
                             stopService(
                                 Intent(this, MediaProjectionService::class.java),
@@ -140,6 +254,33 @@ class MainActivity : FlutterActivity() {
                         } catch (e: Exception) {
                             result.success(false)
                         }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        // Native ringtones (channel "burak/ringtone", v1.4.14).
+        // playSystemRingtone: the DEVICE's own ringtone (what the
+        // user picked in the phone's settings) for incoming calls,
+        // looped, loud on the speaker. playAssetRingback: the
+        // bundled ringback.wav for outgoing calls, looped, speaker.
+        // playNotificationSound: the phone's selected notification
+        // tone, once, for an incoming message while the chat is
+        // open (no notification is shown then). stopRingtone ends
+        // both looped players. Every method answers true/false and
+        // never throws to Dart — Dart falls back to its bundled
+        // audioplayers sounds when the native player fails.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/ringtone")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "playSystemRingtone" -> result.success(playSystemRingtone())
+                    "playAssetRingback" -> result.success(playAssetRingback())
+                    "playNotificationSound" -> {
+                        playNotificationSound()
+                        result.success(true)
+                    }
+                    "stopRingtone" -> {
+                        stopRingtonePlayers()
+                        result.success(true)
                     }
                     else -> result.notImplemented()
                 }
@@ -154,6 +295,10 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "startCallService" -> {
                         try {
+                            // v1.4.15: remember the call is live so
+                            // onDestroy can tell a PiP dismiss apart
+                            // from a real hangup.
+                            callLive = true
                             val intent = Intent(
                                 this,
                                 CallForegroundService::class.java,
@@ -166,6 +311,7 @@ class MainActivity : FlutterActivity() {
                     }
                     "stopCallService" -> {
                         try {
+                            callLive = false
                             stopService(
                                 Intent(this, CallForegroundService::class.java),
                             )
@@ -212,5 +358,120 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    // -- Native ringtones (v1.4.14) ----------------------------------
+    // The device's selected ringtone, looped, on the speaker.
+    // Returns false when there is no ringtone to play (Dart falls
+    // back to the bundled asset). The player lives in the app
+    // process, not the activity, so it keeps ringing while the app
+    // is backgrounded or locked. Silent / DND: the ring stream
+    // follows the ringer mode, so a silenced phone stays silent.
+    private fun playSystemRingtone(): Boolean {
+        stopRingtonePlayers()
+        return try {
+            val uri: Uri? = RingtoneManager.getDefaultUri(
+                RingtoneManager.TYPE_RINGTONE,
+            ) ?: return false
+            val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+            audioManager.isSpeakerphoneOn = true
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                setDataSource(applicationContext, uri)
+                isLooping = true
+                prepare()
+            }
+            systemRingtonePlayer = player
+            player.start()
+            true
+        } catch (_: Exception) {
+            stopRingtonePlayers()
+            false
+        }
+    }
+
+    // The bundled ringback.wav (assets/ringback.wav), looped, on
+    // the speaker — the caller hears ringing while the call goes
+    // out. Same fallback contract as playSystemRingtone.
+    private fun playAssetRingback(): Boolean {
+        stopRingtonePlayers()
+        return try {
+            val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+            audioManager.isSpeakerphoneOn = true
+            val fd: AssetFileDescriptor =
+                assets.openFd("flutter_assets/assets/ringback.wav")
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                setDataSource(fd.fileDescriptor, fd.startOffset, fd.length)
+                isLooping = true
+                prepare()
+            }
+            try {
+                fd.close()
+            } catch (_: Exception) {
+            }
+            ringbackPlayer = player
+            player.start()
+            true
+        } catch (_: Exception) {
+            stopRingtonePlayers()
+            false
+        }
+    }
+
+    // The phone's selected notification/message tone, once.
+    // Used for a message arriving while its chat is open (no
+    // notification is shown then, so nothing would sound).
+    // Best-effort: never throws.
+    private fun playNotificationSound() {
+        try {
+            notificationRingtone?.stop()
+            val uri: Uri? = RingtoneManager.getDefaultUri(
+                RingtoneManager.TYPE_NOTIFICATION,
+            ) ?: return
+            val ringtone = RingtoneManager.getRingtone(
+                applicationContext,
+                uri,
+            ) ?: return
+            notificationRingtone = ringtone
+            ringtone.play()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopRingtonePlayers() {
+        try {
+            systemRingtonePlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            systemRingtonePlayer?.release()
+        } catch (_: Exception) {
+        }
+        systemRingtonePlayer = null
+        try {
+            ringbackPlayer?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            ringbackPlayer?.release()
+        } catch (_: Exception) {
+        }
+        ringbackPlayer = null
+        try {
+            notificationRingtone?.stop()
+        } catch (_: Exception) {
+        }
+        notificationRingtone = null
     }
 }

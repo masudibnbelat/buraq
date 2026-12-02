@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/api_config.dart';
 import 'auth_service.dart';
@@ -168,7 +169,15 @@ class ShareService {
   Timer? _elapsedTimer;
   bool _renderersReady = false;
 
-  /// v1.4.12 — why the viewer "connected" but saw NOTHING:
+  /// v1.4.14 — why the viewer FROZE instead of ending (user repro):
+  /// * The host's Stop only sent `share-bye` over the live socket
+  ///   and then revoked the session — the revoke itself told NO
+  ///   viewer anything, and if that one signal frame was lost (or
+  ///   the host was swiped away and Dart died before sending it),
+  ///   the viewer sat on a dead PeerConnection showing the last
+  ///   frame forever. The server (v0.6.6) now pushes share-bye on
+  ///   revoke AND 10 s after a dead host socket, and the viewers
+  ///   below also end themselves on a dead connection.
   /// * ICE candidates arriving before the remote description was
   ///   set were added straight away, threw, and were swallowed by
   ///   `catch (_) {}` — the relay candidates that would have
@@ -187,6 +196,33 @@ class ShareService {
   Map<String, dynamic>? _pendingOffer;
   Timer? _remoteTrackTimer;
   bool _remoteTrackSeen = false;
+
+  /// v1.4.14 — dead-connection watchdog (viewer side): once the
+  /// remote track arrived, the old onConnectionState only reacted
+  /// to `failed`, so a host that vanished (swiped away, network
+  /// drop) left the viewer on a frozen frame — the PC sat in
+  /// `disconnected` forever. Now `disconnected` gets a 5 s grace
+  /// (a brief blip recovers), then the share ends; `failed` ends
+  /// at once. The timer is cancelled on `connected` and in
+  /// _cleanup.
+  Timer? _connectionWatchdog;
+
+  /// v1.4.14 — host capture watchdog: the local screen/camera
+  /// track going muted means the OS killed the capture (the
+  /// user stopped it from the system UI, or the activity died).
+  /// Polled every 2 s while live; 2 consecutive muted polls
+  /// (~4 s) act — camera re-captures silently, screen ends the
+  /// share cleanly (bye + revoke) so viewers see "Share ended"
+  /// instead of a frozen frame. Never fires while stopping.
+  Timer? _captureWatchdog;
+  int _mutedPolls = 0;
+  bool _recapturing = false;
+
+  /// v1.4.14 — a live HOST share, persisted so a relaunch can
+  /// tell the user their share died with the app (the capture
+  /// itself cannot be re-created without the user — screen share
+  /// needs the system prompt again). Cleared on every real stop.
+  static const _persistedShareKey = 'active_share_v1';
 
   Future<void> _flushPendingIce() async {
     if (_pc == null || _pendingIce.isEmpty) return;
@@ -236,27 +272,50 @@ class ShareService {
   String get _myUsername => AuthService.instance.username ?? '';
   String? get _token => AuthService.instance.token;
 
-  /// Native MediaProjection foreground service (MainActivity,
-  /// channel "burak/share"). Started BEFORE getDisplayMedia for
-  /// screen share only — Android 14+ refuses the capture without a
-  /// mediaProjection foreground service, and on Android 12/13 the
-  /// capture dies when the app leaves the foreground. Both calls
-  /// are best-effort and never throw: an old build without the
-  /// channel must not block the capture, which reports its own
-  /// error. Camera share never starts the service.
+  /// Native share foreground service (MainActivity, channel
+  /// "burak/share"). Started BEFORE the capture for BOTH kinds —
+  /// screen share needs the mediaProjection service on Android
+  /// 14+ (and on 12/13 the capture dies when the app leaves the
+  /// foreground), and camera share needs the camera service or
+  /// Android stops the camera when the app is backgrounded.
+  ///
+  /// v1.4.14: the old code only started it for screen share, and
+  /// the service was START_NOT_STICKY with no onTaskRemoved —
+  /// swiping the app from Recents killed the process AND the
+  /// service, so the share froze on the viewer's side at once.
+  /// The service is now START_STICKY with an explicit no-op
+  /// onTaskRemoved and a Stop action in its notification, so
+  /// Home / Recents swipe keeps the capture + WebRTC sending
+  /// alive (the Dart isolate itself survives the swipe because
+  /// MainActivity now uses a cached FlutterEngine — see
+  /// MainActivity.kt). A true Force Stop still kills the process;
+  /// then the server's 10 s dead-host grace ends the viewers
+  /// cleanly instead of freezing them.
+  ///
+  /// Both calls are best-effort and never throw: an old build
+  /// without the channel must not block the capture, which
+  /// reports its own error. Camera share never started the
+  /// service before v1.4.14 — that was the camera-survival bug.
   static const _shareChannel = MethodChannel('burak/share');
 
-  Future<void> _startProjectionService() async {
+  /// Start the foreground service for [kind] ("screen"/"camera").
+  Future<void> _startShareService() async {
     try {
-      await _shareChannel.invokeMethod<bool>('startProjectionService');
+      await _shareChannel.invokeMethod<bool>('startShareService', {
+        'kind': kind?.name ?? 'screen',
+      });
     } catch (_) {}
   }
 
-  Future<void> _stopProjectionService() async {
+  Future<void> _stopShareService() async {
     try {
-      await _shareChannel.invokeMethod<bool>('stopProjectionService');
+      await _shareChannel.invokeMethod<bool>('stopShareService');
     } catch (_) {}
   }
+
+  // Back-compat names for the old screen-only calls (v1.1.7).
+  Future<void> _startProjectionService() => _startShareService();
+  Future<void> _stopProjectionService() => _stopShareService();
 
   void ensureListening() {
     _signalSub ??= ChatService.instance.signals.listen(_onSignal);
@@ -316,6 +375,8 @@ class ShareService {
       }
       state.value = ShareState.live;
       _startElapsedTimer();
+      _armCaptureWatchdog();
+      unawaited(_persistShareSession());
       return created;
     } catch (e) {
       lastError = e is ShareException ? e.message : e.toString();
@@ -418,16 +479,29 @@ class ShareService {
 
   /// Stop sharing (host revokes the server session so the link dies)
   /// or leave a share (viewer). Safe to call when idle.
+  ///
+  /// v1.4.14: the bye is sent, then we WAIT ~350 ms before the
+  /// revoke — the old code fired the (async, unawaited) signal and
+  /// revoked + cleaned up in the same breath, so the bye frame
+  /// could still be sitting in the socket's send queue when the
+  /// session died. The server (v0.6.6) also pushes share-bye on
+  /// revoke now, so even a lost bye still ends the viewers — this
+  /// delay is the belt to that brace.
   Future<void> stopShare() async {
     final wasLive =
         state.value == ShareState.live || state.value == ShareState.starting;
     final roomId = session?.roomId;
+    var byeSent = false;
     if (wasLive && peerUsername.isNotEmpty) {
       _sendSignal({
         'kind': 'share-bye',
         'room_id': roomId ?? '',
         'from': _myUsername,
       });
+      byeSent = true;
+    }
+    if (byeSent && _roleIsHost) {
+      await Future.delayed(const Duration(milliseconds: 350));
     }
     if (_roleIsHost && roomId != null) {
       try {
@@ -440,12 +514,13 @@ class ShareService {
     // The foreground service (screen share only) goes away with
     // the share — _cleanup already stops it; this is the same call
     // again for the stop path, and it is idempotent.
-    await _stopProjectionService();
+    await _stopShareService();
     state.value = ShareState.ended;
     session = null;
     peerUsername = '';
     peerDisplayName = '';
     incomingInvite.value = null;
+    unawaited(_clearPersistedShare());
   }
 
   /// Back to idle after the ended screen has been shown.
@@ -504,6 +579,10 @@ class ShareService {
         );
       }
     } else {
+      // Camera share: start the foreground service FIRST too
+      // (v1.4.14 — camera had no service, so backgrounding or a
+      // Recents swipe stopped the camera at once).
+      await _startShareService();
       try {
         _localStream = await navigator.mediaDevices.getUserMedia({
           'audio': false,
@@ -516,6 +595,117 @@ class ShareService {
       }
     }
     localRenderer.srcObject = _localStream;
+  }
+
+  /// Persist / clear the live host share (see [_persistedShareKey]).
+  Future<void> _persistShareSession() async {
+    final s = session;
+    if (s == null || !_roleIsHost) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _persistedShareKey,
+        jsonEncode({
+          'room_id': s.roomId,
+          'kind': kind?.name ?? 'screen',
+          'saved_at_ms': DateTime.now().millisecondsSinceEpoch,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearPersistedShare() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_persistedShareKey);
+    } catch (_) {}
+  }
+
+  /// A host share that was live when the app process died (or was
+  /// swiped away and the OS killed it anyway). Returns its kind,
+  /// or null when there is none / it is stale (> 2 min — the
+  /// server's dead-host grace already ended it for the viewers
+  /// by then). The capture cannot be resumed without the user, so
+  /// the caller just tells them the share ended. Consumes the
+  /// record either way.
+  Future<String?> consumeStaleHostShare() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_persistedShareKey);
+      await prefs.remove(_persistedShareKey);
+      if (raw == null || raw.isEmpty) return null;
+      // A live share in THIS run is not stale — the service is
+      // still running and the viewers still see it.
+      if (state.value == ShareState.live) return null;
+      final m = jsonDecode(raw) as Map<String, dynamic>;
+      final savedAt = (m['saved_at_ms'] as num?)?.toInt() ?? 0;
+      if (DateTime.now().millisecondsSinceEpoch - savedAt > 120000) {
+        return null;
+      }
+      return (m['kind'] as String?) ?? 'screen';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Host capture watchdog (see [_captureWatchdog]). A muted local
+  /// video track means the OS ended the capture. Camera: silently
+  /// re-capture and swap the sender's track. Screen: the capture
+  /// cannot come back without the system prompt, so end the share
+  /// cleanly (viewers get share-bye, never a frozen frame).
+  void _armCaptureWatchdog() {
+    _captureWatchdog?.cancel();
+    _mutedPolls = 0;
+    _captureWatchdog = Timer.periodic(const Duration(seconds: 2), (_) async {
+      if (!_roleIsHost || state.value != ShareState.live || _recapturing) {
+        return;
+      }
+      final tracks = _localStream?.getVideoTracks() ?? const [];
+      final muted = tracks.isNotEmpty && tracks.every((t) => t.muted == true);
+      if (!muted) {
+        _mutedPolls = 0;
+        return;
+      }
+      _mutedPolls++;
+      if (_mutedPolls < 2) return;
+      _mutedPolls = 0;
+      if (kind == ShareKind.camera) {
+        _recapturing = true;
+        try {
+          final old = _localStream;
+          _localStream = null;
+          await _captureLocal();
+          final fresh = _localStream?.getVideoTracks().firstOrNull;
+          if (fresh != null && _pc != null) {
+            for (final sender in await _pc!.getSenders()) {
+              if (sender.track?.kind == 'video') {
+                try {
+                  await sender.replaceTrack(fresh);
+                } catch (_) {}
+              }
+            }
+          }
+          for (final track in old?.getTracks() ?? const []) {
+            try {
+              await track.stop();
+            } catch (_) {}
+          }
+          try {
+            await old?.dispose();
+          } catch (_) {}
+        } catch (_) {
+          // Re-capture failed (camera busy / gone) — end cleanly
+          // rather than streaming a dead track.
+          unawaited(stopShare());
+        } finally {
+          _recapturing = false;
+        }
+      } else {
+        // Screen capture is gone and cannot return without the
+        // system prompt — end it for everyone, cleanly.
+        unawaited(stopShare());
+      }
+    });
   }
 
   Future<void> _setupPeerConnection({required bool host}) async {
@@ -554,6 +744,40 @@ class ShareService {
             'try again.';
         this.state.value = ShareState.error;
         unawaited(stopShare());
+      } else if (state ==
+          RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+        // v1.4.14: the host vanished (swiped away / network drop)
+        // — the old code ignored `disconnected` entirely, so the
+        // viewer froze on the last frame. 5 s grace for a blip,
+        // then the share is over (viewers: ended, not error —
+        // the host simply stopped; host: error, it was not us).
+        _connectionWatchdog?.cancel();
+        _connectionWatchdog = Timer(const Duration(seconds: 5), () async {
+          if (this.state.value != ShareState.live) return;
+          if (_roleIsHost) {
+            lastError = 'Connection to the viewer was lost.';
+            this.state.value = ShareState.error;
+            await stopShare();
+          } else {
+            await _cleanup();
+            this.state.value = ShareState.ended;
+            session = null;
+            incomingInvite.value = null;
+          }
+        });
+      } else if (state ==
+          RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        _connectionWatchdog?.cancel();
+      }
+    };
+    _pc!.onRemoveTrack = (stream, track) {
+      // v1.4.14: the host's track was removed — the video is gone
+      // for good. End the viewer's screen instead of freezing it.
+      if (!_roleIsHost && state.value == ShareState.live) {
+        unawaited(_cleanup());
+        state.value = ShareState.ended;
+        session = null;
+        incomingInvite.value = null;
       }
     };
     if (host) {
@@ -735,6 +959,8 @@ class ShareService {
   Future<void> _cleanup() async {
     _elapsedTimer?.cancel();
     _remoteTrackTimer?.cancel();
+    _connectionWatchdog?.cancel();
+    _captureWatchdog?.cancel();
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _pendingOffer = null;
