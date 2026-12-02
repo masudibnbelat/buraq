@@ -39,7 +39,12 @@ dependencies:
   photo_manager: ^3.12.0
   camera: ^0.12.2
   image: ^4.13.1
-  video_compress: ^3.1.4
+  # v1.4.3: video_compress is VENDORED (plugins/video_compress) —
+  # the published 3.1.4 package is abandoned and its build.gradle
+  # applies kotlin-android, which AGP 9 rejects. Same code, only
+  # the Android build file was fixed. See plugins/video_compress/README.md.
+  video_compress:
+    path: plugins/video_compress
 
 dev_dependencies:
   flutter_test:

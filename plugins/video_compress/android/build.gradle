@@ -1,0 +1,77 @@
+// Location: plugins/video_compress/android/build.gradle
+// Vendored copy of video_compress 3.1.4 (pub.dev) with its
+// android/build.gradle rewritten for AGP 9.
+//
+// Why vendored: video_compress is abandoned (3.1.4 is the last
+// version, 2023) and its build.gradle unconditionally applies the
+// `kotlin-android` plugin, which AGP 9 rejects ("The
+// 'org.jetbrains.kotlin.android' plugin is no longer required for
+// Kotlin support since AGP 9.0"). The Dart + Kotlin + transcoder
+// code is untouched — only this build file changed.
+//
+// The conditional below is the same pattern photo_manager 3.12.0
+// (a plugin that already builds in this project) uses: on AGP 9+
+// the built-in Kotlin extension is used and `kotlin-android` is
+// NOT applied; on older AGP the old plugin is applied as before.
+group 'com.example.video_compress'
+version '1.0-SNAPSHOT'
+
+apply plugin: 'com.android.library'
+
+// AGP creates its built-in Kotlin extension when the Android
+// plugin is applied. Checking before this point always misdetects
+// the built-in path.
+def agpMajor =
+        com.android.Version.ANDROID_GRADLE_PLUGIN_VERSION.tokenize('.')[0] as int
+def builtInKotlinProperty = project.findProperty("android.builtInKotlin")
+// AGP 9+ enables built-in Kotlin by default when the property is absent.
+def builtInKotlinRequested = builtInKotlinProperty == null
+        ? agpMajor >= 9
+        : builtInKotlinProperty.toString().toBoolean()
+def hasKotlinExtension = project.extensions.findByName("kotlin") != null
+def useBuiltInKotlin = builtInKotlinRequested && hasKotlinExtension
+
+if (!useBuiltInKotlin) {
+    apply plugin: 'kotlin-android'
+}
+
+android {
+    namespace 'com.example.video_compress'
+
+    compileSdkVersion 36
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    if (!useBuiltInKotlin) {
+        kotlinOptions {
+            jvmTarget = '17'
+        }
+    }
+
+    sourceSets {
+        main.java.srcDirs += 'src/main/kotlin'
+    }
+    defaultConfig {
+        minSdkVersion 21
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+    lint {
+        disable 'InvalidPackage'
+    }
+}
+
+dependencies {
+    // The actual transcoder — unchanged from the published plugin.
+    implementation 'com.otaliastudios:transcoder:0.10.5'
+}
+
+if (useBuiltInKotlin) {
+    kotlin {
+        compilerOptions {
+            jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+        }
+    }
+}

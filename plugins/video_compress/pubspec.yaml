@@ -1,0 +1,25 @@
+# Location: plugins/video_compress/pubspec.yaml
+# Vendored video_compress 3.1.4 — see README.md in this folder.
+name: video_compress
+description: Light library of video manipulation of Flutter. Compress video, remove audio, get video thumbnail from dart code.
+version: 3.1.4
+homepage: https://github.com/jonataslaw/VideoCompress
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+  flutter: ">=2.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.example.video_compress
+        pluginClass: VideoCompressPlugin
+      ios:
+        pluginClass: VideoCompressPlugin
+      macos:
+        pluginClass: VideoCompressPlugin
