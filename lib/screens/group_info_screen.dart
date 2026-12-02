@@ -33,10 +33,20 @@ class GroupInfoScreen extends StatefulWidget {
   State<GroupInfoScreen> createState() => _GroupInfoScreenState();
 }
 
-class _GroupInfoScreenState extends State<GroupInfoScreen> {
+class _GroupInfoScreenState extends State<GroupInfoScreen>
+    with SingleTickerProviderStateMixin {
   GroupMeta? _meta;
   List<ChatMessage> _media = [];
   bool _loadingMedia = true;
+
+  // v1.4.16 — one short staggered entrance: avatar -> name -> count
+  // -> action icons -> sections. 750ms total, ease-out, no looping.
+  late final AnimationController _enter;
+  late final Animation<double> _avatarIn;
+  late final Animation<double> _nameIn;
+  late final Animation<double> _countIn;
+  late final Animation<double> _actionsIn;
+  late final Animation<double> _sectionsIn;
 
   String get _me => AuthService.instance.username ?? '';
   String get _groupId => widget.chat.groupId ?? widget.chat.id;
@@ -50,7 +60,38 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
   @override
   void initState() {
     super.initState();
+    _enter = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 750),
+    );
+    _avatarIn = CurvedAnimation(
+      parent: _enter,
+      curve: const Interval(0.0, 0.45, curve: Curves.easeOutBack),
+    );
+    _nameIn = CurvedAnimation(
+      parent: _enter,
+      curve: const Interval(0.2, 0.6, curve: Curves.easeOut),
+    );
+    _countIn = CurvedAnimation(
+      parent: _enter,
+      curve: const Interval(0.35, 0.7, curve: Curves.easeOut),
+    );
+    _actionsIn = CurvedAnimation(
+      parent: _enter,
+      curve: const Interval(0.5, 0.85, curve: Curves.easeOut),
+    );
+    _sectionsIn = CurvedAnimation(
+      parent: _enter,
+      curve: const Interval(0.65, 1.0, curve: Curves.easeOut),
+    );
+    _enter.forward();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _enter.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -108,10 +149,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     if (name == null || name.isEmpty || !mounted) return;
     await _meta!.setNameOverride(name);
     setState(() {});
-    showInfoSnack(
-      context,
-      'Name changed on this phone (the server has no rename yet).',
-    );
+    showInfoSnack(context, 'Name changed on this phone.');
   }
 
   Future<void> _addMembers() async {
@@ -134,10 +172,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
       await _meta!.addLocalMember(u);
     }
     setState(() {});
-    showInfoSnack(
-      context,
-      'Added on this phone — they will see new messages once the server supports adding members.',
-    );
+    showInfoSnack(context, 'Added on this phone.');
   }
 
   Future<void> _toggleAdmin(String username) async {
@@ -289,296 +324,414 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
         child: ListView(
           padding: EdgeInsets.all(pad),
           children: [
-            Center(
-              child: CircleAvatar(
-                radius: 44,
-                backgroundColor: scheme.primaryContainer,
-                child: Text(
-                  _displayName.isEmpty ? '?' : _displayName[0].toUpperCase(),
-                  style: TextStyle(
-                    fontSize: 36,
-                    fontWeight: FontWeight.bold,
-                    color: scheme.primary,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Center(
-              child: Text(
-                _displayName,
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-            Center(
-              child: Text(
-                '${_members.length} member${_members.length == 1 ? '' : 's'}'
-                '${_iAmAdmin ? ' · You are admin' : ''}',
-                style: TextStyle(color: scheme.onSurfaceVariant),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                FilledButton.icon(
-                  onPressed: () => _openCall(false),
-                  icon: const Icon(Icons.call_rounded, size: 18),
-                  label: const Text('Audio call'),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: () => _openCall(true),
-                  icon: const Icon(Icons.videocam_rounded, size: 18),
-                  label: const Text('Video call'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Center(
-              child: Text(
-                'Group call: up to 4 members, peer-to-peer.',
-                style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
-              ),
-            ),
-            const SizedBox(height: 16),
-            if (pinned != null)
-              Card(
-                child: ListTile(
-                  leading: const Icon(Icons.push_pin_rounded),
-                  title: Text(pinned.text, maxLines: 2),
-                  subtitle: Text('Pinned by ${pinned.by}'),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.close_rounded),
-                    tooltip: 'Unpin',
-                    onPressed: () async {
-                      await _meta!.setPinned(null);
-                      if (mounted) setState(() {});
-                    },
-                  ),
-                ),
-              ),
-            SwitchListTile(
-              title: const Text('Mute notifications'),
-              subtitle: const Text('No alerts for this group'),
-              value: _meta?.muted ?? false,
-              onChanged: (v) async {
-                await _meta!.setMuted(v);
-                if (mounted) setState(() {});
-              },
-            ),
-            if (_iAmAdmin)
-              ListTile(
-                leading: const Icon(Icons.edit_rounded),
-                title: const Text('Change group name'),
-                onTap: _rename,
-              ),
-            if (_iAmAdmin)
-              ListTile(
-                leading: const Icon(Icons.person_add_rounded),
-                title: const Text('Add member'),
-                subtitle: const Text('Local only until the server supports it'),
-                onTap: _addMembers,
-              ),
-            const Divider(),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text(
-                'Media & files (${_media.length})',
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-            ),
-            if (_loadingMedia)
-              const Center(child: CircularProgressIndicator())
-            else if (_media.isEmpty)
-              const Text('Nothing shared in this group yet.')
-            else
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 3,
-                  crossAxisSpacing: 6,
-                  mainAxisSpacing: 6,
-                ),
-                itemCount: _media.length,
-                itemBuilder: (context, i) {
-                  final m = _media[i];
-                  final path = m.filePath;
-                  final isImage =
-                      m.kind == MessageKind.image ||
-                      m.kind == MessageKind.drawing;
-                  return GestureDetector(
-                    onTap: path == null
-                        ? null
-                        : () => Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => MediaViewerScreen(
-                                message: m,
-                                onForward: () {},
-                              ),
-                            ),
-                          ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: Container(
-                        color: scheme.surfaceContainerHigh,
-                        child:
-                            isImage && path != null && File(path).existsSync()
-                            ? Image.file(File(path), fit: BoxFit.cover)
-                            : Center(
-                                child: Icon(
-                                  m.kind == MessageKind.video
-                                      ? Icons.videocam_rounded
-                                      : Icons.insert_drive_file_rounded,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
+            // v1.4.16 header: BIG image, name, member count,
+            // then Message | Audio call | Video call round icons.
+            ScaleTransition(
+              scale: _avatarIn,
+              child: FadeTransition(
+                opacity: _avatarIn,
+                child: Center(
+                  child: CircleAvatar(
+                    radius: 64,
+                    backgroundColor: scheme.primaryContainer,
+                    child: Text(
+                      _displayName.isEmpty
+                          ? '?'
+                          : _displayName[0].toUpperCase(),
+                      style: TextStyle(
+                        fontSize: 52,
+                        fontWeight: FontWeight.bold,
+                        color: scheme.primary,
                       ),
                     ),
-                  );
-                },
-              ),
-            const Divider(),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text(
-                'Members (${_members.length})',
-                style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
               ),
             ),
-            // v1.4.14 — one clean row per member: avatar, name,
-            // role pill, and (admins only) one ⋮ menu with every
-            // admin action. Members see no menu at all — the
-            // actions are hidden AND blocked in _toggleAdmin /
-            // _removeMember, not just hidden.
-            Card(
-              margin: EdgeInsets.zero,
-              child: Column(
-                children: [
-                  for (final u in _members)
-                    ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: scheme.primaryContainer,
-                        child: Text(
-                          u.isEmpty ? '?' : u[0].toUpperCase(),
-                          style: TextStyle(color: scheme.primary),
+            const SizedBox(height: 14),
+            SlideTransition(
+              position: Tween<Offset>(
+                begin: const Offset(0, 0.4),
+                end: Offset.zero,
+              ).animate(_nameIn),
+              child: FadeTransition(
+                opacity: _nameIn,
+                child: Center(
+                  child: Text(
+                    _displayName,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 4),
+            FadeTransition(
+              opacity: _countIn,
+              child: Center(
+                child: Text(
+                  '${_members.length} member${_members.length == 1 ? '' : 's'}',
+                  style: TextStyle(color: scheme.onSurfaceVariant),
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            FadeTransition(
+              opacity: _actionsIn,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: const Offset(0, 0.5),
+                  end: Offset.zero,
+                ).animate(_actionsIn),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    _RoundAction(
+                      icon: Icons.chat_bubble_rounded,
+                      tooltip: 'Message',
+                      filled: true,
+                      delay: 0,
+                      onTap: () => Navigator.pop(context),
+                    ),
+                    const SizedBox(width: 20),
+                    _RoundAction(
+                      icon: Icons.call_rounded,
+                      tooltip: 'Audio call',
+                      delay: 1,
+                      onTap: () => _openCall(false),
+                    ),
+                    const SizedBox(width: 20),
+                    _RoundAction(
+                      icon: Icons.videocam_rounded,
+                      tooltip: 'Video call',
+                      delay: 2,
+                      onTap: () => _openCall(true),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            FadeTransition(
+              opacity: _sectionsIn,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: const Offset(0, 0.15),
+                  end: Offset.zero,
+                ).animate(_sectionsIn),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (pinned != null)
+                      Card(
+                        child: ListTile(
+                          leading: const Icon(Icons.push_pin_rounded),
+                          title: Text(pinned.text, maxLines: 2),
+                          subtitle: Text('Pinned by ${pinned.by}'),
+                          trailing: IconButton(
+                            icon: const Icon(Icons.close_rounded),
+                            tooltip: 'Unpin',
+                            onPressed: () async {
+                              await _meta!.setPinned(null);
+                              if (mounted) setState(() {});
+                            },
+                          ),
                         ),
                       ),
-                      title: Text(
-                        _meta?.nicknames[u] ?? '@$u',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                    SwitchListTile(
+                      title: const Text('Mute notifications'),
+                      value: _meta?.muted ?? false,
+                      onChanged: (v) async {
+                        await _meta!.setMuted(v);
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                    if (_iAmAdmin)
+                      ListTile(
+                        leading: const Icon(Icons.edit_rounded),
+                        title: const Text('Change group name'),
+                        onTap: _rename,
                       ),
-                      subtitle: _meta?.nicknames[u] != null
-                          ? Text('@$u${u == _me ? ' · You' : ''}')
-                          : (u == _me ? const Text('You') : null),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          // Role pill: blue = admin, grey = member.
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 9,
-                              vertical: 3,
+                    if (_iAmAdmin)
+                      ListTile(
+                        leading: const Icon(Icons.person_add_rounded),
+                        title: const Text('Add member'),
+                        onTap: _addMembers,
+                      ),
+                    const Divider(),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        'Media & files (${_media.length})',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                    if (_loadingMedia)
+                      const Center(child: CircularProgressIndicator())
+                    else if (_media.isEmpty)
+                      const Text('Nothing shared in this group yet.')
+                    else
+                      GridView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 3,
+                              crossAxisSpacing: 6,
+                              mainAxisSpacing: 6,
                             ),
-                            decoration: BoxDecoration(
-                              color: (_meta?.isAdmin(u) ?? false)
-                                  ? scheme.primary
-                                  : scheme.surfaceContainerHigh,
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              (_meta?.isAdmin(u) ?? false) ? 'Admin' : 'Member',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: (_meta?.isAdmin(u) ?? false)
-                                    ? scheme.onPrimary
-                                    : scheme.onSurfaceVariant,
+                        itemCount: _media.length,
+                        itemBuilder: (context, i) {
+                          final m = _media[i];
+                          final path = m.filePath;
+                          final isImage =
+                              m.kind == MessageKind.image ||
+                              m.kind == MessageKind.drawing;
+                          return GestureDetector(
+                            onTap: path == null
+                                ? null
+                                : () => Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => MediaViewerScreen(
+                                        message: m,
+                                        onForward: () {},
+                                      ),
+                                    ),
+                                  ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Container(
+                                color: scheme.surfaceContainerHigh,
+                                child:
+                                    isImage &&
+                                        path != null &&
+                                        File(path).existsSync()
+                                    ? Image.file(File(path), fit: BoxFit.cover)
+                                    : Center(
+                                        child: Icon(
+                                          m.kind == MessageKind.video
+                                              ? Icons.videocam_rounded
+                                              : Icons.insert_drive_file_rounded,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ),
                               ),
                             ),
-                          ),
-                          if (_iAmAdmin && u != _me)
-                            PopupMenuButton<String>(
-                              icon: const Icon(Icons.more_vert_rounded),
-                              tooltip: 'Member actions',
-                              onSelected: (v) {
-                                if (v == 'admin') {
-                                  _toggleAdmin(u);
-                                } else if (v == 'nick') {
-                                  _editNickname(u);
-                                } else if (v == 'remove') {
-                                  _removeMember(u);
-                                }
-                              },
-                              itemBuilder: (ctx) => [
-                                PopupMenuItem(
-                                  value: 'admin',
-                                  child: Text(
-                                    (_meta?.isAdmin(u) ?? false)
-                                        ? 'Remove admin'
-                                        : 'Make admin',
+                          );
+                        },
+                      ),
+                    const Divider(),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        'Members (${_members.length})',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                    // v1.4.14 — one clean row per member: avatar, name,
+                    // role pill, and (admins only) one ⋮ menu with every
+                    // admin action. Members see no menu at all — the
+                    // actions are hidden AND blocked in _toggleAdmin /
+                    // _removeMember, not just hidden.
+                    Card(
+                      margin: EdgeInsets.zero,
+                      child: Column(
+                        children: [
+                          for (final u in _members)
+                            ListTile(
+                              leading: CircleAvatar(
+                                backgroundColor: scheme.primaryContainer,
+                                child: Text(
+                                  u.isEmpty ? '?' : u[0].toUpperCase(),
+                                  style: TextStyle(color: scheme.primary),
+                                ),
+                              ),
+                              title: Text(
+                                _meta?.nicknames[u] ?? '@$u',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: _meta?.nicknames[u] != null
+                                  ? Text('@$u${u == _me ? ' · You' : ''}')
+                                  : (u == _me ? const Text('You') : null),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // Role pill: blue = admin, grey = member.
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 9,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: (_meta?.isAdmin(u) ?? false)
+                                          ? scheme.primary
+                                          : scheme.surfaceContainerHigh,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      (_meta?.isAdmin(u) ?? false)
+                                          ? 'Admin'
+                                          : 'Member',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: (_meta?.isAdmin(u) ?? false)
+                                            ? scheme.onPrimary
+                                            : scheme.onSurfaceVariant,
+                                      ),
+                                    ),
                                   ),
-                                ),
-                                const PopupMenuItem(
-                                  value: 'nick',
-                                  child: Text('Set nickname'),
-                                ),
-                                const PopupMenuItem(
-                                  value: 'remove',
-                                  child: Text('Remove from group'),
-                                ),
-                              ],
-                            )
-                          else if (u == _me)
-                            IconButton(
-                              icon: const Icon(Icons.edit_rounded, size: 20),
-                              tooltip: 'Nickname',
-                              onPressed: () => _editNickname(u),
+                                  if (_iAmAdmin && u != _me)
+                                    PopupMenuButton<String>(
+                                      icon: const Icon(Icons.more_vert_rounded),
+                                      tooltip: 'Member actions',
+                                      onSelected: (v) {
+                                        if (v == 'admin') {
+                                          _toggleAdmin(u);
+                                        } else if (v == 'nick') {
+                                          _editNickname(u);
+                                        } else if (v == 'remove') {
+                                          _removeMember(u);
+                                        }
+                                      },
+                                      itemBuilder: (ctx) => [
+                                        PopupMenuItem(
+                                          value: 'admin',
+                                          child: Text(
+                                            (_meta?.isAdmin(u) ?? false)
+                                                ? 'Remove admin'
+                                                : 'Make admin',
+                                          ),
+                                        ),
+                                        const PopupMenuItem(
+                                          value: 'nick',
+                                          child: Text('Set nickname'),
+                                        ),
+                                        const PopupMenuItem(
+                                          value: 'remove',
+                                          child: Text('Remove from group'),
+                                        ),
+                                      ],
+                                    )
+                                  else if (u == _me)
+                                    IconButton(
+                                      icon: const Icon(
+                                        Icons.edit_rounded,
+                                        size: 20,
+                                      ),
+                                      tooltip: 'Nickname',
+                                      onPressed: () => _editNickname(u),
+                                    ),
+                                ],
+                              ),
                             ),
                         ],
                       ),
                     ),
-                ],
-              ),
-            ),
-            if (!_iAmAdmin)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                  'Only the group admin can add or remove members, change the name, or make someone an admin.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: scheme.onSurfaceVariant,
-                  ),
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 52,
+                      child: FilledButton.icon(
+                        onPressed: _leave,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: scheme.error,
+                          foregroundColor: scheme.onError,
+                        ),
+                        icon: const Icon(Icons.exit_to_app_rounded),
+                        label: const Text('Leave group'),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Admin changes are local to this phone.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              height: 52,
-              child: FilledButton.icon(
-                onPressed: _leave,
-                style: FilledButton.styleFrom(
-                  backgroundColor: scheme.error,
-                  foregroundColor: scheme.onError,
-                ),
-                icon: const Icon(Icons.exit_to_app_rounded),
-                label: const Text('Leave group'),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              'Group management is local to this phone for now — the server has no rename / add / remove / admin endpoints yet. Admin changes, nicknames and pins show on this phone only.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One round action icon (v1.4.16 header): Message / Audio call /
+/// Video call. Pops in with a small staggered scale animation.
+class _RoundAction extends StatefulWidget {
+  const _RoundAction({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.filled = false,
+    this.delay = 0,
+  });
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final bool filled;
+  final int delay;
+
+  @override
+  State<_RoundAction> createState() => _RoundActionState();
+}
+
+class _RoundActionState extends State<_RoundAction>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c;
+
+  @override
+  void initState() {
+    super.initState();
+    _c = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+    );
+    Future.delayed(Duration(milliseconds: 90 * widget.delay), () {
+      if (mounted) _c.forward();
+    });
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return ScaleTransition(
+      scale: CurvedAnimation(parent: _c, curve: Curves.easeOutBack),
+      child: Tooltip(
+        message: widget.tooltip,
+        child: Material(
+          color: widget.filled ? scheme.primary : scheme.surfaceContainerHigh,
+          shape: const CircleBorder(),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: widget.onTap,
+            child: SizedBox(
+              width: 56,
+              height: 56,
+              child: Icon(
+                widget.icon,
+                size: 26,
+                color: widget.filled ? scheme.onPrimary : scheme.onSurface,
+              ),
+            ),
+          ),
         ),
       ),
     );

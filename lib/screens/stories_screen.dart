@@ -1668,6 +1668,13 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   VideoPlayerController? _videoCtrl;
   bool _videoReady = false;
   bool _loading = true;
+  // Why the media failed to load, in the user's words — set by
+  // _openCurrent. Before v1.4.19 every failure showed the same bare
+  // 'Could not load this story.' (and video stories spun forever),
+  // which hid the real cause: most often the server's story file
+  // was wiped by a redeploy while the story row survived (fixed
+  // server-side in 0.6.8 by backing story media up like avatars).
+  String? _mediaError;
 
   ServerStory get _story => widget.author.stories[_index];
   String? get _token => AuthService.instance.token;
@@ -1678,6 +1685,21 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     _openCurrent();
   }
 
+  /// Human-readable reason for a media failure: expired vs. the
+  /// server file gone (404 — the pre-0.6.8 redeploy wipe) vs. no
+  /// connection vs. anything else.
+  String _errorFor(Object e, ServerStory story) {
+    if (story.isExpired) return 'This story has expired.';
+    final msg = e is ApiException ? e.message : e.toString();
+    if (msg.contains('(404)') || msg.contains('is gone')) {
+      return "This story's media is no longer available on the server.";
+    }
+    if (msg.contains('Could not reach')) {
+      return 'No connection — tap Retry to try again.';
+    }
+    return 'Could not load this story.';
+  }
+
   Future<void> _openCurrent() async {
     final token = _token;
     final story = _story;
@@ -1685,6 +1707,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
       _loading = true;
       _bytes = null;
       _videoReady = false;
+      _mediaError = null;
     });
     await _videoCtrl?.dispose();
     _videoCtrl = null;
@@ -1716,7 +1739,12 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
             setState(() => _videoReady = true);
             await c.play();
           }
-        } catch (_) {}
+        } catch (e) {
+          // Was `catch (_) {}` — the failure was swallowed, so a
+          // photo showed the bare error text and a video spun
+          // forever. Keep the story entry; say why, offer Retry.
+          if (mounted) setState(() => _mediaError = _errorFor(e, story));
+        }
       }
     }
     if (mounted) setState(() => _loading = false);
@@ -1727,6 +1755,36 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     if (next < 0 || next >= widget.author.stories.length) return;
     setState(() => _index = next);
     _openCurrent();
+  }
+
+  /// Shown instead of the media when loading failed: the real
+  /// reason (not just 'Could not load') plus a Retry button. The
+  /// story entry itself is never dropped because its media failed.
+  Widget _mediaErrorWidget() {
+    return Padding(
+      padding: const EdgeInsets.all(32),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.broken_image_outlined,
+            size: 48,
+            color: Colors.white70,
+          ),
+          const SizedBox(height: 16),
+          Text(
+            _mediaError ?? 'Could not load this story.',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.white, fontSize: 16),
+          ),
+          const SizedBox(height: 16),
+          FilledButton.tonal(
+            onPressed: _openCurrent,
+            child: const Text('Retry'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _showViewers() async {
@@ -1838,10 +1896,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
               )
             : s.kind == 'photo'
             ? (_bytes == null
-                  ? const Text(
-                      'Could not load this story.',
-                      style: TextStyle(color: Colors.white),
-                    )
+                  ? _mediaErrorWidget()
                   : InteractiveViewer(
                       child: Image.memory(_bytes!, fit: BoxFit.contain),
                     ))
@@ -1871,6 +1926,8 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                   ],
                 ),
               )
+            : _mediaError != null
+            ? _mediaErrorWidget()
             : const CircularProgressIndicator(color: Colors.white),
       ),
       // Bottom bar: eye + view count on the left, delete on the

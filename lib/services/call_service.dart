@@ -17,7 +17,9 @@ import 'notification_service.dart';
 enum CallStatus { idle, calling, incoming, connected, ended }
 
 /// Audio output route (v1.1.36): earpiece / speaker / Bluetooth.
-enum AudioOutput { earpiece, speaker, bluetooth }
+/// `wired` (v1.4.21) is a plugged-in wired headset — a separate
+/// route, not Bluetooth, so the sheet can show it as "Headset".
+enum AudioOutput { earpiece, speaker, bluetooth, wired }
 
 /// 1-1 voice/video calls (Phase 3, WebRTC).
 ///
@@ -136,10 +138,10 @@ class CallService {
   final ValueNotifier<bool> isMuted = ValueNotifier(false);
   final ValueNotifier<bool> isSpeakerOn = ValueNotifier(false);
 
-  /// Audio output route (v1.1.36): earpiece / speaker / bluetooth.
-  /// The old code only had a speaker on/off bool — there was no way
-  /// to pick Bluetooth at all. The UI shows this as one button that
-  /// opens a sheet with the three choices.
+  /// Audio output route (v1.1.36): earpiece / speaker / bluetooth /
+  /// wired headset (v1.4.21). The old code only had a speaker on/off
+  /// bool — there was no way to pick Bluetooth at all. The UI shows
+  /// this as one button that opens a sheet with the choices.
   final ValueNotifier<AudioOutput> audioOutput = ValueNotifier(
     AudioOutput.earpiece,
   );
@@ -148,6 +150,11 @@ class CallService {
   /// enumerateDevices() scan (v1.1.36). The sheet shows it so the
   /// user can tell before tapping Bluetooth.
   final ValueNotifier<bool> bluetoothAvailable = ValueNotifier(false);
+
+  /// True when a wired headset was seen in the last
+  /// enumerateDevices() scan (v1.4.21). The sheet shows a Headset
+  /// row for it, same as Bluetooth.
+  final ValueNotifier<bool> wiredAvailable = ValueNotifier(false);
 
   /// Camera on/off (v1.1.36): false = my video track is disabled,
   /// the peer sees a frozen/black frame and my PiP shows
@@ -342,6 +349,23 @@ class CallService {
   /// Reset in startCall and in _resetState.
   bool _routeManuallySet = false;
 
+  /// Headset tracking (v1.4.21): the deviceId of the headset the
+  /// call is currently routed to ('wired-headset' / 'bluetooth'),
+  /// or null when no headset is connected. A plug/unplug mid-call
+  /// is detected by comparing the fresh scan against this.
+  String? _lastHeadsetDeviceId;
+
+  /// The route the call was on before a headset took over
+  /// (v1.4.21). Unplugging restores it, so a manual speaker
+  /// choice made before plugging in is not lost. Null when the
+  /// headset took over from the connect-time default.
+  AudioOutput? _routeBeforeHeadset;
+
+  /// Debounce for the ondevicechange burst (v1.4.21): one
+  /// plug/unplug fires the event several times in a row.
+  Timer? _deviceChangeTimer;
+  bool _deviceChangeListening = false;
+
   /// True once the callee's phone started ringing (v1.1.34
   /// 'ringing' signal): CallScreen shows "Ringing…" instead of
   /// "Calling…" so the caller can see the call actually went
@@ -367,6 +391,23 @@ class CallService {
   /// Start listening for incoming calls. Called by Home at login and
   /// by startCall; safe to call twice.
   void ensureListening() {
+    // Headset plug/unplug, live (v1.4.21): flutter_webrtc fires
+    // navigator.mediaDevices.ondevicechange from its native event
+    // channel whenever an audio device appears or disappears.
+    // Installed once — ensureListening runs at login and on every
+    // startCall, so a second install would double-route.
+    if (!_deviceChangeListening) {
+      _deviceChangeListening = true;
+      try {
+        navigator.mediaDevices.ondevicechange = (_) {
+          _deviceChangeTimer?.cancel();
+          _deviceChangeTimer = Timer(
+            const Duration(milliseconds: 300),
+            () => unawaited(_onAudioDevicesChanged()),
+          );
+        };
+      } catch (_) {}
+    }
     _signalSub ??= ChatService.instance.signals.listen(_onSignal);
     // Server says the peer I signalled is offline (new frame — an
     // old server never sends it, so this is purely defensive):
@@ -418,28 +459,36 @@ class CallService {
   /// audioplayers path below is the fallback — never silence by
   /// default. Both paths stop on EVERY end path via _stopRing.
   ///
-  /// Both sounds ALWAYS play loud on the speaker (v1.4.11).
-  /// The old code routed the outgoing ringback through the call's
-  /// audio route — earpiece for a voice call — but while the phone
-  /// rings the user holds it in front of them, not at their ear,
-  /// so a voice-call ringback through the earpiece was inaudible
-  /// (and the old ringback.wav was quiet too: peak 28% of full
-  /// scale). For video calls the audioplayers speaker flag alone
-  /// never moved the route while WebRTC owns MODE_IN_COMMUNICATION
+  /// Both sounds play loud on the speaker (v1.4.11) — UNLESS a
+  /// headset is connected (v1.4.21), when the speaker stays off
+  /// and the ring is heard in the headphone instead. The old code
+  /// routed the outgoing ringback through the call's audio route
+  /// — earpiece for a voice call — but while the phone rings the
+  /// user holds it in front of them, not at their ear, so a
+  /// voice-call ringback through the earpiece was inaudible (and
+  /// the old ringback.wav was quiet too: peak 28% of full scale).
+  /// For video calls the audioplayers speaker flag alone never
+  /// moved the route while WebRTC owns MODE_IN_COMMUNICATION
   /// after getUserMedia, so the caller heard nothing there either.
   /// The route is therefore forced through flutter_webrtc's own
-  /// Helper.setSpeakerphoneOn(true) — the same call that already
-  /// works for the in-call speaker — before playing, and the
-  /// AudioContext still asks for the speaker as well. The in-call
-  /// route (earpiece for voice, speaker for video) is applied when
-  /// the call connects instead (_applyCallRoute).
+  /// Helper.setSpeakerphoneOn — the same call that already works
+  /// for the in-call speaker — before playing (on when no headset,
+  /// off when one is connected), and the AudioContext asks for
+  /// the speaker as well. The in-call route (earpiece for voice,
+  /// speaker for video, headset over both) is applied when the
+  /// call connects instead (_applyCallRoute).
   static const _ringtoneChannel = MethodChannel('burak/ringtone');
   bool _nativeRingPlaying = false;
 
   Future<bool> _playNativeRing(String asset) async {
+    // Headset first (v1.4.21): the native player used to force the
+    // speaker on, so a plugged-in headphone never heard the ring.
+    // The native side turns the speaker OFF when headset=true.
+    final headset = await _connectedHeadsetDeviceId();
     try {
       final ok = await _ringtoneChannel.invokeMethod<bool>(
         asset == 'ringtone.wav' ? 'playSystemRingtone' : 'playAssetRingback',
+        {'headset': headset != null},
       );
       if (ok == true) {
         _nativeRingPlaying = true;
@@ -460,19 +509,23 @@ class CallService {
   Future<void> _playRing(String asset) async {
     // Native first (device ringtone / native ringback) — see above.
     if (await _playNativeRing(asset)) return;
+    // Fallback path (v1.4.21): the old code forced the speaker on
+    // here too. With a headset connected the ring goes to the
+    // headphone instead — speaker off, no speaker flag.
+    final headset = await _connectedHeadsetDeviceId();
     try {
       await _ringPlayer.stop();
       await _ringPlayer.setVolume(1.0);
       await _ringPlayer.setReleaseMode(ReleaseMode.loop);
       try {
-        await Helper.setSpeakerphoneOn(true);
+        await Helper.setSpeakerphoneOn(headset == null);
       } catch (_) {}
       await _ringPlayer.setAudioContext(
         AudioContext(
           android: AudioContextAndroid(
             usageType: AndroidUsageType.voiceCommunicationSignalling,
             contentType: AndroidContentType.sonification,
-            isSpeakerphoneOn: true,
+            isSpeakerphoneOn: headset == null,
             audioFocus: AndroidAudioFocus.gainTransient,
           ),
         ),
@@ -535,6 +588,8 @@ class CallService {
     _incomingSince = null;
     _peerRangViaPush = false;
     _routeManuallySet = false;
+    _lastHeadsetDeviceId = null;
+    _routeBeforeHeadset = null;
     peerRinging.value = false;
     _mediaError = '';
     status.value = CallStatus.calling;
@@ -831,6 +886,9 @@ class CallService {
     isVideoOn.value = true;
     audioOutput.value = AudioOutput.earpiece;
     bluetoothAvailable.value = false;
+    wiredAvailable.value = false;
+    _lastHeadsetDeviceId = null;
+    _routeBeforeHeadset = null;
     unawaited(_stopRing());
     // The pre-answer camera (if it ever started) goes off here:
     // decline / timeout / auto-reset must never leave it running.
@@ -1098,9 +1156,111 @@ class CallService {
             d.label.toLowerCase().contains('bt ') ||
             d.deviceId.toLowerCase().contains('bluetooth'),
       );
+      // Wired headset, same scan (v1.4.21): the plugin reports the
+      // output deviceIds as 'wired-headset' / 'bluetooth' /
+      // 'speaker' / 'earpiece' (AudioDeviceKind.typeName).
+      wiredAvailable.value = outputs.any(
+        (d) => d.deviceId.toLowerCase().contains('wired'),
+      );
       return outputs;
     } catch (_) {
       return <MediaDeviceInfo>[];
+    }
+  }
+
+  /// Which headset is connected right now (v1.4.21), or null.
+  /// Returns the plugin deviceId: 'wired-headset' or 'bluetooth'.
+  /// Wired wins when both are connected — it is the physically
+  /// attached device. Also refreshes bluetoothAvailable /
+  /// wiredAvailable so the audio sheet stays truthful. On a scan
+  /// failure returns null and leaves the flags alone (never guess
+  /// a route from a failed scan).
+  Future<String?> _connectedHeadsetDeviceId() async {
+    try {
+      final outputs = await Helper.audiooutputs;
+      var wired = false;
+      var bt = false;
+      for (final d in outputs) {
+        final id = d.deviceId.toLowerCase();
+        if (id.contains('wired')) wired = true;
+        if (id.contains('bluetooth')) bt = true;
+      }
+      bluetoothAvailable.value = bt;
+      wiredAvailable.value = wired;
+      if (wired) return 'wired-headset';
+      if (bt) return 'bluetooth';
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Route the call to a connected headset (v1.4.21). Tries the
+  /// plugin's device selection first; the fallback is speaker off
+  /// for wired (Android routes to the plugged headset on its own)
+  /// and prefer-Bluetooth for BT (the established v1.1.36 path).
+  /// Never turns the speaker on — that is exactly what used to
+  /// steal the call from the headphone.
+  Future<void> _routeToHeadset(String deviceId) async {
+    final isBt = deviceId.contains('bluetooth');
+    var routed = false;
+    try {
+      await Helper.selectAudioOutput(deviceId);
+      routed = true;
+    } catch (_) {}
+    if (!routed) {
+      try {
+        if (isBt) {
+          await Helper.setSpeakerphoneOnButPreferBluetooth();
+        } else {
+          await Helper.setSpeakerphoneOn(false);
+        }
+      } catch (_) {}
+    }
+    isSpeakerOn.value = false;
+    audioOutput.value = isBt ? AudioOutput.bluetooth : AudioOutput.wired;
+    _lastHeadsetDeviceId = deviceId;
+  }
+
+  /// Headset plug/unplug DURING a call (v1.4.21), from the
+  /// ondevicechange hook installed in ensureListening.
+  /// - Plug in (or switch kind): the headphone wins at once, even
+  ///   over a route the user picked by hand earlier — the user's
+  ///   rule is that a connected headphone is the route. The
+  ///   replaced route is remembered for the unplug below.
+  /// - Unplug: fall back to the remembered pre-headset route, or
+  ///   the call-type default when there is none to remember.
+  /// - No live call: only the availability flags are refreshed.
+  Future<void> _onAudioDevicesChanged() async {
+    final live =
+        status.value == CallStatus.calling ||
+        status.value == CallStatus.incoming ||
+        status.value == CallStatus.connected;
+    final headset = await _connectedHeadsetDeviceId();
+    if (!live) {
+      if (headset == null) _lastHeadsetDeviceId = null;
+      return;
+    }
+    if (headset != null && headset != _lastHeadsetDeviceId) {
+      _routeBeforeHeadset ??= audioOutput.value;
+      _routeManuallySet = false;
+      await _routeToHeadset(headset);
+      return;
+    }
+    if (headset == null && _lastHeadsetDeviceId != null) {
+      _lastHeadsetDeviceId = null;
+      final restore = _routeBeforeHeadset;
+      _routeBeforeHeadset = null;
+      if (restore != null &&
+          restore != AudioOutput.bluetooth &&
+          restore != AudioOutput.wired) {
+        // The pre-headset route is still a real choice (earpiece
+        // or speaker): restore it as the user's route.
+        await setAudioOutput(restore);
+      } else {
+        _routeManuallySet = false;
+        await _applyCallRoute();
+      }
     }
   }
 
@@ -1147,19 +1307,43 @@ class CallService {
             } catch (_) {}
           }
           isSpeakerOn.value = false;
+        case AudioOutput.wired:
+          // Wired headset, hand-picked from the sheet (v1.4.21):
+          // same shape as Bluetooth, fallback is speaker off
+          // (Android routes to the plugged headset on its own).
+          var wiredRouted = false;
+          try {
+            await Helper.selectAudioOutput('wired-headset');
+            wiredRouted = true;
+          } catch (_) {}
+          if (!wiredRouted) {
+            try {
+              await Helper.setSpeakerphoneOn(false);
+            } catch (_) {}
+          }
+          isSpeakerOn.value = false;
       }
     } catch (_) {}
     audioOutput.value = output;
   }
 
   /// Apply the in-call default route when the call connects
-  /// (v1.4.11): voice -> earpiece, video -> speaker. A wired or
-  /// Bluetooth headset wins over both on its own (platform
-  /// default — no extra detection needed). Only called when the
-  /// user did not pick a route by hand while it rang: the
-  /// ringback forced the speaker on, so without this a voice call
-  /// would stay on speaker after answer.
+  /// (v1.4.11, headset rule v1.4.21): a connected wired or
+  /// Bluetooth headset wins over BOTH defaults — the old code
+  /// claimed the headset "wins on its own (platform default)",
+  /// which was wrong: setSpeakerphoneOn(true) for video calls
+  /// explicitly overrides a plugged headset, so the call came
+  /// out of the speaker. Only called when the user did not pick
+  /// a route by hand while it rang: the ringback forced the
+  /// speaker on, so without this a voice call would stay on
+  /// speaker after answer.
   Future<void> _applyCallRoute() async {
+    final headset = await _connectedHeadsetDeviceId();
+    if (headset != null) {
+      await _routeToHeadset(headset);
+      return;
+    }
+    _lastHeadsetDeviceId = null;
     try {
       await Helper.setSpeakerphoneOn(isVideo);
     } catch (_) {}
@@ -1380,12 +1564,22 @@ class CallService {
     }
     isMuted.value = false;
     isVideoOn.value = true;
-    isSpeakerOn.value = isVideo;
-    audioOutput.value = isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
-    if (isVideo) {
-      try {
-        await Helper.setSpeakerphoneOn(true);
-      } catch (_) {}
+    // Default route at setup (v1.4.21): the old code forced the
+    // speaker on for EVERY video call here, so a plugged-in
+    // headphone never got the call. A headset wins; otherwise
+    // voice -> earpiece, video -> speaker, as before.
+    final headset = await _connectedHeadsetDeviceId();
+    if (headset != null) {
+      await _routeToHeadset(headset);
+    } else {
+      _lastHeadsetDeviceId = null;
+      isSpeakerOn.value = isVideo;
+      audioOutput.value = isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
+      if (isVideo) {
+        try {
+          await Helper.setSpeakerphoneOn(true);
+        } catch (_) {}
+      }
     }
   }
 
@@ -2059,6 +2253,9 @@ class CallService {
     isVideoOn.value = true;
     audioOutput.value = AudioOutput.earpiece;
     bluetoothAvailable.value = false;
+    wiredAvailable.value = false;
+    _lastHeadsetDeviceId = null;
+    _routeBeforeHeadset = null;
     elapsed.value = Duration.zero;
   }
 }

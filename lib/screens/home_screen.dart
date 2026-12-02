@@ -29,6 +29,7 @@ import 'calls_screen.dart';
 import 'chat_screen.dart';
 import 'group_call_screen.dart';
 import 'group_create_screen.dart';
+import 'profile_screen.dart';
 import 'qr_scan_screen.dart';
 import 'share_screen.dart';
 import 'update_screen.dart';
@@ -299,6 +300,10 @@ enum _InboxFilter { all, people, group, request, hidden }
 class _ChatListPageState extends State<ChatListPage> {
   final _searchCtrl = TextEditingController();
   Timer? _searchTimer;
+  // Local-first search query (v1.4.17): lowercased, '@' stripped.
+  // The inbox list filters on this at once, every keystroke — the
+  // server check below is only for the Suggestions section.
+  String _searchQuery = '';
   bool? _found;
   bool _searchBusy = false;
   String? _searchError;
@@ -1558,26 +1563,46 @@ class _ChatListPageState extends State<ChatListPage> {
 
   void _onSearchChanged(String v) {
     _searchTimer?.cancel();
-    final q = v.trim().toLowerCase();
-    if (q.isEmpty) {
-      setState(() {
-        _found = null;
-        _searchError = null;
-      });
-      return;
-    }
-    if (q.length < 4) {
-      // Short query: clear any stale result so it never lingers.
-      setState(() {
-        _found = null;
-        _searchError = null;
-      });
-      return;
-    }
+    // Local search (v1.4.17): updates at once, every keystroke,
+    // even for short queries and display names — no 4-char floor
+    // and no server round-trip before my own chats show.
+    final q = v.trim().toLowerCase().replaceFirst(RegExp(r'^@'), '');
+    setState(() {
+      _searchQuery = q;
+      _found = null;
+      _searchError = null;
+      _searchBusy = false;
+    });
+    if (q.isEmpty) return;
+    // Server check is Suggestions-only: it needs a full, valid
+    // username. Anything shorter / invalid still searches my
+    // chats locally above — it just gets no suggestion.
+    if (validateUsername(q) != null) return;
     _searchTimer = Timer(
       const Duration(milliseconds: 600),
       () => _checkUser(q),
     );
+  }
+
+  /// Local match (v1.4.17): username or display name, prefix or
+  /// substring, case-insensitive. Groups match on their name, or
+  /// on a member's username.
+  bool _chatMatches(ChatItem c, String q) {
+    if (q.isEmpty) return true;
+    if (c.name.toLowerCase().contains(q)) return true;
+    if (c.username.toLowerCase().contains(q)) return true;
+    if (c.isGroup) {
+      return c.members.any((m) => m.toLowerCase().contains(q));
+    }
+    return false;
+  }
+
+  /// The server found a user who is NOT already in my chats — the
+  /// only case that earns a Suggestions row. A match that is
+  /// already a chat shows as its chat row above instead.
+  bool get _showSuggestion {
+    if (_found != true || _searchQuery.isEmpty) return false;
+    return !_chats.any((c) => c.username.toLowerCase() == _searchQuery);
   }
 
   Future<void> _checkUser(String username) async {
@@ -1690,6 +1715,7 @@ class _ChatListPageState extends State<ChatListPage> {
     _searchTimer?.cancel();
     _searchCtrl.clear();
     setState(() {
+      _searchQuery = '';
       _found = null;
       _searchError = null;
       _searchBusy = false;
@@ -1977,6 +2003,14 @@ class _ChatListPageState extends State<ChatListPage> {
     final otherChats = filteredChats
         .where((c) => !_pinnedIds.contains(c.id))
         .toList();
+    // Local-first search (v1.4.17): my chats on the current page
+    // (pill filter already applied above) that match the query.
+    // These come first, as normal chat rows; the server result
+    // below is only a Suggestion, never mixed into this list.
+    final isSearching = _searchQuery.isNotEmpty;
+    final searchMatches = isSearching
+        ? filteredChats.where((c) => _chatMatches(c, _searchQuery)).toList()
+        : <ChatItem>[];
     final archivedChats = _filter == _InboxFilter.all
         ? _chats.where((c) => _archivedIds.contains(c.id)).toList()
         : <ChatItem>[];
@@ -2079,7 +2113,12 @@ class _ChatListPageState extends State<ChatListPage> {
                 ),
               ),
             ),
-            // Live username result — the only search result there is.
+            // Suggestions (v1.4.17): a user the server found who is
+            // NOT already in my chats — a separate section below
+            // the search bar, never mixed into my chat list. My
+            // own matching chats are the list below, first.
+            // (The old code showed this single card as the ONLY
+            // search result and never filtered my chats at all.)
             if (_searchBusy)
               const Padding(
                 padding: EdgeInsets.only(bottom: 8),
@@ -2089,41 +2128,58 @@ class _ChatListPageState extends State<ChatListPage> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 ),
               )
-            else if (_searchError != null)
+            else if (_showSuggestion)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 4, 16, 4),
+                    child: Text(
+                      'Suggestions',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  Card(
+                    margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: ListTile(
+                      leading: UserAvatar(
+                        name: _searchQuery,
+                        color: Colors.teal,
+                        imageUrl: _searchAvatarUrl,
+                        imageFile: _searchAvatarPath != null
+                            ? File(_searchAvatarPath!)
+                            : null,
+                      ),
+                      title: Text('@$_searchQuery'),
+                      subtitle: _displayNames[_searchQuery] != null
+                          ? Text(_displayNames[_searchQuery]!)
+                          : const Text('Tap to view profile'),
+                      trailing: const Icon(Icons.person_add_rounded),
+                      onTap: () async {
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) =>
+                                ProfileScreen(username: _searchQuery),
+                          ),
+                        );
+                        _clearSearch();
+                      },
+                    ),
+                  ),
+                ],
+              )
+            else if (_searchError != null &&
+                isSearching &&
+                searchMatches.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Text(
                   _searchError!,
                   style: TextStyle(color: scheme.error, fontSize: 12),
-                ),
-              )
-            else if (_found == true)
-              Card(
-                margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                child: ListTile(
-                  leading: UserAvatar(
-                    name: _searchCtrl.text.trim(),
-                    color: Colors.teal,
-                    imageUrl: _searchAvatarUrl,
-                    imageFile: _searchAvatarPath != null
-                        ? File(_searchAvatarPath!)
-                        : null,
-                  ),
-                  title: Text('@${_searchCtrl.text.trim()}'),
-                  trailing: FilledButton(
-                    onPressed: () => _openChat(
-                      _chatFor(_searchCtrl.text.trim().toLowerCase(), ''),
-                    ),
-                    child: const Text('Message'),
-                  ),
-                ),
-              )
-            else if (_found == false)
-              const Padding(
-                padding: EdgeInsets.only(bottom: 8),
-                child: Text(
-                  'No user with this username',
-                  style: TextStyle(fontSize: 12),
                 ),
               ),
             SizedBox(height: Responsive.hPct(context, 0.008)),
@@ -2241,11 +2297,20 @@ class _ChatListPageState extends State<ChatListPage> {
                         ),
                       ),
                     ],
-                    // All: Pinned (Note to self + pinned) then
-                    // Chats. Group pill: only groups. People pill:
-                    // only 1-1 chats. Request pill: incoming
-                    // Requests above + sent requests here.
-                    if (_filter == _InboxFilter.all) ...[
+                    // Searching (v1.4.17): ONLY the matching chats
+                    // from the current page, as normal chat rows.
+                    // Nothing found = the filtered inbox, with a
+                    // short empty state — never a blank page.
+                    if (isSearching) ...[
+                      if (searchMatches.isNotEmpty) ...[
+                        const SectionTitle('Chats'),
+                        ...searchMatches.map(_chatTile),
+                      ] else
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
+                          child: Text('No chats found for \'@$_searchQuery\'.'),
+                        ),
+                    ] else if (_filter == _InboxFilter.all) ...[
                       const SectionTitle('Pinned'),
                       _chatTile(_noteToSelf),
                       ...pinnedChats.map(_chatTile),
@@ -2298,7 +2363,9 @@ class _ChatListPageState extends State<ChatListPage> {
                         ),
                     ],
                     // Archived: tap to expand, long-press one to unarchive.
-                    if (archivedChats.isNotEmpty) ...[
+                    // Hidden while searching — the search is over the
+                    // current page's visible chats.
+                    if (archivedChats.isNotEmpty && !isSearching) ...[
                       ListTile(
                         leading: const Icon(Icons.archive_rounded),
                         title: Text('Archived (${archivedChats.length})'),
@@ -2530,7 +2597,7 @@ class _ChatListPageState extends State<ChatListPage> {
               size: 22,
               color: scheme.onSurfaceVariant,
             ),
-            hintText: 'Search',
+            hintText: 'Search chats and usernames',
             hintStyle: TextStyle(
               color: isDark ? const Color(0xFF9E9E9E) : const Color(0xFF848484),
               fontSize: 16,

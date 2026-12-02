@@ -282,6 +282,8 @@ class _CallScreenState extends State<CallScreen>
         return Icons.volume_up_rounded;
       case AudioOutput.bluetooth:
         return Icons.bluetooth_rounded;
+      case AudioOutput.wired:
+        return Icons.headset_rounded;
       case AudioOutput.earpiece:
         return Icons.phone_iphone_rounded;
     }
@@ -293,6 +295,8 @@ class _CallScreenState extends State<CallScreen>
         return 'Speaker';
       case AudioOutput.bluetooth:
         return 'Bluetooth';
+      case AudioOutput.wired:
+        return 'Headset';
       case AudioOutput.earpiece:
         return 'Earpiece';
     }
@@ -369,6 +373,18 @@ class _CallScreenState extends State<CallScreen>
               selected: current == AudioOutput.bluetooth,
               onTap: () => _svc.setAudioOutput(AudioOutput.bluetooth),
             ),
+            // Wired headset row (v1.4.21): shown when a wired
+            // headset was seen in the last scan — the call routes
+            // to it automatically when plugged in.
+            if (_svc.wiredAvailable.value)
+              _audioSheetRow(
+                sheetContext: sheetContext,
+                icon: Icons.headset_rounded,
+                title: 'Headset',
+                subtitle: 'Wired headset connected',
+                selected: current == AudioOutput.wired,
+                onTap: () => _svc.setAudioOutput(AudioOutput.wired),
+              ),
             const SizedBox(height: 12),
           ],
         ),
@@ -746,7 +762,23 @@ class _CallScreenState extends State<CallScreen>
                 child: Column(
                   children: [
                     const Spacer(),
-                    if (!showSelfFullScreen) _pulsingAvatar(56),
+                    // v1.4.20: the name + ringing text must NOT
+                    // bounce. The avatar used to appear/disappear
+                    // here when the self camera became ready, which
+                    // shoved the name up/down on every toggle. The
+                    // avatar now lives in a FIXED-height slot, so
+                    // the name below never moves. The pulsing rings
+                    // around the avatar are untouched (user asked
+                    // to keep that animation). No scale/bounce
+                    // animation on the name or the status pill —
+                    // both are plain static text.
+                    // No @username on the call screen (v1.4.20).
+                    SizedBox(
+                      height: 112,
+                      child: showSelfFullScreen
+                          ? const SizedBox.shrink()
+                          : _pulsingAvatar(56),
+                    ),
                     const SizedBox(height: 20),
                     Text(
                       name,
@@ -754,14 +786,6 @@ class _CallScreenState extends State<CallScreen>
                         color: Colors.white,
                         fontSize: 26,
                         fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '@${_svc.peerUsername}',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.65),
-                        fontSize: 14,
                       ),
                     ),
                     const SizedBox(height: 16),
@@ -918,20 +942,14 @@ class _CallScreenState extends State<CallScreen>
                   children: [
                     _avatar(56),
                     const SizedBox(height: 20),
+                    // v1.4.20: no @username on the call screen.
+                    // Name is plain static text — no bounce.
                     Text(
                       name,
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 24,
                         fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '@${_svc.peerUsername}',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.65),
-                        fontSize: 14,
                       ),
                     ),
                   ],

@@ -263,6 +263,9 @@ class MainActivity : FlutterActivity() {
         // user picked in the phone's settings) for incoming calls,
         // looped, loud on the speaker. playAssetRingback: the
         // bundled ringback.wav for outgoing calls, looped, speaker.
+        // Both take {'headset': true} (v1.4.21): with a headset
+        // connected the speaker stays OFF so the ring is heard in
+        // the headphone instead of blasted on the speaker.
         // playNotificationSound: the phone's selected notification
         // tone, once, for an incoming message while the chat is
         // open (no notification is shown then). stopRingtone ends
@@ -272,8 +275,16 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/ringtone")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "playSystemRingtone" -> result.success(playSystemRingtone())
-                    "playAssetRingback" -> result.success(playAssetRingback())
+                    "playSystemRingtone" -> result.success(
+                        playSystemRingtone(
+                            call.argument<Boolean>("headset") ?: false,
+                        ),
+                    )
+                    "playAssetRingback" -> result.success(
+                        playAssetRingback(
+                            call.argument<Boolean>("headset") ?: false,
+                        ),
+                    )
                     "playNotificationSound" -> {
                         playNotificationSound()
                         result.success(true)
@@ -361,20 +372,22 @@ class MainActivity : FlutterActivity() {
     }
 
     // -- Native ringtones (v1.4.14) ----------------------------------
-    // The device's selected ringtone, looped, on the speaker.
-    // Returns false when there is no ringtone to play (Dart falls
-    // back to the bundled asset). The player lives in the app
-    // process, not the activity, so it keeps ringing while the app
-    // is backgrounded or locked. Silent / DND: the ring stream
-    // follows the ringer mode, so a silenced phone stays silent.
-    private fun playSystemRingtone(): Boolean {
+    // The device's selected ringtone, looped, on the speaker —
+    // unless [headset] is true (v1.4.21), when the speaker stays
+    // OFF so the ring is heard in the headphone. Returns false
+    // when there is no ringtone to play (Dart falls back to the
+    // bundled asset). The player lives in the app process, not the
+    // activity, so it keeps ringing while the app is backgrounded
+    // or locked. Silent / DND: the ring stream follows the ringer
+    // mode, so a silenced phone stays silent.
+    private fun playSystemRingtone(headset: Boolean = false): Boolean {
         stopRingtonePlayers()
         return try {
             val uri: Uri = RingtoneManager.getDefaultUri(
                 RingtoneManager.TYPE_RINGTONE,
             ) ?: return false
             val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-            audioManager.isSpeakerphoneOn = true
+            audioManager.isSpeakerphoneOn = !headset
             val player = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -397,12 +410,14 @@ class MainActivity : FlutterActivity() {
 
     // The bundled ringback.wav (assets/ringback.wav), looped, on
     // the speaker — the caller hears ringing while the call goes
-    // out. Same fallback contract as playSystemRingtone.
-    private fun playAssetRingback(): Boolean {
+    // out. Same fallback contract as playSystemRingtone, and the
+    // same headset rule (v1.4.21): headset connected = speaker
+    // off, ringback in the headphone.
+    private fun playAssetRingback(headset: Boolean = false): Boolean {
         stopRingtonePlayers()
         return try {
             val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-            audioManager.isSpeakerphoneOn = true
+            audioManager.isSpeakerphoneOn = !headset
             val fd: AssetFileDescriptor =
                 assets.openFd("flutter_assets/assets/ringback.wav")
             val player = MediaPlayer().apply {

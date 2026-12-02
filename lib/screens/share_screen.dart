@@ -78,12 +78,14 @@ class _ShareScreenState extends State<ShareScreen> {
   Timer? _clock;
   Timer? _endedPopTimer;
 
-  /// v1.4.14 FULLSCREEN: the viewer must see the shared screen /
-  /// camera filling the whole phone — the old preview was a fixed
-  /// 38%-height box. Tap the video (or the fullscreen button) to
-  /// go immersive (no AppBar, no buttons, system UI hidden); tap
-  /// again to come back. The video itself uses cover fit so it
-  /// fills the screen with no black bars.
+  /// v1.4.18: the viewer must see the WHOLE shared screen /
+  /// camera — v1.4.14 used cover fit, which cropped the frame
+  /// (on a wide screen a portrait camera was stretched/cropped,
+  /// same bug as the browser viewer). Tap the video (or the
+  /// fullscreen button) to go immersive (no AppBar, no buttons,
+  /// system UI hidden); tap again to come back. The video uses
+  /// contain fit: as large as the screen allows, whole frame
+  /// visible, nothing cropped or stretched.
   bool _fullscreen = false;
 
   bool get _isViewer => _joinMode;
@@ -280,7 +282,7 @@ class _ShareScreenState extends State<ShareScreen> {
                       (_isViewer && _service.remoteRenderer.srcObject != null)))
                 RTCVideoView(
                   _isViewer ? _service.remoteRenderer : _service.localRenderer,
-                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
                   mirror: !_isViewer && widget.kind == ShareKind.camera,
                 )
               else
@@ -544,8 +546,8 @@ class _ShareScreenState extends State<ShareScreen> {
   Widget _previewBox(ColorScheme scheme, bool isScreen) {
     // Only build a video view once its renderer is initialised —
     // an uninitialised renderer in RTCVideoView closed the app.
-    // v1.4.14: cover fit (fill, no black bars) + tap to go
-    // fullscreen + an explicit fullscreen button.
+    // v1.4.18: contain fit (whole frame visible, no crop) +
+    // tap to go fullscreen + an explicit fullscreen button.
     final showLocal = _live && !_isViewer && _service.renderersReady;
     final showRemote =
         _live && _isViewer && _service.renderersReady && !_waitingForVideo;
@@ -564,13 +566,13 @@ class _ShareScreenState extends State<ShareScreen> {
             if (showLocal)
               RTCVideoView(
                 _service.localRenderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
                 mirror: widget.kind == ShareKind.camera,
               )
             else if (showRemote)
               RTCVideoView(
                 _service.remoteRenderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
               )
             else
               Center(

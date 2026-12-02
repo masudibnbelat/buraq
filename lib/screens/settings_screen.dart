@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:image_picker/image_picker.dart';
@@ -7,6 +9,7 @@ import '../services/api_client.dart';
 import '../services/app_lock_service.dart';
 import '../services/app_updater.dart';
 import '../services/auth_service.dart';
+import '../services/chat_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
@@ -408,6 +411,267 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  /// Change my username (v1.4.22): bottom sheet with LIVE
+  /// availability. Same rule as registration / the Profile
+  /// screen's pen: 4-32 chars, start with a letter, lowercase
+  /// letters, digits, dot and underscore only. Availability is
+  /// the existing GET /users/:username/exists via
+  /// ApiClient.userExists (debounced 500 ms) — no new server
+  /// endpoint. Save is enabled ONLY when the typed name is valid
+  /// and free; the sheet stays open with the real error on a
+  /// 409 / network failure. The save path is the Profile
+  /// screen's (setUsername + updateUsername on AuthService +
+  /// ChatService), so both pens stay in sync.
+  Future<void> _editUsername() async {
+    final token = AuthService.instance.token;
+    if (token == null || _me.isEmpty) return;
+    final old = _me;
+    final ctrl = TextEditingController(text: old);
+    // checking | available | taken | invalid | current | error
+    var status = 'current';
+    var errorMsg = '';
+    var saving = false;
+    var sheetOpen = true;
+    Timer? timer;
+
+    bool valid(String name) =>
+        name.length >= 4 &&
+        name.length <= 32 &&
+        RegExp(r'^[a-z][a-z0-9._]*$').hasMatch(name);
+
+    Future<void> check(String raw, StateSetter setSheet) async {
+      final name = raw.trim().toLowerCase();
+      if (name == old) {
+        setSheet(() => status = 'current');
+        return;
+      }
+      if (!valid(name)) {
+        setSheet(() => status = 'invalid');
+        return;
+      }
+      setSheet(() => status = 'checking');
+      try {
+        final exists = await ApiClient().userExists(name);
+        // Ignore a stale answer if the user typed on meanwhile,
+        // or if the sheet was closed while checking.
+        if (!sheetOpen || ctrl.text.trim().toLowerCase() != name) return;
+        setSheet(() => status = exists ? 'taken' : 'available');
+      } catch (_) {
+        if (!sheetOpen || ctrl.text.trim().toLowerCase() != name) return;
+        setSheet(() {
+          status = 'error';
+          errorMsg = 'Could not check — check your connection and try again.';
+        });
+      }
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          final scheme = Theme.of(ctx).colorScheme;
+          final name = ctrl.text.trim().toLowerCase();
+          final canSave = status == 'available' && !saving;
+          Widget statusRow() {
+            switch (status) {
+              case 'checking':
+                return Row(
+                  children: [
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Checking…',
+                      style: TextStyle(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                );
+              case 'available':
+                return Row(
+                  children: [
+                    const Icon(
+                      Icons.check_circle_rounded,
+                      size: 18,
+                      color: Colors.green,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '@$name is available',
+                      style: const TextStyle(color: Colors.green),
+                    ),
+                  ],
+                );
+              case 'taken':
+                return Row(
+                  children: [
+                    Icon(Icons.cancel_rounded, size: 18, color: scheme.error),
+                    const SizedBox(width: 8),
+                    Text(
+                      '@$name is taken',
+                      style: TextStyle(color: scheme.error),
+                    ),
+                  ],
+                );
+              case 'invalid':
+                return Text(
+                  '4-32 characters, start with a letter, lowercase '
+                  'letters, digits, dot and underscore only.',
+                  style: TextStyle(color: scheme.error),
+                );
+              case 'error':
+                return Text(errorMsg, style: TextStyle(color: scheme.error));
+              default: // current
+                return Text(
+                  'This is your current username.',
+                  style: TextStyle(color: scheme.onSurfaceVariant),
+                );
+            }
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                Responsive.wPct(ctx, 0.05),
+                12,
+                Responsive.wPct(ctx, 0.05),
+                MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: scheme.outlineVariant,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Change username',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: ctrl,
+                    autofocus: true,
+                    maxLength: 32,
+                    decoration: _editDecoration(
+                      ctx,
+                      'lowercase, 4-32 characters',
+                    ).copyWith(prefixText: '@ '),
+                    onChanged: (_) {
+                      timer?.cancel();
+                      timer = Timer(
+                        const Duration(milliseconds: 500),
+                        () => check(ctrl.text, setSheet),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  statusRow(),
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: !canSave
+                          ? null
+                          : () async {
+                              setSheet(() => saving = true);
+                              try {
+                                final saved = await ApiClient().setUsername(
+                                  token,
+                                  name,
+                                );
+                                await AuthService.instance.updateUsername(
+                                  saved,
+                                );
+                                ChatService.instance.updateUsername(saved);
+                                final prefs =
+                                    await SharedPreferences.getInstance();
+                                // Display name was just the old
+                                // username — follow the new one.
+                                final savedName = prefs.getString(
+                                  'display_name_v1',
+                                );
+                                if (savedName == null || savedName == old) {
+                                  await prefs.setString(
+                                    'display_name_v1',
+                                    saved,
+                                  );
+                                }
+                                if (!mounted) return;
+                                setState(() {
+                                  if (_displayName == old) {
+                                    _displayName = saved;
+                                  }
+                                });
+                                if (sheetCtx.mounted) {
+                                  Navigator.pop(sheetCtx);
+                                }
+                                showInfoSnack(
+                                  context,
+                                  'Username changed to @$saved. Your old '
+                                  'invite link no longer works.',
+                                );
+                              } on ApiException catch (e) {
+                                if (!mounted) return;
+                                if (e.isAccountGone) {
+                                  if (sheetCtx.mounted) {
+                                    Navigator.pop(sheetCtx);
+                                  }
+                                  await _handleAccountGone();
+                                } else {
+                                  setSheet(() {
+                                    saving = false;
+                                    status = 'error';
+                                    errorMsg = e.message;
+                                  });
+                                }
+                              }
+                            },
+                      child: saving
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Text('Save username'),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Center(
+                    child: TextButton(
+                      onPressed: () => Navigator.pop(sheetCtx),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    sheetOpen = false;
+    timer?.cancel();
+    ctrl.dispose();
+  }
+
   /// Bio is local-only: the server profile has no bio field.
   /// Same dialog + same prefs key as the Profile screen's
   /// _editBio — do not invent a new About field or API.
@@ -789,12 +1053,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                               ],
                             ),
-                            Text(
-                              '@$_me',
-                              style: TextStyle(
-                                color: scheme.onSurfaceVariant,
-                                fontSize: 13,
-                              ),
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    '@$_me',
+                                    style: TextStyle(
+                                      color: scheme.onSurfaceVariant,
+                                      fontSize: 13,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                // Username pen (v1.4.22): opens the
+                                // change-username sheet with live
+                                // availability. The display-name pen
+                                // above edits the name, this one
+                                // edits @username itself.
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.edit_outlined,
+                                    size: 16,
+                                  ),
+                                  tooltip: 'Change username',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 32,
+                                    minHeight: 32,
+                                  ),
+                                  onPressed: _editUsername,
+                                ),
+                              ],
                             ),
                           ],
                         ),
