@@ -29,8 +29,17 @@ typedef PhotoEditResult = ({String path, String caption});
 /// photo); a cropped GIF becomes a still PNG, like a marked-up
 /// one. Cancel (X / back) sends nothing.
 class PhotoEditorScreen extends StatefulWidget {
-  const PhotoEditorScreen({super.key, required this.imagePath});
+  const PhotoEditorScreen({
+    super.key,
+    required this.imagePath,
+    this.title = 'Send photo',
+  });
   final String imagePath;
+
+  /// App bar title — 'Send photo' when it is the send flow,
+  /// 'Edit photo' when the full-screen preview opens it just
+  /// to crop / mark (v1.4.44).
+  final String title;
 
   @override
   State<PhotoEditorScreen> createState() => _PhotoEditorScreenState();
@@ -397,7 +406,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Send photo'),
+        title: Text(widget.title),
         leading: IconButton(
           icon: const Icon(Icons.close_rounded),
           onPressed: () => Navigator.pop(context),

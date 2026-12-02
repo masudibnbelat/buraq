@@ -297,7 +297,8 @@ class ChatListPage extends StatefulWidget {
 /// v1.4.2): All / People / Group / Request.
 enum _InboxFilter { all, people, group, request, hidden }
 
-class _ChatListPageState extends State<ChatListPage> {
+class _ChatListPageState extends State<ChatListPage>
+    with SingleTickerProviderStateMixin {
   final _searchCtrl = TextEditingController();
   Timer? _searchTimer;
   // Local-first search query (v1.4.17): lowercased, '@' stripped.
@@ -335,6 +336,20 @@ class _ChatListPageState extends State<ChatListPage> {
   final Map<String, DateTime> _typing = {};
   StreamSubscription<String>? _typingSub;
   Timer? _typingTimer;
+
+  // Presence on the Home list (v1.5.9): username -> online right
+  // now. Seeded from the GET /presence endpoint (server 0.6.11),
+  // then live from ChatService.presence broadcasts, re-polled
+  // every 60s like the chat header. The tile reads this map, not
+  // ChatItem.online — the map survives every _reloadFromStore,
+  // while the copy helpers (_withLast/_withAvatar) rebuild
+  // ChatItems and would otherwise drop the live value.
+  final Map<String, bool> _presence = {};
+  StreamSubscription<Map<String, dynamic>>? _presenceSub;
+  Timer? _presenceTimer;
+  late final AnimationController _presencePulse;
+  bool _presenceFetching = false;
+  DateTime? _presenceFetchedAt;
 
   // Cached public profiles (display name + has_avatar) for every
   // contact, so avatars + names work offline. Refreshed from the
@@ -467,6 +482,36 @@ class _ChatListPageState extends State<ChatListPage> {
         });
       }
     });
+    // Presence dots on the Home list (v1.5.9): the same green
+    // dot as the chat header. The pulse controller drives the
+    // ring-only pulse on every row's dot (one controller for the
+    // whole list — the dot itself never moves, only its ring).
+    _presencePulse = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1600),
+    )..repeat();
+    _presenceSub = ChatService.instance.presence.listen((p) {
+      if (!mounted) return;
+      final username = p['username'] as String? ?? '';
+      if (username.isEmpty) return;
+      final online = p['online'] as bool? ?? false;
+      // Only rows on screen care — a broadcast for a stranger
+      // must not rebuild the list.
+      if (!_chats.any((c) => c.username == username) &&
+          !_presence.containsKey(username)) {
+        return;
+      }
+      if (_presence[username] == online) return;
+      setState(() => _presence[username] = online);
+    });
+    // Re-poll while Home is open: the broadcast covers connect /
+    // disconnect, this covers a missed frame (same 60s rhythm as
+    // the chat header).
+    _presenceTimer = Timer.periodic(
+      const Duration(seconds: 60),
+      (_) => _refreshPresence(),
+    );
+    unawaited(_refreshPresence());
     // Incoming calls: show the call screen even from inside a chat.
     CallService.instance.ensureListening();
     CallService.instance.incoming.addListener(_onIncomingCall);
@@ -606,6 +651,9 @@ class _ChatListPageState extends State<ChatListPage> {
     _searchCtrl.dispose();
     _incomingSub?.cancel();
     _typingSub?.cancel();
+    _presenceSub?.cancel();
+    _presenceTimer?.cancel();
+    _presencePulse.dispose();
     _callHistorySub?.cancel();
     ChatService.instance.connected.removeListener(_onConnectedChanged);
     CallService.instance.incoming.removeListener(_onIncomingCall);
@@ -622,6 +670,56 @@ class _ChatListPageState extends State<ChatListPage> {
     // changed their photo while this phone was offline — the normal
     // 5-minute freshness window would keep showing the old one.
     unawaited(_refreshProfiles(force: true));
+    // Presence too: a reconnect can mean missed broadcasts.
+    unawaited(_refreshPresence(force: true));
+  }
+
+  /// Presence fetch (v1.5.9, 1-1 chats only): one GET /presence
+  /// per contact, in parallel, each silent on failure — an old
+  /// server (no endpoint) or a dead network just leaves the grey
+  /// dot instead of a wrong green one. Throttled to once per 30s
+  /// unless [force]d (reconnect / first load), so a reload storm
+  /// never hammers the endpoint (it is rate-limited server-side).
+  Future<void> _refreshPresence({bool force = false}) async {
+    if (_presenceFetching) return;
+    final now = DateTime.now();
+    if (!force &&
+        _presenceFetchedAt != null &&
+        now.difference(_presenceFetchedAt!).inSeconds < 30) {
+      return;
+    }
+    final usernames = _chats
+        .where((c) => !c.isGroup && c.username.isNotEmpty && !c.isRequest)
+        .map((c) => c.username)
+        .toSet()
+        .toList();
+    if (usernames.isEmpty) return;
+    _presenceFetching = true;
+    try {
+      final results = await Future.wait(
+        usernames.map((u) async {
+          try {
+            final data = await ApiClient().getPresence(u);
+            return MapEntry(u, data['online'] as bool? ?? false);
+          } catch (_) {
+            return null;
+          }
+        }),
+      );
+      if (!mounted) return;
+      var changed = false;
+      for (final e in results) {
+        if (e == null) continue;
+        if (_presence[e.key] != e.value) {
+          _presence[e.key] = e.value;
+          changed = true;
+        }
+      }
+      _presenceFetchedAt = now;
+      if (changed) setState(() {});
+    } finally {
+      _presenceFetching = false;
+    }
   }
 
   String get _owner => AuthService.instance.username ?? '';
@@ -754,6 +852,10 @@ class _ChatListPageState extends State<ChatListPage> {
             unread: r.unread,
             avatarColor: Colors.teal,
             isRequest: isOutgoing,
+            // Presence (v1.5.9): seed from the live map so the
+            // header shows the right dot on first open; the tile
+            // itself reads the map, which updates live.
+            online: _presence[r.username] ?? false,
             avatarUrl: _avatarUrlFor(r.username),
             avatarPath: _avatarPathFor(r.username),
           ),
@@ -814,20 +916,18 @@ class _ChatListPageState extends State<ChatListPage> {
         if (c.isGroup) continue;
         if (msgs.isNotEmpty) {
           final m = msgs.last;
-          // 'New message' is the preview for a text-less (media)
-          // arrival — it matches a media row, not a text row.
-          final inHistory =
-              msgs.any(
-                (x) =>
-                    (x.text.isNotEmpty ? x.text : x.kind.name) == c.lastMessage,
-              ) ||
-              (c.lastMessage == 'New message' && m.text.isEmpty);
+          // v1.4.42: the preview is the media-kind label
+          // ("🎤 Voice message", "📷 Photo") for a text-less
+          // message — never the raw kind name ("voice") and never
+          // the generic "New message".
+          final lastLabel = previewLabelFor(m.text, m.mediaKind ?? m.kind.name);
+          final inHistory = msgs.any(
+            (x) =>
+                previewLabelFor(x.text, x.mediaKind ?? x.kind.name) ==
+                c.lastMessage,
+          );
           if (isPlaceholder || m.time.isAfter(c.time) || !inHistory) {
-            chats[i] = _withLast(
-              c,
-              m.text.isNotEmpty ? m.text : m.kind.name,
-              m.time,
-            );
+            chats[i] = _withLast(c, lastLabel, m.time);
           }
         } else if (!isPlaceholder) {
           // Everything expired: the preview must not keep
@@ -850,6 +950,9 @@ class _ChatListPageState extends State<ChatListPage> {
       _chats = chats;
     });
     _scrollToTopOnce();
+    // Presence dots (v1.5.9): the list is rebuilt, so the fresh
+    // usernames get a presence fetch (throttled inside).
+    unawaited(_refreshPresence());
     await _loadGroupsInBackground(seq);
     unawaited(_refreshProfiles(seq: seq));
   }
@@ -867,6 +970,8 @@ class _ChatListPageState extends State<ChatListPage> {
     groupId: c.groupId,
     members: c.members,
     isRequest: c.isRequest,
+    // Presence (v1.5.9): a rebuilt row keeps its live dot.
+    online: c.online,
     avatarUrl: c.avatarUrl,
     avatarPath: c.avatarPath,
   );
@@ -973,6 +1078,8 @@ class _ChatListPageState extends State<ChatListPage> {
         groupId: c.groupId,
         members: c.members,
         isRequest: c.isRequest,
+        // Presence (v1.5.9): a rebuilt row keeps its live dot.
+        online: c.online,
         avatarUrl: avatarUrl,
         avatarPath: avatarPath ?? c.avatarPath,
       );
@@ -1035,7 +1142,7 @@ class _ChatListPageState extends State<ChatListPage> {
           if (msgs.isNotEmpty) {
             hasHistory = true;
             final m = msgs.last;
-            last = m.text.isNotEmpty ? m.text : m.kind.name;
+            last = previewLabelFor(m.text, m.mediaKind ?? m.kind.name);
             when = m.time;
           }
         } catch (_) {}
@@ -1121,6 +1228,8 @@ class _ChatListPageState extends State<ChatListPage> {
     lastMessage: lastMessage,
     time: DateTime.now(),
     avatarColor: Colors.teal,
+    // Presence (v1.5.9): seed from the live map.
+    online: _presence[username] ?? false,
     avatarUrl: _avatarUrlFor(username),
     avatarPath: _avatarPathFor(username),
   );
@@ -1137,6 +1246,12 @@ class _ChatListPageState extends State<ChatListPage> {
         ? 'group-${msg.groupId!}'
         : 'live-${msg.fromUsername}';
     final from = msg.fromUsername;
+    // v1.4.42: a message arriving while its chat is OPEN is already
+    // read — it updates the preview but must never bump the unread
+    // badge. The old code bumped unread: 1 on every arrival, so
+    // messages read inside the open chat still showed a badge on
+    // Home, sitting on the preview of my own reply sent after them.
+    final chatIsOpen = ChatService.currentOpenChatId == chatId;
     // DIAG (v1.1.32): release-visible — proves Home saw the
     // message and whether a notification was attempted for it.
     print(
@@ -1165,7 +1280,7 @@ class _ChatListPageState extends State<ChatListPage> {
           unawaited(
             NotificationService.instance.showMessage(
               senderName: from,
-              preview: msg.text.isEmpty ? 'New message' : msg.text,
+              preview: previewLabelFor(msg.text, msg.mediaKind),
               chatId: chatId,
             ),
           );
@@ -1241,7 +1356,9 @@ class _ChatListPageState extends State<ChatListPage> {
       // overwritten by the bare one.
       unawaited(() async {
         await ChatStore.instance.upsert(chatId, incoming);
-        await MediaDownloader.downloadAndAttach(incoming);
+        if (await MediaDownloader.shouldAutoDownload()) {
+          await MediaDownloader.downloadAndAttach(incoming);
+        }
       }());
       if (_deletedGroupIds.contains(chatId)) {
         // Deleted group, new message: the user is still a member
@@ -1258,7 +1375,11 @@ class _ChatListPageState extends State<ChatListPage> {
         unawaited(_reloadFromStore());
         return;
       }
-      _upsertGroup(msg.groupId!, '@$from: ${msg.text}');
+      _upsertGroup(
+        msg.groupId!,
+        '@$from: ${previewLabelFor(msg.text, msg.mediaKind)}',
+        unread: chatIsOpen ? 0 : 1,
+      );
       return;
     }
     if (store.isAccepted(from)) {
@@ -1273,9 +1394,15 @@ class _ChatListPageState extends State<ChatListPage> {
       // media at once (see the group branch above).
       unawaited(() async {
         await ChatStore.instance.upsert(chatId, incoming);
-        await MediaDownloader.downloadAndAttach(incoming);
+        if (await MediaDownloader.shouldAutoDownload()) {
+          await MediaDownloader.downloadAndAttach(incoming);
+        }
       }());
-      _upsertChat(from, msg.text.isEmpty ? 'New message' : msg.text, unread: 1);
+      _upsertChat(
+        from,
+        previewLabelFor(msg.text, msg.mediaKind),
+        unread: chatIsOpen ? 0 : 1,
+      );
     } else {
       // PERSIST (v1.1.30): a message that arrives BEFORE the
       // request is accepted used to live only in the request
@@ -1291,7 +1418,9 @@ class _ChatListPageState extends State<ChatListPage> {
       // media at once (see the group branch above).
       unawaited(() async {
         await ChatStore.instance.upsert(chatId, incoming);
-        await MediaDownloader.downloadAndAttach(incoming);
+        if (await MediaDownloader.shouldAutoDownload()) {
+          await MediaDownloader.downloadAndAttach(incoming);
+        }
       }());
       store.addIncoming(from, msg.text, msg.time);
       if (mounted) setState(() {});
@@ -1847,6 +1976,20 @@ class _ChatListPageState extends State<ChatListPage> {
       context,
       MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
     );
+    // v1.4.42: mark read AGAIN on return — messages that arrived
+    // while this chat was open were read here, so the badge must
+    // be cleared before the reload below re-reads the contacts
+    // table (an awaited mark, so the reload cannot race it and
+    // resurrect a stale badge).
+    if (_owner.isNotEmpty && chat.id != 'note-to-self') {
+      await LocalDb.instance.markContactRead(_owner, chat.id);
+      if (mounted) {
+        setState(() {
+          final i = _chats.indexWhere((c) => c.id == chat.id);
+          if (i >= 0) _chats[i].unread = 0;
+        });
+      }
+    }
     // Back on Home: the search bar is cleared (v1.1.35) — no
     // leftover query / result card / filter from the search that
     // opened this chat.
@@ -2777,20 +2920,26 @@ class _ChatListPageState extends State<ChatListPage> {
           // the old code never passed imageUrl here, so only the
           // initial letter ever showed. v1.1.27: the SAVED file
           // wins over the URL, so the photo shows offline too.
-          : UserAvatar(
-              name: chat.name,
-              color: chat.avatarColor,
-              imageUrl: chat.avatarUrl,
-              imageFile: chat.avatarPath != null
-                  ? File(chat.avatarPath!)
-                  : null,
+          // v1.5.9: the same green presence dot as the chat
+          // header, on the DP's bottom-right corner — live from
+          // the _presence map (green = online, grey = offline).
+          // Groups, Note to self (no username) and pending
+          // requests get no dot: presence is 1-1 only.
+          : _PresenceAvatar(
+              chat: chat,
+              online: _presence[chat.username] ?? chat.online,
+              pulse: _presencePulse,
             ),
       title: Row(
         children: [
           Expanded(
             child: Text(
               chat.name,
-              style: const TextStyle(fontWeight: FontWeight.w600),
+              // v1.4.42: name is bold in the raw/main colour.
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: scheme.onSurface,
+              ),
               overflow: TextOverflow.ellipsis,
             ),
           ),
@@ -2829,6 +2978,17 @@ class _ChatListPageState extends State<ChatListPage> {
               chat.lastMessage,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
+              // v1.4.42: a READ preview is grey; only an UNREAD
+              // preview is strong (main colour, semibold). The old
+              // code styled the preview exactly like the name.
+              style: TextStyle(
+                color: chat.unread > 0
+                    ? scheme.onSurface
+                    : scheme.onSurfaceVariant,
+                fontWeight: chat.unread > 0
+                    ? FontWeight.w600
+                    : FontWeight.normal,
+              ),
             ),
       trailing: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -2855,6 +3015,43 @@ class _ChatListPageState extends State<ChatListPage> {
       onTap: () => _openChat(chat),
       // Long-press: pin / unpin.
       onLongPress: chat.id == 'note-to-self' ? null : () => _showChatMenu(chat),
+    );
+  }
+}
+
+/// Home tile avatar (v1.5.9): the contact's [UserAvatar] with the
+/// shared [PresenceDot] overlaid on the DP's bottom-right corner.
+/// The dot only renders for real 1-1 chats — never for groups,
+/// Note to self (empty username) or pending requests.
+class _PresenceAvatar extends StatelessWidget {
+  const _PresenceAvatar({
+    required this.chat,
+    required this.online,
+    required this.pulse,
+  });
+  final ChatItem chat;
+  final bool online;
+  final Animation<double> pulse;
+
+  @override
+  Widget build(BuildContext context) {
+    final avatar = UserAvatar(
+      name: chat.name,
+      color: chat.avatarColor,
+      imageUrl: chat.avatarUrl,
+      imageFile: chat.avatarPath != null ? File(chat.avatarPath!) : null,
+    );
+    if (chat.username.isEmpty || chat.isRequest) return avatar;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        avatar,
+        Positioned(
+          right: 0,
+          bottom: 0,
+          child: PresenceDot(online: online, pulse: pulse),
+        ),
+      ],
     );
   }
 }

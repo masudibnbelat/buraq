@@ -394,6 +394,10 @@ class VoiceBubble extends StatefulWidget {
     this.viewOnce = false,
     this.viewOnceOpened = false,
     this.onViewOnceOpened,
+    // Fires once when the file is probed for its length (v1.4.41):
+    // the chat screen persists the probed seconds on the message,
+    // so the bubble shows the real duration from then on.
+    this.onDurationProbed,
     this.waveform = const [],
     required this.avatarName,
     required this.avatarColor,
@@ -406,6 +410,7 @@ class VoiceBubble extends StatefulWidget {
   final bool viewOnce;
   final bool viewOnceOpened;
   final VoidCallback? onViewOnceOpened;
+  final void Function(int seconds)? onDurationProbed;
   final List<double> waveform;
 
   /// File size in bytes (v1.4.2) — shown next to the duration.
@@ -425,10 +430,19 @@ class VoiceBubble extends StatefulWidget {
 class _VoiceBubbleState extends State<VoiceBubble> {
   final AudioPlayer _player = AudioPlayer();
   bool _playing = false;
+  // True once the playback source is loaded on [_player] (v1.5.8):
+  // pausing then pressing play again must RESUME from where it
+  // stopped, not restart from 0 — the old code called play() again,
+  // which restarts the file, so the position never seemed to move.
+  bool _sourceSet = false;
   Duration _position = Duration.zero;
   Duration _total = Duration.zero;
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<void>? _doneSub;
+
+  /// True once the file-probe below has run (v1.4.41) — it runs
+  /// at most once per bubble, never on every rebuild.
+  bool _probed = false;
 
   @override
   void initState() {
@@ -446,9 +460,49 @@ class _VoiceBubbleState extends State<VoiceBubble> {
         setState(() {
           _playing = false;
           _position = Duration.zero;
+          _sourceSet = false;
         });
       }
     });
+    // No duration was ever sent with this voice (v1.4.41): read it
+    // off the audio file itself, so an old received voice stops
+    // showing 0:00. The file is on this phone already (auto-
+    // download) or the probe silently does nothing.
+    if (widget.durationSec <= 0) _probeDuration();
+  }
+
+  @override
+  void didUpdateWidget(covariant VoiceBubble oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.durationSec > 0 && widget.durationSec != oldWidget.durationSec) {
+      _total = Duration(seconds: widget.durationSec);
+    }
+  }
+
+  /// Read the real length off the local audio file with a
+  /// throwaway player (never the playback player, so probing can
+  /// never disturb a play in progress). Reports the seconds to
+  /// the chat screen once, so the message is healed in the DB.
+  Future<void> _probeDuration() async {
+    if (_probed) return;
+    _probed = true;
+    final path = widget.filePath;
+    if (path == null) return;
+    final probe = AudioPlayer();
+    try {
+      if (!await File(path).exists()) return;
+      await probe.setSource(DeviceFileSource(path));
+      final d = await probe.getDuration();
+      if (d == null || d.inSeconds <= 0) return;
+      if (!mounted) return;
+      setState(() => _total = d);
+      widget.onDurationProbed?.call(d.inSeconds);
+    } catch (_) {
+      // Unreadable file — the bubble keeps showing 0:00 rather
+      // than crashing the chat.
+    } finally {
+      await probe.dispose();
+    }
   }
 
   @override
@@ -474,10 +528,54 @@ class _VoiceBubbleState extends State<VoiceBubble> {
     if (_playing) {
       await _player.pause();
       if (mounted) setState(() => _playing = false);
+    } else if (_sourceSet) {
+      // Paused mid-voice: RESUME from the stopped position (v1.5.8).
+      // Calling play() again would restart the file from 0.
+      await _player.resume();
+      if (mounted) setState(() => _playing = true);
     } else {
       await _player.play(DeviceFileSource(path));
+      _sourceSet = true;
       if (mounted) setState(() => _playing = true);
     }
+  }
+
+  /// Jump to a point in the voice (v1.5.8): tap / drag on the
+  /// waveform. Works while playing and while paused — a paused
+  /// seek stays paused at the new position until play is pressed.
+  Future<void> _seekTo(double fraction) async {
+    final path = widget.filePath;
+    if (path == null || !await File(path).exists()) return;
+    if (_total.inMilliseconds <= 0) return;
+    final target = Duration(
+      milliseconds: (_total.inMilliseconds * fraction.clamp(0.0, 1.0)).round(),
+    );
+    try {
+      if (!_sourceSet) {
+        await _player.setSource(DeviceFileSource(path));
+        _sourceSet = true;
+      }
+      await _player.seek(target);
+      if (mounted) setState(() => _position = target);
+    } catch (_) {
+      // Seek unsupported for this file — the voice just keeps
+      // playing from where it is.
+    }
+  }
+
+  /// Seek helpers for the waveform tap/drag (v1.5.8): convert a tap
+  /// x-position (local to the waveform box) or a drag global
+  /// position into a 0..1 fraction of the voice.
+  void _seekFromLocal(double dx, BuildContext context) {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || box.size.width <= 0) return;
+    _seekTo(dx / box.size.width);
+  }
+
+  void _seekFromGlobal(Offset global, BuildContext context) {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || box.size.width <= 0) return;
+    _seekTo(box.globalToLocal(global).dx / box.size.width);
   }
 
   String _fmt(Duration d) =>
@@ -519,6 +617,18 @@ class _VoiceBubbleState extends State<VoiceBubble> {
             .clamp(0.0, 1.0);
     final scheme = Theme.of(context).colorScheme;
     final fg = widget.isMine ? scheme.onPrimary : scheme.onSurface;
+    // Played vs unplayed must be unmistakable (v1.5.8): the old
+    // code coloured played bars full [fg] and the rest fg at 0.35
+    // alpha — on a light bubble that reads as "all black bars".
+    // Played bars are now a strong colour (app blue for received
+    // voices, white on my blue bubble); unplayed bars are faint.
+    final playedColor = widget.isMine ? scheme.onPrimary : scheme.primary;
+    final unplayedColor = fg.withValues(alpha: widget.isMine ? 0.30 : 0.25);
+    // WhatsApp-style clock (v1.5.8): while playing — and while
+    // paused mid-voice — show "elapsed / total" so it is always
+    // clear how far into the voice it is; at rest show size •
+    // total as before.
+    final showPosition = _playing || _position > Duration.zero;
     return Row(
       mainAxisSize: MainAxisSize.max,
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -552,25 +662,41 @@ class _VoiceBubbleState extends State<VoiceBubble> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (widget.waveform.isNotEmpty)
-                _BubbleWaveform(
-                  levels: widget.waveform,
-                  progress: progress,
-                  color: fg,
-                )
-              else
-                LinearProgressIndicator(
-                  value: progress,
-                  color: fg,
-                  backgroundColor: fg.withValues(alpha: 0.3),
+              // Tap / drag on the waveform to seek (v1.5.8). The
+              // Builder gives the seek helpers the waveform box
+              // itself — the state's own context would be the
+              // whole bubble row, and the fraction would be wrong.
+              Builder(
+                builder: (waveContext) => GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (d) =>
+                      _seekFromLocal(d.localPosition.dx, waveContext),
+                  onHorizontalDragUpdate: (d) =>
+                      _seekFromGlobal(d.globalPosition, waveContext),
+                  child: SizedBox(
+                    height: 28,
+                    child: widget.waveform.isNotEmpty
+                        ? _BubbleWaveform(
+                            levels: widget.waveform,
+                            progress: progress,
+                            playedColor: playedColor,
+                            unplayedColor: unplayedColor,
+                          )
+                        : LinearProgressIndicator(
+                            value: progress,
+                            color: playedColor,
+                            backgroundColor: unplayedColor,
+                          ),
+                  ),
                 ),
+              ),
               const SizedBox(height: 4),
               Text(
-                _playing
-                    ? _fmt(_position)
+                showPosition
+                    ? '${_fmt(_position)} / ${_fmt(_total)}'
                     : widget.sizeBytes > 0
-                    ? '${_formatSize(widget.sizeBytes)} • 0:${widget.durationSec.toString().padLeft(2, '0')}'
-                    : '0:${widget.durationSec.toString().padLeft(2, '0')}',
+                    ? '${_formatSize(widget.sizeBytes)} • ${_fmt(_total)}'
+                    : _fmt(_total),
                 style: TextStyle(
                   fontSize: 12,
                   color: fg.withValues(alpha: 0.8),
@@ -584,18 +710,22 @@ class _VoiceBubbleState extends State<VoiceBubble> {
   }
 }
 
-/// The waveform inside a voice bubble: bars resampled to the width
-/// available, played bars in full [color], the rest faded, with a
-/// dot at the playhead — WhatsApp's look.
+/// The waveform inside a voice bubble (v1.5.8): played bars in a
+/// strong [playedColor] (app blue for received voices, white on my
+/// blue bubble), unplayed bars faint in [unplayedColor], with a
+/// 10px dot at the playhead — so it is always clear how far into
+/// the voice playback is.
 class _BubbleWaveform extends StatelessWidget {
   const _BubbleWaveform({
     required this.levels,
     required this.progress,
-    required this.color,
+    required this.playedColor,
+    required this.unplayedColor,
   });
   final List<double> levels;
   final double progress;
-  final Color color;
+  final Color playedColor;
+  final Color unplayedColor;
 
   @override
   Widget build(BuildContext context) {
@@ -606,7 +736,6 @@ class _BubbleWaveform extends StatelessWidget {
             ? constraints.maxWidth
             : 160.0;
         final count = (width / 5).floor().clamp(8, 48);
-        final barW = width / count;
         final played = (progress * count).floor();
         return SizedBox(
           width: width,
@@ -630,21 +759,22 @@ class _BubbleWaveform extends StatelessWidget {
                     width: 3,
                     height: h,
                     decoration: BoxDecoration(
-                      color: i < played ? color : color.withValues(alpha: 0.35),
+                      color: i < played ? playedColor : unplayedColor,
                       borderRadius: BorderRadius.circular(2),
                     ),
                   );
                 }),
               ),
-              // Playhead dot at the boundary between played / unplayed.
+              // Playhead dot at the boundary between played /
+              // unplayed, positioned by the exact progress fraction.
               Positioned(
-                left: (played * barW - 4).clamp(0.0, width - 8),
-                top: (maxH - 8) / 2,
+                left: (progress * width - 5).clamp(0.0, width - 10),
+                top: (maxH - 10) / 2,
                 child: Container(
-                  width: 8,
-                  height: 8,
+                  width: 10,
+                  height: 10,
                   decoration: BoxDecoration(
-                    color: color,
+                    color: playedColor,
                     shape: BoxShape.circle,
                   ),
                 ),

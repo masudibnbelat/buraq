@@ -1,7 +1,9 @@
 // Location: lib/services/media_downloader.dart
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import 'api_client.dart';
@@ -26,7 +28,28 @@ import 'chat_store.dart';
 class MediaDownloader {
   MediaDownloader._();
 
-  static final Set<String> _inFlight = <String>{};
+  /// Downloads already running, by mediaId. Concurrent callers
+  /// (Home + an open ChatScreen) AWAIT the same future instead of
+  /// getting null (v1.4.37): the old `_inFlight.contains → return
+  /// null` made the second caller report "Could not download" and
+  /// give up while the first download was still running — and the
+  /// open chat never heard that it finished, so the bubble stayed
+  /// on "Tap to download" until the chat was reopened.
+  static final Map<String, Future<(ChatMessage?, bool)>> _inFlight = {};
+
+  /// Auto-download setting (v1.4.37, Settings → Chat): ON by
+  /// default, for Wi-Fi and mobile data alike. OFF means media
+  /// waits for an explicit tap. Key shared with SettingsScreen.
+  static const autoDownloadKey = 'auto_download_media_v1';
+
+  static Future<bool> shouldAutoDownload() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(autoDownloadKey) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
 
   static String _extFor(ChatMessage m) {
     return switch (m.mediaKind) {
@@ -77,6 +100,7 @@ class MediaDownloader {
       fileSizeBytes: size,
       mediaId: m.mediaId,
       mediaKind: m.mediaKind,
+      mediaUnavailable: false,
       status: m.status,
       clientMsgId: m.clientMsgId,
       readBy: m.readBy,
@@ -87,18 +111,41 @@ class MediaDownloader {
   }
 
   /// Download [m]'s media (if any) and attach the local file to
-  /// the stored row. Returns the message with filePath set, or
-  /// null when there is nothing to download or the download
-  /// failed (offline — the bubble keeps its "Tap to download"
-  /// retry, and opening the chat retries). Never throws.
-  static Future<ChatMessage?> downloadAndAttach(
+  /// the stored row. Returns (message with filePath set, gone):
+  /// `gone` is true only when the server answered 404 — the file
+  /// is gone for good (Render redeploy wiped it before it was
+  /// ever downloaded, or the 7-day media TTL passed), so the
+  /// caller marks it unavailable instead of retrying forever.
+  /// Returns (null, false) when there is nothing to download or
+  /// the download failed transiently (offline — the bubble keeps
+  /// a retry, and opening the chat retries). Concurrent callers
+  /// for the same mediaId share one download. Never throws.
+  static Future<(ChatMessage?, bool)> downloadAndAttach(
     ChatMessage m, {
     void Function(int receivedBytes, int totalBytes)? onProgress,
   }) async {
     final mediaId = m.mediaId;
-    if (mediaId == null || mediaId.isEmpty) return null;
+    if (mediaId == null || mediaId.isEmpty) return (null, false);
+    final existing = _inFlight[mediaId];
+    if (existing != null) return existing;
+    final future = _downloadAndAttach(m, onProgress: onProgress);
+    _inFlight[mediaId] = future;
     try {
-      if (m.filePath != null && await File(m.filePath!).exists()) return m;
+      return await future;
+    } finally {
+      _inFlight.remove(mediaId);
+    }
+  }
+
+  static Future<(ChatMessage?, bool)> _downloadAndAttach(
+    ChatMessage m, {
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+  }) async {
+    final mediaId = m.mediaId!;
+    try {
+      if (m.filePath != null && await File(m.filePath!).exists()) {
+        return (m, false);
+      }
       final dir = await _mediaDir();
       final path =
           '${dir.path}/in_${m.id.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')}.${_extFor(m)}';
@@ -106,12 +153,10 @@ class MediaDownloader {
       if (await file.exists()) {
         final attached = _withPath(m, path, await file.length());
         await ChatStore.instance.upsert(m.chatId, attached);
-        return attached;
+        return (attached, false);
       }
-      if (_inFlight.contains(mediaId)) return null;
       final token = AuthService.instance.token;
-      if (token == null) return null;
-      _inFlight.add(mediaId);
+      if (token == null) return (null, false);
       try {
         final bytes = await ApiClient().downloadMedia(
           token,
@@ -121,14 +166,25 @@ class MediaDownloader {
         await file.writeAsBytes(bytes);
         final attached = _withPath(m, path, bytes.length);
         await ChatStore.instance.upsert(m.chatId, attached);
-        return attached;
-      } catch (_) {
-        return null;
-      } finally {
-        _inFlight.remove(mediaId);
+        return (attached, false);
+      } catch (e) {
+        // 404 = the server copy is gone for good (see the doc on
+        // downloadAndAttach) — retrying it forever is the dead
+        // "Tap to download" the user filmed. Anything else is a
+        // transient failure and stays retryable. Persist the flag
+        // here too, so chats that are NOT open (Home's download)
+        // also stop offering the dead button on next open.
+        if (e.toString().contains('(404)')) {
+          m.mediaUnavailable = true;
+          try {
+            await ChatStore.instance.upsert(m.chatId, m);
+          } catch (_) {}
+          return (null, true);
+        }
+        return (null, false);
       }
     } catch (_) {
-      return null;
+      return (null, false);
     }
   }
 }

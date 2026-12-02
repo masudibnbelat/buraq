@@ -10,6 +10,7 @@ import '../services/app_lock_service.dart';
 import '../services/app_updater.dart';
 import '../services/auth_service.dart';
 import '../services/chat_service.dart';
+import '../services/media_downloader.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
@@ -55,6 +56,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // App lock: the toggle opens the password flow.
   bool _appLock = AppLockService.instance.enabled;
 
+  // Auto-download media (v1.4.37): photos, videos, voices and
+  // files download by themselves when they arrive. OFF means the
+  // bubble waits for an explicit tap. ON by default, for Wi-Fi
+  // and mobile data alike.
+  bool _autoDownload = true;
+
   // My profile (server): display name everyone sees + avatar.
   String _displayName = '';
   bool _hasAvatar = false;
@@ -87,6 +94,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.initState();
     _displayName = _me;
     _loadProfile();
+    // Auto-download setting (v1.4.37): cached once on open.
+    unawaited(
+      SharedPreferences.getInstance().then((prefs) {
+        if (mounted) {
+          setState(
+            () => _autoDownload =
+                prefs.getBool(MediaDownloader.autoDownloadKey) ?? true,
+          );
+        }
+      }),
+    );
     AppUpdater.instance.currentVersion().then((v) {
       if (mounted) setState(() => _appVersion = v);
     });
@@ -1196,9 +1214,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
               title: 'App lock',
               trailing: Switch(value: _appLock, onChanged: _onAppLockToggle),
             ),
+            // Auto-download media (v1.4.37): photos, videos, voices
+            // and files download by themselves when they arrive —
+            // no "Tap to download". OFF waits for an explicit tap.
+            _row(
+              index: 4,
+              icon: Icons.download_rounded,
+              title: 'Auto-download media',
+              trailing: Switch(
+                value: _autoDownload,
+                onChanged: (enabled) async {
+                  setState(() => _autoDownload = enabled);
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setBool(MediaDownloader.autoDownloadKey, enabled);
+                },
+              ),
+            ),
             if (_appLock)
               _row(
-                index: 4,
+                index: 5,
                 icon: Icons.timer_rounded,
                 title: 'Lock after',
                 trailing: Text(
@@ -1210,7 +1244,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             if (_appLock)
               _row(
-                index: 5,
+                index: 6,
                 icon: Icons.password_rounded,
                 title: 'Change app-lock password',
                 trailing: const Icon(Icons.chevron_right_rounded),
@@ -1227,7 +1261,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // tapping re-checks and opens the update dialog ONLY
             // when an update is available — never when up to date.
             _Entrance(
-              index: 6,
+              index: 7,
               child: Card(
                 margin: EdgeInsets.fromLTRB(
                   Responsive.horizontalPadding(context),
@@ -1350,7 +1384,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // Developer contact (v1.4.5): email only — tap opens
             // the mail app to masudibnbelat@gmail.com.
             _Entrance(
-              index: 7,
+              index: 8,
               child: Card(
                 margin: EdgeInsets.fromLTRB(
                   Responsive.horizontalPadding(context),

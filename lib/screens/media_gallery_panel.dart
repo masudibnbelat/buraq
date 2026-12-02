@@ -6,6 +6,21 @@ import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
 
+import 'photo_editor_screen.dart';
+
+/// What the full-screen preview returns when the user taps its
+/// small round Send button: the files to send (edited copies
+/// where the user cropped / marked a photo, originals
+/// otherwise), the caption per file index, and whether anything
+/// was edited in the preview — edited files are sent directly
+/// by the chat, unedited selections go through the old
+/// onPickMultiple path (one photo still gets the editor there).
+typedef PreviewSendResult = ({
+  List<File> files,
+  Map<int, String> captions,
+  bool edited,
+});
+
 /// Device gallery grid (v1.1.35): the Photo and Video panels in
 /// the chat. Shown inside a bottom sheet exactly 1/3 of the
 /// screen high (the caller sets that height) — never full-screen.
@@ -42,6 +57,7 @@ class MediaGalleryPanel extends StatefulWidget {
     super.key,
     required this.type,
     required this.onPickMultiple,
+    this.onPickEdited,
   });
 
   /// RequestType.image or RequestType.video.
@@ -50,6 +66,14 @@ class MediaGalleryPanel extends StatefulWidget {
   /// The selection, in grid order (newest first). The chat sends
   /// them one by one.
   final ValueChanged<List<AssetEntity>> onPickMultiple;
+
+  /// Edited files from the full-screen preview (v1.4.44): the
+  /// files to send directly, in order, with the caption per
+  /// file index. Called instead of [onPickMultiple] when the
+  /// user cropped / marked a photo in the preview — the edited
+  /// file must NOT go through the editor a second time.
+  final void Function(List<File> files, Map<int, String> captions)?
+  onPickEdited;
 
   @override
   State<MediaGalleryPanel> createState() => _MediaGalleryPanelState();
@@ -181,6 +205,13 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
 
   /// Preview the whole selection (photos swipeable, videos
   /// playable), then Send sends all of them, in grid order.
+  /// One photo opens the photo editor itself as the full-screen
+  /// preview (v1.4.44) — it already has the crop tools, the
+  /// colour marker, the caption field and the small round
+  /// send icon, so the user edits right in the preview and the
+  /// edited photo is sent directly, never through the editor
+  /// a second time. Several photos / videos open the swipeable
+  /// preview page below, which has the same tools per photo.
   Future<void> _previewSelected() async {
     final selected = _selectedInOrder;
     if (selected.isEmpty) return;
@@ -190,13 +221,34 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
       if (f != null) files.add(f);
     }
     if (files.isEmpty || !mounted) return;
-    final send = await Navigator.push<bool>(
+    if (!_isVideo && files.length == 1) {
+      final edited = await Navigator.push<PhotoEditResult?>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PhotoEditorScreen(imagePath: files.first.path),
+        ),
+      );
+      if (edited == null || !mounted) return;
+      final onEdited = widget.onPickEdited;
+      if (onEdited != null) {
+        onEdited([File(edited.path)], {0: edited.caption});
+      } else {
+        widget.onPickMultiple(selected);
+      }
+      return;
+    }
+    final result = await Navigator.push<PreviewSendResult?>(
       context,
       MaterialPageRoute(
         builder: (_) => _MultiPreviewPage(files: files, isVideo: _isVideo),
       ),
     );
-    if (send == true && mounted) widget.onPickMultiple(selected);
+    if (result == null || !mounted) return;
+    if (result.edited && widget.onPickEdited != null) {
+      widget.onPickEdited!(result.files, result.captions);
+    } else {
+      widget.onPickMultiple(selected);
+    }
   }
 
   @override
@@ -383,21 +435,74 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
   final _page = PageController();
   int _index = 1;
 
+  /// The files being previewed (v1.4.44): a mutable copy, so an
+  /// edited photo replaces its original in place. Captions come
+  /// from the editor, per page index.
+  late List<File> _files;
+  final Map<int, String> _captions = {};
+  bool _edited = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _files = List.of(widget.files);
+  }
+
   @override
   void dispose() {
     _page.dispose();
     super.dispose();
   }
 
+  /// Crop + colour marker for the current photo (v1.4.44): opens
+  /// the existing photo editor — same crop tools (Free / 1:1 /
+  /// 4:3 / 16:9, drag corners) and colour marker (pen, colours,
+  /// undo / redo / clear) as the single-photo flow, no second
+  /// implementation. The edited file replaces this page's file
+  /// and the caption is kept; Send then sends the edited photo
+  /// directly. Videos have no edit button.
+  Future<void> _editCurrent() async {
+    if (widget.isVideo) return;
+    final i = _index - 1;
+    final edited = await Navigator.push<PhotoEditResult?>(
+      context,
+      MaterialPageRoute(
+        builder: (_) =>
+            PhotoEditorScreen(imagePath: _files[i].path, title: 'Edit photo'),
+      ),
+    );
+    if (edited == null || !mounted) return;
+    setState(() {
+      _files[i] = File(edited.path);
+      _captions[i] = edited.caption;
+      _edited = true;
+    });
+  }
+
+  void _send() => Navigator.pop(context, (
+    files: _files,
+    captions: _captions,
+    edited: _edited,
+  ));
+
   @override
   Widget build(BuildContext context) {
-    final n = widget.files.length;
+    final n = _files.length;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
         title: Text(n > 1 ? 'Preview ($_index/${n})' : 'Preview'),
+        actions: [
+          // Photos only: crop + colour marker for this photo.
+          if (!widget.isVideo)
+            IconButton(
+              icon: const Icon(Icons.edit_rounded),
+              tooltip: 'Crop & mark',
+              onPressed: _editCurrent,
+            ),
+        ],
       ),
       body: Column(
         children: [
@@ -407,7 +512,7 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
               itemCount: n,
               onPageChanged: (i) => setState(() => _index = i + 1),
               itemBuilder: (context, i) {
-                final file = widget.files[i];
+                final file = _files[i];
                 if (!widget.isVideo) {
                   return InteractiveViewer(
                     child: Image.file(file, fit: BoxFit.contain),
@@ -417,17 +522,31 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
               },
             ),
           ),
+          // Small round icon-only Send button (v1.4.44): just the
+          // send icon, no text, no full-width bar — the old
+          // full-width "Send (n)" button is gone.
           SafeArea(
             top: false,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-              child: SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: () => Navigator.pop(context, true),
-                  icon: const Icon(Icons.send_rounded),
-                  label: Text(n > 1 ? 'Send ($n)' : 'Send'),
-                ),
+              child: Row(
+                children: [
+                  if (n > 1)
+                    Text(
+                      '$_index of $n',
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  const Spacer(),
+                  FilledButton(
+                    onPressed: _send,
+                    style: FilledButton.styleFrom(
+                      shape: const CircleBorder(),
+                      padding: const EdgeInsets.all(12),
+                      minimumSize: const Size(48, 48),
+                    ),
+                    child: const Icon(Icons.send_rounded, size: 22),
+                  ),
+                ],
               ),
             ),
           ),

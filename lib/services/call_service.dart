@@ -13,6 +13,7 @@ import 'chat_service.dart';
 import 'chat_store.dart';
 import 'local_db.dart';
 import 'notification_service.dart';
+import 'turn_credentials.dart';
 
 enum CallStatus { idle, calling, incoming, connected, ended }
 
@@ -84,47 +85,15 @@ class CallService {
   }
   static final CallService instance = CallService._();
 
-  static const _stun = 'stun:stun.l.google.com:19302';
-
-  /// ICE servers: Google STUN first, then Cloudflare + Google STUN
-  /// (v1.1.24 — more STUN hosts raise the odds that at least one
-  /// answers on a restrictive mobile network), then the free
-  /// OpenRelay TURN (public demo credentials) for symmetric NAT /
-  /// mobile data.
-  static const _iceServers = <Map<String, dynamic>>[
-    {'urls': _stun},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:stun1.l.google.com:19302'},
-    {
-      'urls': 'turn:openrelay.metered.ca:80',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turn:openrelay.metered.ca:443',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turns:openrelay.metered.ca:443',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    // TCP TURN (v1.1.30): mobile carriers often block TURN UDP, so
-    // a UDP-only call connects on Wi-Fi and cuts on mobile data.
-    // TCP on 80/443 looks like ordinary web traffic and gets
-    // through far more often. Same free OpenRelay credentials.
-    {
-      'urls': 'turn:openrelay.metered.ca:80?transport=tcp',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turn:openrelay.metered.ca:443?transport=tcp',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-  ];
+  /// ICE servers come from [TurnCredentials] (v1.4.39): Google STUN
+  /// first, then Metered static-auth TURN on
+  /// staticauth.openrelay.metered.ca (time-limited HMAC credentials
+  /// computed at setup — the old static `openrelayproject` pair on
+  /// openrelay.metered.ca is no longer documented by Metered and
+  /// stopped allocating, which is why calls stuck on
+  /// "Connecting…" after accept and then failed), plus the legacy
+  /// OpenRelay entries as a fallback. Built fresh per call so the
+  /// 24 h credential is never stale.
 
   static const _noAnswerTimeout = Duration(seconds: 30);
 
@@ -342,6 +311,27 @@ class CallService {
   /// sending a missed-call envelope as well would double it.
   /// Reset in startCall and in _resetState/_cleanup.
   bool _peerRangViaPush = false;
+
+  /// ICE restart (v1.4.39): an ICE failure / connecting timeout
+  /// after accept used to end the call at once — "Connecting…"
+  /// then "Call failed" with no retry, even when a fresh ICE
+  /// gather (new ufrag, new TURN allocation) would have paired.
+  /// One restart per call: the caller re-offers with
+  /// iceRestart, the callee renegotiates in place. The callee
+  /// cannot re-offer itself (role reversal), so it asks the
+  /// caller with 'ice-restart-request' instead.
+  /// Reset in startCall and in _resetState/_cleanup.
+  bool _iceRestartTried = false;
+  bool _iceRestartRequested = false;
+
+  /// ICE gathering counts (v1.4.39): logged once at end of
+  /// gathering so a failed call can be diagnosed from the log —
+  /// 0 relay candidates = the TURN server refused allocation,
+  /// which is the prime suspect for "stuck on Connecting…".
+  /// Reset in _setupPeerConnection.
+  int _iceHostCount = 0;
+  int _iceSrflxCount = 0;
+  int _iceRelayCount = 0;
 
   /// True once the user picked an audio route by hand in this
   /// call (audio sheet / speaker toggle, v1.4.11): the
@@ -587,6 +577,8 @@ class CallService {
     _callId = 'out_${peerUsername}_${DateTime.now().millisecondsSinceEpoch}';
     _incomingSince = null;
     _peerRangViaPush = false;
+    _iceRestartTried = false;
+    _iceRestartRequested = false;
     _routeManuallySet = false;
     _lastHeadsetDeviceId = null;
     _routeBeforeHeadset = null;
@@ -607,28 +599,7 @@ class CallService {
       });
       // Ringback while it rings — "Calling…" is now audible.
       unawaited(_playRing('ringback.wav'));
-      _noAnswerTimer?.cancel();
-      _noAnswerTimer = Timer(_noAnswerTimeout, () {
-        if (status.value == CallStatus.calling) {
-          // Never answered: the callee gets a missed-call row
-          // (the server only creates one when the callee is
-          // offline, so this is the online no-answer case) —
-          // UNLESS the peer rang via push (v1.1.30): then the
-          // pending call is stored server-side, so send 'cancel'
-          // and let the server make the missed-call row. Sending
-          // a missed-call envelope as well would double it.
-          if (!_wasAnswered) {
-            if (_peerRangViaPush) {
-              _sendSignal({'kind': 'cancel', 'from': _myUsername});
-            } else {
-              _sendMissedCall();
-            }
-          }
-          _endLocally(
-            _wasAnswered ? 'Call failed — check connection' : 'No answer',
-          );
-        }
-      });
+      _armConnectingTimeout();
       return true;
     } catch (_) {
       lastError = _mediaError.isNotEmpty
@@ -698,14 +669,7 @@ class CallService {
       // the SAME localRenderer feeds it, so there is no black
       // flash and no renderer re-creation.
       preAnswerPreviewNotifier.value = false;
-      _noAnswerTimer?.cancel();
-      _noAnswerTimer = Timer(_noAnswerTimeout, () {
-        if (status.value == CallStatus.calling) {
-          // I answered, so this is a connection failure, not a
-          // no-answer — and NOT a missed call (I picked up).
-          _endLocally('Call failed — check connection');
-        }
-      });
+      _armConnectingTimeout();
       return true;
     } catch (_) {
       lastError = _mediaError.isNotEmpty
@@ -834,6 +798,24 @@ class CallService {
                 '${iAmCaller ? 'Outgoing' : 'Incoming'} ${video ? 'video' : 'voice'} call • ${formatCallDuration(duration)}',
           ),
         );
+      } else if (callId.isNotEmpty) {
+        // Answered but NEVER connected (accept → "Connecting…"
+        // → failed, v1.4.39): the old code wrote NO row at all
+        // here, so a chat full of failed calls showed nothing —
+        // the user asked why no call appears in the inbox. Every
+        // call attempt leaves a row: 'Failed', never 'Missed'
+        // (it was answered) and never a duration (no media
+        // flowed). Same callId → one row even if another end
+        // path fires for this call too.
+        unawaited(
+          _writeCallHistoryRow(
+            peer: peer,
+            callId: callId,
+            isMine: iAmCaller,
+            label:
+                '${iAmCaller ? 'Outgoing' : 'Incoming'} ${video ? 'video' : 'voice'} call • Failed',
+          ),
+        );
       }
     }
     await _cleanup();
@@ -880,6 +862,8 @@ class CallService {
     _callId = '';
     _incomingSince = null;
     _peerRangViaPush = false;
+    _iceRestartTried = false;
+    _iceRestartRequested = false;
     _routeManuallySet = false;
     peerRinging.value = false;
     _mediaError = '';
@@ -1481,7 +1465,7 @@ class CallService {
     // mobile data" failure. ICE servers themselves (STUN + OpenRelay
     // TURN incl. TCP 80/443) were already present and are unchanged.
     _pc = await createPeerConnection({
-      'iceServers': _iceServers,
+      'iceServers': TurnCredentials.iceServers(),
       'iceTransportPolicy': 'all',
       'sdpSemantics': 'unified-plan',
     });
@@ -1490,8 +1474,27 @@ class CallService {
     // foreground service now — Android kills background audio without
     // one. Stopped in _cleanup (hangup / remote hangup / error).
     unawaited(_startCallForegroundService());
+    _iceHostCount = 0;
+    _iceSrflxCount = 0;
+    _iceRelayCount = 0;
     _pc!.onIceCandidate = (candidate) {
-      if (candidate.candidate == null) return;
+      if (candidate.candidate == null) {
+        // End of gathering — the counts diagnose a failed call
+        // from the log (see _iceFailureReason).
+        print(
+          'Buraq: ICE gathered host=$_iceHostCount '
+          'srflx=$_iceSrflxCount relay=$_iceRelayCount',
+        );
+        return;
+      }
+      final c = candidate.candidate!;
+      if (c.contains('typ relay')) {
+        _iceRelayCount++;
+      } else if (c.contains('typ srflx')) {
+        _iceSrflxCount++;
+      } else {
+        _iceHostCount++;
+      }
       _sendSignal({
         'kind': 'ice',
         'candidate': candidate.toMap(),
@@ -1526,9 +1529,13 @@ class CallService {
         }
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
         // ICE gave up (STUN/TURN unreachable — the prime suspect
-        // for "answer does not connect" on real phones). Say so
-        // plainly on the ended screen instead of going black.
-        _endLocally('Call failed — check connection');
+        // for "answer does not connect" on real phones). One ICE
+        // restart first (v1.4.39): a fresh gather + fresh TURN
+        // allocation can pair where the first attempt could not.
+        // Only after that retry fails does the call end, with the
+        // reason saying so plainly on the ended screen instead of
+        // going black.
+        unawaited(_tryIceRestartOrEnd());
       }
     };
     // ICE connection-state logging (v1.1.30): the next
@@ -1604,6 +1611,38 @@ class CallService {
         : frame['from'] as String? ?? '';
     switch (kind) {
       case 'offer':
+        // ICE-RESTART re-offer (v1.4.39): the caller re-offers
+        // mid-call after an ICE failure. This is NOT a new call —
+        // renegotiate in place (set the new remote description,
+        // answer it, flush ICE) instead of declining as "busy".
+        if (payload['iceRestart'] == true &&
+            (status.value == CallStatus.calling ||
+                status.value == CallStatus.connected) &&
+            from == peerUsername &&
+            _pc != null) {
+          final reSdp = payload['sdp'] as Map<String, dynamic>?;
+          if (reSdp != null) {
+            try {
+              await _pc!.setRemoteDescription(
+                RTCSessionDescription(
+                  reSdp['sdp'] as String,
+                  reSdp['type'] as String,
+                ),
+              );
+              _remoteDescriptionSet = true;
+              await _flushPendingIce();
+              final reAnswer = await _pc!.createAnswer();
+              await _pc!.setLocalDescription(reAnswer);
+              _sendSignal({
+                'kind': 'answer',
+                'sdp': reAnswer.toMap(),
+                'from': _myUsername,
+              });
+              _armConnectingTimeout();
+            } catch (_) {}
+          }
+          return;
+        }
         // A previous call that ended with no screen open leaves
         // status at `ended` for ~1.5s (auto-reset timer). An offer
         // in that window used to be auto-declined — the caller
@@ -1695,12 +1734,7 @@ class CallService {
         // the old timer killed the call ~2 s after Receive. Re-arm
         // it as a connecting timeout from the answer, exactly like
         // the callee side does in _acceptIncomingInner.
-        _noAnswerTimer?.cancel();
-        _noAnswerTimer = Timer(_noAnswerTimeout, () {
-          if (status.value == CallStatus.calling) {
-            _endLocally('Call failed — check connection');
-          }
-        });
+        _armConnectingTimeout();
       case 'ringing':
         // The callee's phone started ringing (v1.1.34). Only the
         // caller cares: their screen switches from "Calling…" to
@@ -1736,6 +1770,15 @@ class CallService {
             ),
           );
         } catch (_) {}
+      case 'ice-restart-request':
+        // The callee's connection failed and it asks ME (the
+        // caller) to re-offer with fresh ICE (v1.4.39). The
+        // answerer cannot re-offer itself — role reversal would
+        // break the negotiation — so the request comes here.
+        if (status.value == CallStatus.calling && _iAmCaller) {
+          unawaited(_tryIceRestartOrEnd());
+        }
+        break;
       case 'rejoin':
         // The other side's app died mid-call (Recents swipe / OS
         // kill) and relaunched into the SAME call (v1.4.13). Only
@@ -1837,6 +1880,19 @@ class CallService {
                     '${remoteIAmCaller ? 'Outgoing' : 'Incoming'} ${remoteVideo ? 'video' : 'voice'} call • ${formatCallDuration(remoteDuration)}',
               ),
             );
+          } else if (remoteCallId.isNotEmpty) {
+            // The peer ended an answered-but-never-connected call
+            // (v1.4.39): same 'Failed' row as hangup() /
+            // _endLocally() — the old code wrote nothing here.
+            unawaited(
+              _writeCallHistoryRow(
+                peer: remotePeer,
+                callId: remoteCallId,
+                isMine: remoteIAmCaller,
+                label:
+                    '${remoteIAmCaller ? 'Outgoing' : 'Incoming'} ${remoteVideo ? 'video' : 'voice'} call • Failed',
+              ),
+            );
           }
         } else if (remoteWasIncomingUnanswered &&
             remotePeer.isNotEmpty &&
@@ -1859,6 +1915,92 @@ class CallService {
   void _sendSignal(Map<String, dynamic> payload) {
     if (peerUsername.isEmpty) return;
     ChatService.instance.sendSignal(toUsername: peerUsername, payload: payload);
+  }
+
+  /// Connecting timeout (v1.4.39, single place — startCall, accept
+  /// and the 'answer' case all used to carry their own copy of
+  /// this timer). Never answered: the no-answer path (missed-call
+  /// envelope / 'cancel' when the peer rang via push). Answered
+  /// but still connecting after 30 s: ICE never paired — try one
+  /// ICE restart first, fail only if that also does not connect.
+  void _armConnectingTimeout() {
+    _noAnswerTimer?.cancel();
+    _noAnswerTimer = Timer(_noAnswerTimeout, () {
+      if (status.value != CallStatus.calling) return;
+      if (!_wasAnswered) {
+        // Never answered: the callee gets a missed-call row (the
+        // server only creates one when the callee is offline, so
+        // this is the online no-answer case) — UNLESS the peer
+        // rang via push (v1.1.30): then the pending call is stored
+        // server-side, so send 'cancel' and let the server make
+        // the missed-call row. Sending a missed-call envelope as
+        // well would double it.
+        if (_peerRangViaPush) {
+          _sendSignal({'kind': 'cancel', 'from': _myUsername});
+        } else {
+          _sendMissedCall();
+        }
+        _endLocally('No answer');
+        return;
+      }
+      unawaited(_tryIceRestartOrEnd());
+    });
+  }
+
+  /// Why a failed call failed, for the ended screen (v1.4.39).
+  /// 0 relay candidates means the TURN server never handed out an
+  /// allocation — say so plainly instead of a generic "check
+  /// connection".
+  String _iceFailureReason() {
+    if (_iceRelayCount == 0) {
+      return 'Call failed — no connection (no relay server reached)';
+    }
+    return 'Call failed — check connection';
+  }
+
+  /// ICE failure / connecting timeout after accept (v1.4.39): the
+  /// old code ended the call at once, so "Connecting…" became
+  /// "Call failed" with no retry. One restart per call instead:
+  /// the caller re-offers with fresh ICE (new ufrag, new TURN
+  /// allocation); the callee asks the caller to do it. After the
+  /// one restart, a further failure is real and ends the call.
+  Future<void> _tryIceRestartOrEnd() async {
+    if (status.value != CallStatus.calling) return;
+    if (_iceRestartTried || _iceRestartRequested) {
+      _endLocally(_iceFailureReason());
+      return;
+    }
+    if (_iAmCaller) {
+      await _doIceRestart();
+    } else {
+      _iceRestartRequested = true;
+      _sendSignal({'kind': 'ice-restart-request', 'from': _myUsername});
+      // Give the caller's restart one more window; if nothing
+      // connects by then, this is a real failure.
+      _armConnectingTimeout();
+    }
+  }
+
+  /// Caller-side ICE restart (v1.4.39): a fresh offer with
+  /// iceRestart — the callee renegotiates in place (see the
+  /// 'offer' case), it is not a new call.
+  Future<void> _doIceRestart() async {
+    if (_pc == null || status.value != CallStatus.calling) return;
+    _iceRestartTried = true;
+    try {
+      final offer = await _pc!.createOffer({'iceRestart': true});
+      await _pc!.setLocalDescription(offer);
+      _sendSignal({
+        'kind': 'offer',
+        'iceRestart': true,
+        'sdp': offer.toMap(),
+        'from': _myUsername,
+        'isVideo': isVideo,
+      });
+      _armConnectingTimeout();
+    } catch (_) {
+      _endLocally(_iceFailureReason());
+    }
   }
 
   /// Picture-in-picture eligibility (v1.4.13): only a VIDEO call
@@ -2086,13 +2228,10 @@ class CallService {
       unawaited(_persistCallSession());
       unawaited(_syncPipEnabled());
       // The peer has 30 s to answer the rejoin; after that this
-      // is a failed connection, never a missed call.
-      _noAnswerTimer?.cancel();
-      _noAnswerTimer = Timer(_noAnswerTimeout, () {
-        if (status.value == CallStatus.calling) {
-          _endLocally('Call failed — check connection');
-        }
-      });
+      // is a failed connection, never a missed call. Same
+      // connecting timeout as a normal call (v1.4.39): one ICE
+      // restart first, then fail with the reason.
+      _armConnectingTimeout();
       return true;
     } catch (_) {
       lastError = _mediaError.isNotEmpty
@@ -2157,6 +2296,20 @@ class CallService {
             isMine: iAmCaller,
             label:
                 '${iAmCaller ? 'Outgoing' : 'Incoming'} ${video ? 'video' : 'voice'} call • ${formatCallDuration(duration)}',
+          ),
+        );
+      } else if (callId.isNotEmpty) {
+        // Answered but NEVER connected (accept → "Connecting…"
+        // → failed, v1.4.39): the old code wrote NO row at all
+        // here — see hangup() — so failed calls never appeared
+        // in the inbox. Same 'Failed' row as there.
+        unawaited(
+          _writeCallHistoryRow(
+            peer: peer,
+            callId: callId,
+            isMine: iAmCaller,
+            label:
+                '${iAmCaller ? 'Outgoing' : 'Incoming'} ${video ? 'video' : 'voice'} call • Failed',
           ),
         );
       }
@@ -2232,6 +2385,8 @@ class CallService {
     _callId = '';
     _incomingSince = null;
     _peerRangViaPush = false;
+    _iceRestartTried = false;
+    _iceRestartRequested = false;
     _routeManuallySet = false;
     peerRinging.value = false;
     incoming.value = false;

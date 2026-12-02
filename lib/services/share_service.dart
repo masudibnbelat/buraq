@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../config/api_config.dart';
 import 'auth_service.dart';
 import 'chat_service.dart';
+import 'turn_credentials.dart';
 
 enum ShareKind { screen, camera }
 
@@ -81,42 +82,10 @@ class ShareService {
   ShareService._();
   static final ShareService instance = ShareService._();
 
-  static const _stun = 'stun:stun.l.google.com:19302';
-
-  /// ICE servers: Google STUN first, then the free OpenRelay TURN
-  /// (public demo credentials) for symmetric NAT / mobile data.
-  static const _iceServers = <Map<String, dynamic>>[
-    {'urls': _stun},
-    {
-      'urls': 'turn:openrelay.metered.ca:80',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turn:openrelay.metered.ca:443',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turns:openrelay.metered.ca:443',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    // TCP TURN (v1.4.12): mobile carriers often block TURN UDP, so
-    // a UDP-only share connected on Wi-Fi and never on mobile data
-    // — the same fix CallService got in v1.1.30, which share never
-    // received. TCP on 80/443 looks like ordinary web traffic.
-    {
-      'urls': 'turn:openrelay.metered.ca:80?transport=tcp',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turn:openrelay.metered.ca:443?transport=tcp',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-  ];
+  /// ICE servers come from [TurnCredentials] (v1.4.39): Google STUN
+  /// + Metered static-auth TURN, built fresh per share so the 24 h
+  /// credential is never stale. The old static `openrelayproject`
+  /// pair stopped allocating — same failure as 1-1 calls.
 
   /// Link format (v1.4.13): a plain https link to the server's
   /// browser viewer page — paste it into ANY browser (Chrome on a
@@ -714,7 +683,7 @@ class ShareService {
     if (_pc != null) return;
     await _ensureRenderers();
     _pc = await createPeerConnection({
-      'iceServers': _iceServers,
+      'iceServers': TurnCredentials.iceServers(),
       'iceTransportPolicy': 'all',
       'sdpSemantics': 'unified-plan',
     });

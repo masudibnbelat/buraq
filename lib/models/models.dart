@@ -20,6 +20,50 @@ enum MessageKind {
 /// Incoming messages never carry a status (they are already here).
 enum MessageStatus { pending, sent, delivered, read }
 
+/// Sticker refs (v1.4.37): a sticker message's text IS the ref,
+/// `sticker:default:<name>` — the image is a bundled asset, so
+/// the ref renders offline with no download. Group messages store
+/// `@sender: <text>`, so the sender prefix is stripped before
+/// the check. Returns the sticker name, or null for anything that
+/// is not a sticker ref. Used by the render path AND by
+/// [ChatMessage.fromJson], so a sticker saved with the wrong kind
+/// (group envelope without media_kind, old sender, dropped field)
+/// still renders as a sticker instead of raw text — the text, not
+/// the kind flag, is the source of truth.
+String? stickerNameFromRef(String text) {
+  var t = text.trim();
+  final prefixMatch = RegExp(r'^@[^:]+: ').firstMatch(t);
+  if (prefixMatch != null) t = t.substring(prefixMatch.end);
+  const prefix = 'sticker:default:';
+  if (!t.startsWith(prefix)) return null;
+  final name = t.substring(prefix.length).trim();
+  return name.isEmpty ? null : name;
+}
+
+/// Home inbox preview label for a message (v1.4.42): the text wins
+/// when non-empty (text message, or captioned media); a text-less
+/// media message shows its own kind label — "🎤 Voice message",
+/// "📷 Photo" — instead of the generic "New message" the inbox
+/// used to show for every media arrival. A sticker ref shows
+/// "Sticker", never the raw `sticker:default:<name>` text.
+/// [kind] is a [MessageKind] name or a mediaKind string
+/// ('image' | 'video' | 'voice' | 'document' | 'drawing' |
+/// 'sticker'). Same labels as the reply-quote media labels in
+/// ChatScreen, so the inbox, the quote and the notification agree.
+String previewLabelFor(String text, String? kind) {
+  if (stickerNameFromRef(text) != null) return 'Sticker';
+  if (text.trim().isNotEmpty) return text;
+  return switch (kind) {
+    'image' => '📷 Photo',
+    'video' => '🎥 Video',
+    'voice' => '🎤 Voice message',
+    'document' => '📄 Document',
+    'drawing' => '✏️ Drawing',
+    'sticker' => 'Sticker',
+    _ => 'New message',
+  };
+}
+
 class ChatMessage {
   ChatMessage({
     required this.id,
@@ -52,6 +96,7 @@ class ChatMessage {
     this.fileSizeBytes = 0,
     this.mediaId,
     this.mediaKind,
+    this.mediaUnavailable = false,
     this.status = MessageStatus.sent,
     this.clientMsgId,
     List<String>? readBy,
@@ -97,6 +142,16 @@ class ChatMessage {
   double downloadSpeedBps = 0;
   bool downloadInProgress = false;
 
+  /// Media download outcome (v1.4.37, auto-download): [downloadFailed]
+  /// is transient — the last attempt failed (offline, timeout) and
+  /// the bubble offers a retry tap. [mediaUnavailable] (declared
+  /// with the media fields below) is PERSISTED — the server
+  /// answered 404, so the file is gone for good (wiped by a Render
+  /// redeploy before it was ever downloaded, or past the 7-day
+  /// media TTL); the bubble says so honestly instead of offering
+  /// a dead "Tap to download" forever.
+  bool downloadFailed = false;
+
   bool isRead;
   bool isSending;
 
@@ -133,7 +188,12 @@ class ChatMessage {
 
   /// Id of the quoted message — tapping the quote jumps to it.
   final String? replyId;
-  final int durationSec;
+
+  /// Voice (and video) length in whole seconds. Mutable (v1.4.41):
+  /// the bubble probes the audio file when a received voice arrived
+  /// without a duration (old senders never sent one) and fills it
+  /// in in place, like filePath/mediaId above.
+  int durationSec;
   double playbackSpeed;
 
   /// Reactions (v1.4.5): one emoji per person, keyed by username —
@@ -169,6 +229,9 @@ class ChatMessage {
   /// ('image' | 'video' | 'voice' | 'document' | 'drawing').
   String? mediaId;
   String? mediaKind;
+
+  /// Persisted with the message (see [mediaUnavailable] above).
+  bool mediaUnavailable;
 
   /// View-once voice (the "1" circle in the recorder, WhatsApp
   /// style): the receiver can play it exactly once. [viewOnceOpened]
@@ -210,6 +273,7 @@ class ChatMessage {
     'fileSizeBytes': fileSizeBytes,
     'mediaId': mediaId,
     'mediaKind': mediaKind,
+    'mediaUnavailable': mediaUnavailable,
     'viewOnce': viewOnce,
     'viewOnceOpened': viewOnceOpened,
     'waveform': waveform,
@@ -222,6 +286,13 @@ class ChatMessage {
     } catch (_) {
       kind = MessageKind.text;
     }
+    // Sticker healing (v1.4.37): a sticker ref in the text IS a
+    // sticker, whatever kind was saved — rows saved before the
+    // group envelope carried media_kind (or with a dropped field)
+    // come back as stickers instead of raw "sticker:..." text.
+    final savedText = j['text'] as String? ?? '';
+    final stickerName = stickerNameFromRef(savedText);
+    if (stickerName != null) kind = MessageKind.sticker;
     return ChatMessage(
       id: j['id'] as String? ?? '',
       chatId: j['chatId'] as String? ?? '',
@@ -254,7 +325,8 @@ class ChatMessage {
       fileName: j['fileName'] as String?,
       fileSizeBytes: (j['fileSizeBytes'] as num?)?.toInt() ?? 0,
       mediaId: j['mediaId'] as String?,
-      mediaKind: j['mediaKind'] as String?,
+      mediaKind: stickerName != null ? 'sticker' : j['mediaKind'] as String?,
+      mediaUnavailable: j['mediaUnavailable'] as bool? ?? false,
       viewOnce: j['viewOnce'] as bool? ?? false,
       viewOnceOpened: j['viewOnceOpened'] as bool? ?? false,
       waveform:

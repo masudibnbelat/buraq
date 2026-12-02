@@ -290,6 +290,16 @@ class ApiClient {
     bool replySenderIsMine = false,
     String? replyKind,
     String? replyId,
+    // Media / sticker (v1.4.37, server 0.6.12): the server puts
+    // these into every member's envelope, like the text itself.
+    // Without them a group sticker arrived as plain text and a
+    // group photo never arrived at all.
+    String? mediaKind,
+    String? mediaId,
+    String? fileName,
+    // Voice length in whole seconds (v1.4.41, server 0.6.13) —
+    // carried into every member's envelope, like media_kind.
+    int durationSec = 0,
   }) async {
     // Reply quote (v1.4.30, server 0.6.10): the server puts these
     // fields into every member's envelope, like the text itself.
@@ -299,6 +309,10 @@ class ApiClient {
     if (replySenderIsMine) body['reply_mine'] = true;
     if (replyKind != null) body['reply_kind'] = replyKind;
     if (replyId != null) body['reply_id'] = replyId;
+    if (mediaKind != null) body['media_kind'] = mediaKind;
+    if (mediaId != null) body['media_id'] = mediaId;
+    if (fileName != null) body['file_name'] = fileName;
+    if (durationSec > 0) body['duration_sec'] = durationSec;
     return _post(
       '/groups/$groupId/messages',
       body,

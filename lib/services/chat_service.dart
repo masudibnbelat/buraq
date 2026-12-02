@@ -32,6 +32,7 @@ class LiveMessage {
     this.replySenderIsMine = false,
     this.replyKind,
     this.replyId,
+    this.durationSec = 0,
   });
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
@@ -63,6 +64,12 @@ class LiveMessage {
   final bool replySenderIsMine;
   final String? replyKind;
   final String? replyId;
+
+  /// Voice (and video) length in whole seconds (v1.4.41): the
+  /// sender records it, it travels in the envelope, and the
+  /// receiver's bubble shows it. Before this the envelope never
+  /// carried it, so every RECEIVED voice showed 0:00.
+  final int durationSec;
 }
 
 /// A real delivery receipt from the server / recipient — never
@@ -474,6 +481,7 @@ class ChatService {
     bool replySenderIsMine = false,
     String? replyKind,
     String? replyId,
+    int durationSec = 0,
   }) {
     final id = clientMsgId ?? newClientMsgId();
     final fullChatId = chatId ?? 'live-$toUsername';
@@ -495,6 +503,7 @@ class ChatService {
         replySenderIsMine: replySenderIsMine,
         replyKind: replyKind,
         replyId: replyId,
+        durationSec: durationSec,
       ),
     );
     if (_channel == null || !connected.value) return id;
@@ -514,6 +523,7 @@ class ChatService {
         replySenderIsMine: replySenderIsMine,
         replyKind: replyKind,
         replyId: replyId,
+        durationSec: durationSec,
       );
     } catch (_) {
       // The socket died between the check and the write — the
@@ -539,6 +549,7 @@ class ChatService {
     bool replySenderIsMine = false,
     String? replyKind,
     String? replyId,
+    int durationSec = 0,
   }) {
     return LocalDb.instance.enqueue(
       OutboxMessage(
@@ -560,6 +571,7 @@ class ChatService {
         replySenderIsMine: replySenderIsMine,
         replyKind: replyKind,
         replyId: replyId,
+        durationSec: durationSec,
       ),
     );
   }
@@ -579,6 +591,7 @@ class ChatService {
     bool replySenderIsMine = false,
     String? replyKind,
     String? replyId,
+    int durationSec = 0,
   }) {
     final envelope = base64Encode(
       utf8.encode(
@@ -600,6 +613,9 @@ class ChatService {
           if (replySenderIsMine) 'reply_mine': true,
           if (replyKind != null) 'reply_kind': replyKind,
           if (replyId != null) 'reply_id': replyId,
+          // Voice length (v1.4.41): the receiver's bubble shows
+          // this; without it every received voice read 0:00.
+          if (durationSec > 0) 'duration_sec': durationSec,
         }),
       ),
     );
@@ -641,6 +657,7 @@ class ChatService {
           replySenderIsMine: row.replySenderIsMine,
           replyKind: row.replyKind,
           replyId: row.replyId,
+          durationSec: row.durationSec,
         );
       } catch (_) {
         return; // stop here — retry the rest on the next reconnect.
@@ -844,6 +861,7 @@ class ChatService {
             replySenderIsMine: decoded.$12,
             replyKind: decoded.$13,
             replyId: decoded.$14,
+            durationSec: decoded.$15,
           ),
         );
         // Confirm receipt so the server deletes its stored copy,
@@ -921,9 +939,9 @@ class ChatService {
 
   /// Returns (fromUsername, kind, text, mediaId, mediaKind, fileName,
   /// groupId, viewOnce, waveform, replyTo, replySender, replyMine,
-  /// replyKind, replyId). Old plain envelopes fall back to
+  /// replyKind, replyId, durationSec). Old plain envelopes fall back to
   /// ('', 'message', plaintext, null, null, null, null, false, [],
-  /// null, null, false, null, null).
+  /// null, null, false, null, null, 0).
   (
     String,
     String,
@@ -939,6 +957,7 @@ class ChatService {
     bool,
     String?,
     String?,
+    int,
   )
   _decodeEnvelope(String envelope) {
     try {
@@ -960,6 +979,7 @@ class ChatService {
           j['reply_mine'] as bool? ?? false,
           j['reply_kind'] as String?,
           j['reply_id'] as String?,
+          (j['duration_sec'] as num?)?.toInt() ?? 0,
         );
       }
       return (
@@ -977,6 +997,7 @@ class ChatService {
         false,
         null,
         null,
+        0,
       );
     } catch (_) {
       try {
@@ -995,6 +1016,7 @@ class ChatService {
           false,
           null,
           null,
+          0,
         );
       } catch (_) {
         return (
@@ -1012,6 +1034,7 @@ class ChatService {
           false,
           null,
           null,
+          0,
         );
       }
     }

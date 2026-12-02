@@ -141,6 +141,98 @@ class _UserAvatarState extends State<UserAvatar> {
   }
 }
 
+/// Online presence dot (v1.5.9, shared by the chat header and the
+/// Home chats list): a GREEN dot while the person is online, a grey
+/// dot at reduced opacity (no pulse) while they are not.
+///
+/// Ring-only pulse (v1.4.38 fix for the shaking "sore nore" dot):
+/// this widget is a FIXED box — the dot sits static at the
+/// bottom-right corner and only the ring grows and fades around it.
+/// The dot itself has no animation on its position or size. [pulse]
+/// is the caller's repeating 0..1 controller (the header and Home
+/// each own one); it is only read while [online] is true.
+class PresenceDot extends StatelessWidget {
+  const PresenceDot({
+    super.key,
+    required this.online,
+    required this.pulse,
+    this.dotSize = 13,
+    this.boxSize = 25,
+  });
+  final bool online;
+  final Animation<double> pulse;
+  final double dotSize;
+  final double boxSize;
+
+  /// WhatsApp-style online green (same as the chat header).
+  static const onlineGreen = Color(0xFF25D366);
+
+  @override
+  Widget build(BuildContext context) {
+    // Centre of the dot inside the fixed box (the dot is pinned
+    // to the box's bottom-right corner, so online/offline never
+    // shifts it).
+    final dotCentre = boxSize - dotSize / 2;
+    final dot = Positioned(
+      right: 0,
+      bottom: 0,
+      child: Container(
+        width: dotSize,
+        height: dotSize,
+        decoration: BoxDecoration(
+          color: online ? onlineGreen : Colors.grey.withValues(alpha: 0.55),
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            width: 2,
+          ),
+        ),
+      ),
+    );
+    if (!online) {
+      return SizedBox(
+        width: boxSize,
+        height: boxSize,
+        child: Stack(children: [dot]),
+      );
+    }
+    return SizedBox(
+      width: boxSize,
+      height: boxSize,
+      child: AnimatedBuilder(
+        animation: pulse,
+        builder: (context, child) {
+          final t = pulse.value;
+          final ringSize = dotSize + 12 * t;
+          return Stack(
+            children: [
+              // Ring only: grows and fades around the stationary
+              // dot, centred on the dot's centre.
+              Positioned(
+                left: dotCentre - ringSize / 2,
+                top: dotCentre - ringSize / 2,
+                width: ringSize,
+                height: ringSize,
+                child: Container(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: onlineGreen.withValues(alpha: 0.6 * (1 - t)),
+                      width: 2,
+                    ),
+                  ),
+                ),
+              ),
+              child!,
+            ],
+          );
+        },
+        child: dot,
+      ),
+    );
+  }
+}
+
 class EmptyState extends StatelessWidget {
   const EmptyState({
     super.key,

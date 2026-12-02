@@ -42,10 +42,12 @@ class LocalDb {
   // (the SQLite-first inbox). v5 adds profiles.avatar_path (the
   // saved photo file, so inbox avatars work offline). v6 adds
   // outbox reply columns (v1.4.30) so a reply queued offline
-  // still carries its quote when the outbox flushes.
+  // still carries its quote when the outbox flushes. v7 adds
+  // outbox.duration_sec (v1.4.41) so a voice recorded offline
+  // still carries its length when the outbox flushes.
   // onUpgrade below migrates phones that already have an older
   // database.
-  static const _dbVersion = 6;
+  static const _dbVersion = 7;
 
   /// Max messages loaded for one chat in a single call. ChatScreen
   /// pages older messages in on demand — this cap is the RAM guard.
@@ -89,6 +91,7 @@ class LocalDb {
           'reply_mine INTEGER NOT NULL DEFAULT 0, '
           'reply_kind TEXT, '
           'reply_id TEXT, '
+          'duration_sec INTEGER NOT NULL DEFAULT 0, '
           'created_at INTEGER NOT NULL)',
         );
         await db.execute(
@@ -170,6 +173,14 @@ class LocalDb {
           );
           await db.execute('ALTER TABLE outbox ADD COLUMN reply_kind TEXT');
           await db.execute('ALTER TABLE outbox ADD COLUMN reply_id TEXT');
+        }
+        if (oldVersion < 7) {
+          // v7: voice length on the outbox (v1.4.41). Rows queued
+          // before this version simply have 0 (the receiver falls
+          // back to probing the audio file).
+          await db.execute(
+            'ALTER TABLE outbox ADD COLUMN duration_sec INTEGER NOT NULL DEFAULT 0',
+          );
         }
       },
     );
@@ -328,6 +339,7 @@ class LocalDb {
       'reply_mine': message.replySenderIsMine ? 1 : 0,
       'reply_kind': message.replyKind,
       'reply_id': message.replyId,
+      'duration_sec': message.durationSec,
       'created_at': message.createdAt.millisecondsSinceEpoch,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
@@ -355,6 +367,7 @@ class LocalDb {
             replySenderIsMine: (r['reply_mine'] as num?)?.toInt() == 1,
             replyKind: r['reply_kind'] as String?,
             replyId: r['reply_id'] as String?,
+            durationSec: (r['duration_sec'] as num?)?.toInt() ?? 0,
             createdAt: DateTime.fromMillisecondsSinceEpoch(
               (r['created_at'] as num).toInt(),
             ),
@@ -671,6 +684,10 @@ class OutboxMessage {
     this.replySenderIsMine = false,
     this.replyKind,
     this.replyId,
+    // Voice length in whole seconds (v1.4.41) — carried through
+    // the outbox flush so an offline voice still shows its
+    // length on the other phone.
+    this.durationSec = 0,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -689,5 +706,6 @@ class OutboxMessage {
   final bool replySenderIsMine;
   final String? replyKind;
   final String? replyId;
+  final int durationSec;
   final DateTime createdAt;
 }

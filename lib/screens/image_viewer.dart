@@ -175,9 +175,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                   children: [
                     // v1.4.30: same custom forward arrow as the chat
                     // bubbles (assets/forward_arrow.svg, currentColor).
+                    // v1.4.42: height 16, matching the bubble icon.
                     SvgPicture.asset(
                       'assets/forward_arrow.svg',
-                      height: 20,
+                      height: 16,
                       colorFilter: ColorFilter.mode(
                         Theme.of(context).colorScheme.onSurface,
                         BlendMode.srcIn,

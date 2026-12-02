@@ -83,6 +83,14 @@ class ChatScreen extends StatefulWidget {
   /// exactly the same kind/media/waveform mapping as the open chat
   /// uses — one mapping, no drift between the two paths.
   static ChatMessage messageFromLive(LiveMessage msg, String chatId) {
+    // Sticker by TEXT (v1.4.37): the group envelope never carried
+    // media_kind (server 0.6.11 and older), so a group sticker
+    // arrived as plain text and rendered as raw "sticker:...".
+    // The ref in the text is the source of truth — a message whose
+    // text IS a sticker ref is a sticker, whatever the envelope
+    // said. (Server 0.6.12 now carries media_kind for groups too;
+    // this stays as the safety net for old senders.)
+    final stickerName = stickerNameFromRef(msg.text);
     return ChatMessage(
       id: msg.id.isEmpty
           ? 'live${DateTime.now().millisecondsSinceEpoch}'
@@ -94,16 +102,19 @@ class ChatScreen extends StatefulWidget {
           : msg.text,
       isMine: false,
       time: msg.time,
-      kind: msg.mediaKind == 'sticker'
+      kind: stickerName != null
+          ? MessageKind.sticker
+          : msg.mediaKind == 'sticker'
           ? MessageKind.sticker
           : msg.mediaId == null
           ? MessageKind.text
           : _kindFromMedia(msg.mediaKind),
       fileName: msg.fileName,
       mediaId: msg.mediaId,
-      mediaKind: msg.mediaKind,
+      mediaKind: stickerName != null ? 'sticker' : msg.mediaKind,
       viewOnce: msg.viewOnce,
       waveform: msg.waveform,
+      durationSec: msg.durationSec,
       replyTo: msg.replyTo,
       replySenderName: msg.replySenderName,
       replySenderIsMine: msg.replySenderIsMine,
@@ -120,6 +131,33 @@ class _ChatScreenState extends State<ChatScreen>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   List<ChatMessage> _messages = <ChatMessage>[];
   final _input = TextEditingController();
+
+  /// Auto-download switch (v1.4.37, Settings → Chat): cached from
+  /// SharedPreferences on open; ON by default. OFF means media
+  /// waits for an explicit tap instead of downloading by itself.
+  bool _autoDownloadEnabled = true;
+
+  /// Messages whose auto-download was already kicked off (v1.4.37):
+  /// the bubble schedules it once per message id, so rebuilds
+  /// never re-fire a download — a transient failure falls through
+  /// to the manual retry button instead.
+  final Set<String> _autoDownloadStarted = <String>{};
+
+  /// Auto-download trigger (v1.4.37): voice, files, images,
+  /// videos — every media kind downloads by itself when it
+  /// arrives or when the chat opens. Manual retry taps call
+  /// [_downloadIncoming] directly and never go through here.
+  void _autoDownload(ChatMessage m) {
+    if (!_autoDownloadEnabled) return;
+    if (m.mediaId == null || m.mediaUnavailable) return;
+    // A stale filePath (file deleted since) still needs a
+    // download — only a file that really exists skips it.
+    if (m.filePath != null && File(m.filePath!).existsSync()) return;
+    if (m.downloadInProgress || _autoDownloadStarted.contains(m.id)) return;
+    _autoDownloadStarted.add(m.id);
+    unawaited(_downloadIncoming(m));
+  }
+
   final _scroll = ScrollController();
   // Keyboard image/GIF insertion + clipboard image paste
   // (v1.4.26, channel "burak/clipboard" in MainActivity.kt):
@@ -152,6 +190,16 @@ class _ChatScreenState extends State<ChatScreen>
   // gets a primary ring until the timer below clears it.
   String? _jumpHighlight;
   bool _typing = false;
+
+  // Auto-scroll to the bottom (v1.4.40): the "new message" pill
+  // shown when the user is reading old history and a message lands
+  // below; the last keyboard height, so didChangeMetrics can tell
+  // a keyboard-open apart from any other metrics change; and a
+  // generation counter so only the latest keyboard-open re-scroll
+  // (after the keyboard animation) may run.
+  bool _showJumpToBottom = false;
+  double _lastKeyboardHeight = 0;
+  int _keyboardScrollGen = 0;
 
   /// Who is typing right now (group chats: "X is typing…").
   String? _typingUser;
@@ -236,6 +284,12 @@ class _ChatScreenState extends State<ChatScreen>
     // that arrived while this chat was backgrounded must appear
     // without leaving and reopening the chat.
     WidgetsBinding.instance.addObserver(this);
+    // Auto-download setting (v1.4.37): cached once on open.
+    unawaited(
+      MediaDownloader.shouldAutoDownload().then((enabled) {
+        if (mounted) setState(() => _autoDownloadEnabled = enabled);
+      }),
+    );
     // This chat is open on screen — Home uses this to decide
     // whether an incoming message needs a notification.
     ChatService.currentOpenChatId = widget.chat.id;
@@ -249,6 +303,7 @@ class _ChatScreenState extends State<ChatScreen>
     );
     _loadDisappearing();
     _input.addListener(_onInputChanged);
+    _scroll.addListener(_onScrollChanged);
     _loadDisplayName();
     _loadPersisted();
     // Header avatar: what Home already resolved (may be null on a
@@ -260,7 +315,7 @@ class _ChatScreenState extends State<ChatScreen>
     if (!_isNote && !_isGroup) _loadPeerAvatar();
     // Presence (v1.4.31, 1-1 only): seed from the ChatItem, fetch
     // the live value, then follow the server's broadcasts. The
-    // pulse controller drives the blue online dot in the header.
+    // pulse controller drives the green online dot in the header.
     _peerOnline = widget.chat.online;
     _presencePulse = AnimationController(
       vsync: this,
@@ -314,6 +369,11 @@ class _ChatScreenState extends State<ChatScreen>
   void _onInputChanged() {
     final has = _input.text.trim().isNotEmpty;
     if (has != _hasText && mounted) setState(() => _hasText = has);
+    // Typing (v1.4.40): the composer grows as lines wrap, which
+    // shrinks the list viewport — keep the latest message pinned
+    // to the bottom while I type (near-bottom only, so it never
+    // yanks me out of old history I am reading).
+    _scrollToBottom();
   }
 
   String get _titleName => _displayName ?? widget.chat.name;
@@ -409,61 +469,87 @@ class _ChatScreenState extends State<ChatScreen>
     return '$date ${t.year}, $clock';
   }
 
-  /// Active dot on the header DP (v1.4.31, 1-1 only): a BLUE dot
-  /// with a gentle expanding pulse while the peer is online, and
-  /// a grey dot at reduced opacity (no pulse) while they are not.
-  /// The UserAvatar's own green dot is not used here — this one
-  /// is the colour and behaviour the user asked for.
+  /// Active dot on the header DP (v1.4.31, 1-1 only; v1.4.38:
+  /// GREEN, ring-only pulse): a GREEN dot while the peer is
+  /// online, and a grey dot at reduced opacity (no pulse) while
+  /// they are not. The UserAvatar's own green dot is not used
+  /// here.
+  ///
+  /// v1.4.38 root cause of the shaking ("sore nore") dot: the
+  /// old widget's SIZE grew with the pulse ring (13 -> 25px)
+  /// while it was anchored with Positioned(right: 0, bottom: 0),
+  /// so the dot — centred in that growing box — moved up-left
+  /// and back every 1.6s cycle. This widget is now a FIXED
+  /// 25x25 box: the dot sits static at the bottom-right corner
+  /// and only the ring grows and fades around it. The dot
+  /// itself has no animation on its position or size.
   Widget _presenceDotWidget() {
     if (_isNote || _isGroup) return const SizedBox.shrink();
-    final primary = Theme.of(context).colorScheme.primary;
-    if (!_peerOnline) {
-      return Container(
-        width: 13,
-        height: 13,
+    // WhatsApp-style online green.
+    const onlineGreen = Color(0xFF25D366);
+    const dotSize = 13.0;
+    const boxSize = 25.0;
+    // Centre of the dot inside the fixed box (the dot is pinned
+    // to the box's bottom-right corner, exactly where the old
+    // 13px dot sat, so online/offline never shifts it).
+    const dotCentre = boxSize - dotSize / 2;
+    final dot = Positioned(
+      right: 0,
+      bottom: 0,
+      child: Container(
+        width: dotSize,
+        height: dotSize,
         decoration: BoxDecoration(
-          color: Colors.grey.withValues(alpha: 0.55),
+          color: _peerOnline
+              ? onlineGreen
+              : Colors.grey.withValues(alpha: 0.55),
           shape: BoxShape.circle,
           border: Border.all(
             color: Theme.of(context).scaffoldBackgroundColor,
             width: 2,
           ),
         ),
+      ),
+    );
+    if (!_peerOnline) {
+      return SizedBox(
+        width: boxSize,
+        height: boxSize,
+        child: Stack(children: [dot]),
       );
     }
-    return AnimatedBuilder(
-      animation: _presencePulse,
-      builder: (context, child) {
-        final t = _presencePulse.value;
-        return Stack(
-          alignment: Alignment.center,
-          children: [
-            Container(
-              width: 13 + 12 * t,
-              height: 13 + 12 * t,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: primary.withValues(alpha: 0.6 * (1 - t)),
-                  width: 2,
+    return SizedBox(
+      width: boxSize,
+      height: boxSize,
+      child: AnimatedBuilder(
+        animation: _presencePulse,
+        builder: (context, child) {
+          final t = _presencePulse.value;
+          final ringSize = dotSize + 12 * t;
+          return Stack(
+            children: [
+              // Ring only: grows and fades around the stationary
+              // dot, centred on the dot's centre.
+              Positioned(
+                left: dotCentre - ringSize / 2,
+                top: dotCentre - ringSize / 2,
+                width: ringSize,
+                height: ringSize,
+                child: Container(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: onlineGreen.withValues(alpha: 0.6 * (1 - t)),
+                      width: 2,
+                    ),
+                  ),
                 ),
               ),
-            ),
-            child!,
-          ],
-        );
-      },
-      child: Container(
-        width: 13,
-        height: 13,
-        decoration: BoxDecoration(
-          color: primary,
-          shape: BoxShape.circle,
-          border: Border.all(
-            color: Theme.of(context).scaffoldBackgroundColor,
-            width: 2,
-          ),
-        ),
+              child!,
+            ],
+          );
+        },
+        child: dot,
       ),
     );
   }
@@ -601,7 +687,9 @@ class _ChatScreenState extends State<ChatScreen>
       await LocalDb.instance.updateLastMessage(
         owner,
         widget.chat.id,
-        text: m.text.isNotEmpty ? m.text : m.kind.name,
+        // v1.4.42: media-kind label ("🎤 Voice message"), never the
+        // raw kind name ("voice") or the generic "New message".
+        text: previewLabelFor(m.text, m.mediaKind ?? m.kind.name),
         time: m.time,
       );
     }());
@@ -701,7 +789,7 @@ class _ChatScreenState extends State<ChatScreen>
       // Download it now so it shows offline later.
       for (final m in List.of(_messages)) {
         if (m.mediaId != null && m.filePath == null) {
-          unawaited(_downloadIncoming(m));
+          _autoDownload(m);
         }
       }
       return;
@@ -821,6 +909,10 @@ class _ChatScreenState extends State<ChatScreen>
         _scheduleDisappearing(incoming);
         _persist();
         _scrollToBottom();
+        // Auto-download (v1.4.37): group media used to wait for a
+        // tap even though Home already downloads on arrival — the
+        // open chat never triggered it itself.
+        _autoDownload(incoming);
         return;
       }
       // Only messages from THIS chat's user belong here (the shared
@@ -943,7 +1035,7 @@ class _ChatScreenState extends State<ChatScreen>
       _scheduleDisappearing(incoming);
       _persist();
       _scrollToBottom();
-      if (msg.mediaId != null) _downloadIncoming(incoming);
+      _autoDownload(incoming);
     });
     _ackSub = live.acked.listen((id) {
       if (!mounted) return;
@@ -992,6 +1084,11 @@ class _ChatScreenState extends State<ChatScreen>
         _typing = true;
         _typingUser = _isGroup ? _nicknameFor(from) : null;
       });
+      // Typing indicator (v1.4.40): the bubble is appended as the
+      // LAST item, so without this it landed below the visible
+      // area and the user never saw it. Near-bottom only — a user
+      // reading old history gets the pill instead.
+      _scrollToBottom();
       Future.delayed(const Duration(seconds: 3), () {
         if (mounted) {
           setState(() {
@@ -1047,12 +1144,13 @@ class _ChatScreenState extends State<ChatScreen>
     if (mounted) {
       setState(() {
         m.downloadInProgress = true;
+        m.downloadFailed = false;
         m.downloadReceivedBytes = 0;
         m.downloadTotalBytes = 0;
         m.downloadSpeedBps = 0;
       });
     }
-    final attached = await MediaDownloader.downloadAndAttach(
+    final (attached, gone) = await MediaDownloader.downloadAndAttach(
       m,
       onProgress: (received, total) {
         m.downloadReceivedBytes = received;
@@ -1065,11 +1163,25 @@ class _ChatScreenState extends State<ChatScreen>
     );
     if (attached == null) {
       if (mounted) {
-        setState(() => m.downloadInProgress = false);
+        final wasGone = gone;
+        setState(() {
+          m.downloadInProgress = false;
+          // Gone for good (v1.4.37): the bubble itself says the
+          // media is no longer available — no snackbar, no retry
+          // loop. Anything else is transient: the bubble offers
+          // a retry tap, and opening the chat retries again.
+          if (wasGone) {
+            m.mediaUnavailable = true;
+            m.downloadFailed = false;
+          } else {
+            m.downloadFailed = true;
+          }
+        });
         // A failed download used to fail SILENTLY (no message at
         // all) — the user tapped "Tap to download" and nothing
         // happened. Say so plainly (v1.4.8).
-        showInfoSnack(context, 'Could not download this file.');
+        if (!wasGone) showInfoSnack(context, 'Could not download this file.');
+        _persist();
       }
       return;
     }
@@ -1133,6 +1245,38 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   @override
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    // Keyboard open (v1.4.40): this was the reported bug — NOTHING
+    // listened for the keyboard before. Flutter's ScrollPhysics
+    // keeps the old pixel offset when the viewport shrinks
+    // (adjustPositionForNewDimensions returns it unchanged), so
+    // when the keyboard covered the bottom of the list the latest
+    // messages stayed under it until the user dragged the list up
+    // by hand. Now a keyboard-open ALWAYS scrolls to the bottom.
+    // The keyboard animates in over ~250 ms and the list's
+    // maxScrollExtent only settles at the end, so scroll once now
+    // and once more after the animation, or the last message still
+    // ends up under the keyboard.
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return;
+    final bottom = views.first.viewInsets.bottom;
+    final opened = bottom > 0 && bottom > _lastKeyboardHeight;
+    _lastKeyboardHeight = bottom;
+    if (!opened) return;
+    _scrollToBottom(force: true);
+    final gen = ++_keyboardScrollGen;
+    Future.delayed(const Duration(milliseconds: 350), () {
+      if (!mounted || gen != _keyboardScrollGen) return;
+      final viewsNow = WidgetsBinding.instance.platformDispatcher.views;
+      if (viewsNow.isEmpty) return;
+      if (viewsNow.first.viewInsets.bottom > 0) {
+        _scrollToBottom(force: true);
+      }
+    });
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Back from background: merge anything that landed in the
@@ -1212,6 +1356,7 @@ class _ChatScreenState extends State<ChatScreen>
     _disappearingTimers.clear();
     _input.removeListener(_onInputChanged);
     _input.dispose();
+    _scroll.removeListener(_onScrollChanged);
     _scroll.dispose();
     super.dispose();
   }
@@ -1325,7 +1470,7 @@ class _ChatScreenState extends State<ChatScreen>
       });
       _scheduleDisappearing(_messages.last);
       _persist();
-      _scrollToBottom();
+      _scrollToBottom(force: true);
       return;
     }
     // Note to self: local only, saved on this phone, never sent.
@@ -1344,7 +1489,7 @@ class _ChatScreenState extends State<ChatScreen>
       });
       _scheduleDisappearing(_messages.last);
       _persist();
-      _scrollToBottom();
+      _scrollToBottom(force: true);
       return;
     }
     // Groups: text goes to the server, which fans it out to every
@@ -1393,7 +1538,7 @@ class _ChatScreenState extends State<ChatScreen>
       });
       _scheduleDisappearing(_messages.last);
       _persist();
-      _scrollToBottom();
+      _scrollToBottom(force: true);
       return;
     }
     final store = FriendRequestStore.instance;
@@ -1455,7 +1600,7 @@ class _ChatScreenState extends State<ChatScreen>
         'Offline — message queued, it will send when you are back online.',
       );
     }
-    _scrollToBottom();
+    _scrollToBottom(force: true);
   }
 
   // -- real attachments -------------------------------------------------
@@ -1542,9 +1687,10 @@ class _ChatScreenState extends State<ChatScreen>
   /// Write inserted/pasted image bytes to app files and open the
   /// SAME photo preview the gallery/camera flow uses
   /// (v1.4.36 — before this the image sent at once with no chance
-  /// to look at it, mark it or add a caption). The editor returns
-  /// the file to send (the original, or the marked-up copy) +
-  /// caption; null = the user cancelled and nothing is sent.
+  /// to look at it, crop it, mark it or add a caption). The editor
+  /// returns the file to send (the original, the cropped copy, or
+  /// the marked-up copy) + caption; null = the user cancelled and
+  /// nothing is sent.
   /// A GIF with no marks keeps its original file, so it still
   /// animates (see _sendMedia); drawing on a GIF flattens it to
   /// a still PNG, exactly like a marked-up gallery photo.
@@ -1676,7 +1822,7 @@ class _ChatScreenState extends State<ChatScreen>
     });
     _scheduleDisappearing(placeholder);
     _persist();
-    _scrollToBottom();
+    _scrollToBottom(force: true);
 
     // 1. Compress in place. The preview is the same picture, so the
     // swap is silent; only the file behind it gets smaller.
@@ -1737,6 +1883,7 @@ class _ChatScreenState extends State<ChatScreen>
             fileName: placeholder.fileName,
             viewOnce: viewOnce,
             waveform: waveform,
+            durationSec: durationSec,
             clientMsgId: tempId,
             replyTo: placeholder.replyTo,
             replySenderName: placeholder.replySenderName,
@@ -1760,6 +1907,47 @@ class _ChatScreenState extends State<ChatScreen>
         }
       }
     }
+    // 2b. Groups (v1.4.37): media used to stay local-only — the
+    // upload + fan-out never ran for groups, so members never got
+    // the photo at all ("group media delivery is coming" was a
+    // permanent lie). Upload, then fan the media id out with the
+    // caption like a text message (server 0.6.12 carries
+    // media_kind/media_id/file_name in the group envelope).
+    if (_isGroup && mounted && widget.chat.groupId != null) {
+      final token = AuthService.instance.token;
+      if (token != null) {
+        try {
+          final bytes = await File(sendPath).readAsBytes();
+          final uploaded = await ApiClient().uploadMedia(
+            token: token,
+            kind: mediaKind,
+            bytes: bytes,
+          );
+          mediaId = uploaded.$1;
+          await ApiClient().sendGroupMessage(
+            token,
+            widget.chat.groupId!,
+            caption,
+            replyTo: placeholder.replyTo,
+            replySenderName: placeholder.replySenderName,
+            replySenderIsMine: placeholder.replySenderIsMine,
+            replyKind: placeholder.replyKind,
+            replyId: placeholder.replyId,
+            mediaKind: mediaKind,
+            mediaId: mediaId,
+            fileName: placeholder.fileName,
+            durationSec: durationSec,
+          );
+        } catch (_) {
+          if (mounted) {
+            showInfoSnack(
+              context,
+              'Could not upload media — saved on this phone only.',
+            );
+          }
+        }
+      }
+    }
     if (!mounted) return;
     if (mediaId != null) placeholder.mediaId = mediaId;
     placeholder.isSending = liveId != null || isLive;
@@ -1768,12 +1956,6 @@ class _ChatScreenState extends State<ChatScreen>
         : MessageStatus.sent;
     setState(() {});
     _persist();
-    if (_isGroup) {
-      showInfoSnack(
-        context,
-        'Saved on this phone — group media delivery is coming.',
-      );
-    }
   }
 
   /// Retry sending a media message that never left the phone
@@ -1837,6 +2019,7 @@ class _ChatScreenState extends State<ChatScreen>
         fileName: m.fileName,
         viewOnce: m.viewOnce,
         waveform: m.waveform,
+        durationSec: m.durationSec,
         replyTo: m.replyTo,
         replySenderName: m.replySenderName,
         replySenderIsMine: m.replySenderIsMine,
@@ -1930,6 +2113,13 @@ class _ChatScreenState extends State<ChatScreen>
             Navigator.pop(ctx);
             unawaited(_sendPickedAssets(entities, video: video));
           },
+          // Files edited in the full-screen preview (v1.4.44):
+          // cropped / marked in the preview, so they are sent
+          // directly here — never through the editor again.
+          onPickEdited: (files, captions) {
+            Navigator.pop(ctx);
+            unawaited(_sendEditedFiles(files, captions, video: video));
+          },
         ),
       ),
     );
@@ -1956,6 +2146,28 @@ class _ChatScreenState extends State<ChatScreen>
         kind: video ? MessageKind.video : MessageKind.image,
         filePath: path,
         fileName: file.path.split('/').last,
+      );
+    }
+  }
+
+  /// Send files edited in the full-screen preview (v1.4.44):
+  /// the preview already cropped / marked them and took the
+  /// caption, so each file goes straight to _sendMedia — the
+  /// editor must NOT open a second time for them.
+  Future<void> _sendEditedFiles(
+    List<File> files,
+    Map<int, String> captions, {
+    required bool video,
+  }) async {
+    if (files.isEmpty || !mounted) return;
+    for (var i = 0; i < files.length; i++) {
+      final path = await _copyToAppFiles(files[i].path, 'media');
+      if (!mounted) return;
+      await _sendMedia(
+        kind: video ? MessageKind.video : MessageKind.image,
+        filePath: path,
+        fileName: files[i].path.split('/').last,
+        caption: captions[i] ?? '',
       );
     }
   }
@@ -2039,6 +2251,18 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
+  /// The voice bubble probed the audio file and found the real
+  /// length (v1.4.41): heal the message in place and persist it,
+  /// so the bubble shows the real duration on every later open
+  /// instead of probing again. Only fills in a missing (0)
+  /// duration — a sent duration is never overwritten.
+  void _onVoiceDurationProbed(ChatMessage m, int secs) {
+    if (secs <= 0 || m.durationSec > 0) return;
+    m.durationSec = secs;
+    if (mounted) setState(() {});
+    _persist();
+  }
+
   /// A view-once voice that was played fully once: delete the file
   /// and replace the bubble with "Opened". The opened state is
   /// persisted, so leaving the chat and coming back does not revive
@@ -2120,7 +2344,46 @@ class _ChatScreenState extends State<ChatScreen>
     }
   }
 
-  void _scrollToBottom() {
+  /// Near the bottom of the list (v1.4.40): within 120 px of the
+  /// end, or no scrollable yet (fresh open — the list starts at
+  /// the bottom anyway). Auto-scroll on arrivals only applies
+  /// when this is true; otherwise the "new message" pill shows.
+  bool _isNearBottom() {
+    if (!_scroll.hasClients) return true;
+    final pos = _scroll.position;
+    if (!pos.hasContentDimensions) return true;
+    return pos.maxScrollExtent - pos.pixels <= 120;
+  }
+
+  /// Hides the "new message" pill once the user scrolls back to
+  /// the bottom themselves (v1.4.40). Only rebuilds when the flag
+  /// actually changes — this fires on every scroll event.
+  void _onScrollChanged() {
+    if (!_showJumpToBottom) return;
+    if (_isNearBottom() && mounted) {
+      setState(() => _showJumpToBottom = false);
+    }
+  }
+
+  /// Scroll to the latest message (v1.4.40).
+  ///
+  /// `force: true` — keyboard opening and my own sends: ALWAYS go
+  /// to the bottom, even if I was reading old history.
+  ///
+  /// Default (arrivals, typing, call rows, background refresh):
+  /// only when I am already near the bottom. If I am reading old
+  /// history, do NOT yank the list — show the "new message ↓"
+  /// pill instead, and let me tap it when I want to go down.
+  void _scrollToBottom({bool force = false}) {
+    if (!force && !_isNearBottom()) {
+      if (mounted && !_showJumpToBottom) {
+        setState(() => _showJumpToBottom = true);
+      }
+      return;
+    }
+    if (mounted && _showJumpToBottom) {
+      setState(() => _showJumpToBottom = false);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
         _scroll.animateTo(
@@ -2367,7 +2630,8 @@ class _ChatScreenState extends State<ChatScreen>
       await meta.setPinned(
         PinnedMessage(
           messageId: m.id,
-          text: m.text.isNotEmpty ? m.text : m.kind.name,
+          // v1.4.42: media-kind label, never the raw kind name.
+          text: previewLabelFor(m.text, m.mediaKind ?? m.kind.name),
           by: m.isMine ? 'You' : _nicknameFor(_senderOf(m)),
           time: m.time,
         ),
@@ -2500,6 +2764,7 @@ class _ChatScreenState extends State<ChatScreen>
         chatId: picked,
         viewOnce: m.viewOnce,
         waveform: m.waveform,
+        durationSec: fwd.durationSec,
       );
       await ChatStore.instance.upsert(
         picked,
@@ -2571,12 +2836,11 @@ class _ChatScreenState extends State<ChatScreen>
 
   /// The sticker name behind a ref, or null for old emoji
   /// stickers (plain glyphs, rendered as big text as before).
-  static String? _stickerNameFromRef(String text) {
-    const prefix = 'sticker:default:';
-    if (!text.startsWith(prefix)) return null;
-    final name = text.substring(prefix.length);
-    return name.isEmpty ? null : name;
-  }
+  /// Delegates to the shared helper in models.dart (v1.4.37),
+  /// which also strips a group '@sender: ' prefix — the old
+  /// local check failed on group stickers for exactly that
+  /// reason, so they rendered as raw "sticker:..." text.
+  static String? _stickerNameFromRef(String text) => stickerNameFromRef(text);
 
   void _showStickerPicker() {
     FocusScope.of(context).unfocus();
@@ -2685,7 +2949,7 @@ class _ChatScreenState extends State<ChatScreen>
       });
       _scheduleDisappearing(_messages.last);
       _persist();
-      _scrollToBottom();
+      _scrollToBottom(force: true);
       return;
     }
     if (_isGroup) {
@@ -2701,6 +2965,10 @@ class _ChatScreenState extends State<ChatScreen>
             replySenderIsMine: quote?.senderIsMine ?? false,
             replyKind: quote?.kind,
             replyId: quote?.id,
+            // Group stickers (v1.4.37, server 0.6.12): without
+            // media_kind the server fanned the ref out as plain
+            // text and members saw raw "sticker:...".
+            mediaKind: 'sticker',
           );
         } catch (_) {}
       }
@@ -2724,7 +2992,7 @@ class _ChatScreenState extends State<ChatScreen>
       });
       _scheduleDisappearing(_messages.last);
       _persist();
-      _scrollToBottom();
+      _scrollToBottom(force: true);
       return;
     }
     final store = FriendRequestStore.instance;
@@ -2770,7 +3038,7 @@ class _ChatScreenState extends State<ChatScreen>
     });
     _scheduleDisappearing(_messages.last);
     _persist();
-    _scrollToBottom();
+    _scrollToBottom(force: true);
   }
 
   /// Attachment sheet (v1.1.35, Camera tile removed v1.4.2): a GRID
@@ -3058,7 +3326,7 @@ class _ChatScreenState extends State<ChatScreen>
                       color: widget.chat.avatarColor,
                       // v1.4.31: the DP is a bit bigger (was 16/18).
                       radius: narrow ? 20 : 22,
-                      // The presence dot is drawn below (blue pulse
+                      // The presence dot is drawn below (green pulse
                       // / grey), not UserAvatar's green one.
                       online: false,
                       // The peer's real photo when there is one
@@ -3104,8 +3372,8 @@ class _ChatScreenState extends State<ChatScreen>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
-              // Presence (v1.4.31, 1-1 only): "Online" in the app
-              // blue, or "Last seen 11:37 PM" in the muted colour,
+              // Presence (v1.4.31, 1-1 only): "Online" in green,
+              // or "Last seen 11:37 PM" in the muted colour,
               // under the name — WhatsApp-style. Nothing shows
               // when the peer was never seen (no wrong time).
               if (!_isNote && !_isGroup && _presenceLabel != null)
@@ -3114,7 +3382,9 @@ class _ChatScreenState extends State<ChatScreen>
                   style: TextStyle(
                     fontSize: 12,
                     color: _peerOnline
-                        ? Theme.of(context).colorScheme.primary
+                        ? (Theme.of(context).brightness == Brightness.dark
+                              ? const Color(0xFF25D366)
+                              : Colors.green.shade700)
                         : Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                   maxLines: 1,
@@ -3384,6 +3654,26 @@ class _ChatScreenState extends State<ChatScreen>
                           behavior: HitTestBehavior.opaque,
                           onTap: () => setState(() => _selected = null),
                           child: Center(child: _emojiRow(scheme)),
+                        ),
+                      ),
+                    // "New messages ↓" pill (v1.4.40): while the user
+                    // is reading old history, arrivals do NOT yank
+                    // the list — this pill floats above the composer
+                    // instead, and tapping it jumps to the bottom.
+                    if (_showJumpToBottom && _selected == null)
+                      Positioned(
+                        bottom: 8,
+                        left: 0,
+                        right: 0,
+                        child: Center(
+                          child: FilledButton.tonalIcon(
+                            onPressed: () => _scrollToBottom(force: true),
+                            icon: const Icon(
+                              Icons.arrow_downward_rounded,
+                              size: 18,
+                            ),
+                            label: const Text('New messages'),
+                          ),
                         ),
                       ),
                   ],
@@ -3766,11 +4056,32 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
-  /// "Tap to download" for a received media message whose file has
-  /// not arrived yet (e.g. the first download failed while offline).
-  /// While it downloads (v1.4.5), the button becomes a live
-  /// progress row: amount downloaded + speed.
+  /// Media state for a received message whose file has not
+  /// arrived yet (v1.4.37, auto-download): there is NO "Tap to
+  /// download" step any more. The bubble itself starts the
+  /// download on first build and shows a spinner while it runs;
+  /// a transient failure offers a retry tap; a file the server
+  /// says is gone (404) says so honestly instead of a dead
+  /// button. When the Settings switch is OFF, the old explicit
+  /// "Tap to download" button is the only state.
   Widget _downloadButton(ChatMessage m, Color fg) {
+    if (m.mediaUnavailable) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.broken_image_rounded,
+            size: 18,
+            color: fg.withOpacity(0.6),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            'No longer available',
+            style: TextStyle(fontSize: 12, color: fg.withOpacity(0.7)),
+          ),
+        ],
+      );
+    }
     if (m.downloadInProgress) {
       final total = m.downloadTotalBytes;
       final received = m.downloadReceivedBytes;
@@ -3792,6 +4103,39 @@ class _ChatScreenState extends State<ChatScreen>
             style: TextStyle(fontSize: 11, color: fg.withOpacity(0.8)),
           ),
         ],
+      );
+    }
+    if (_autoDownloadEnabled && !m.downloadFailed) {
+      // Kick the download off once, then show the spinner above
+      // on the next build (downloadInProgress flips in setState).
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _autoDownload(m);
+      });
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2, color: fg),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            'Downloading…',
+            style: TextStyle(fontSize: 12, color: fg.withOpacity(0.8)),
+          ),
+        ],
+      );
+    }
+    if (m.downloadFailed) {
+      return FilledButton.icon(
+        onPressed: () {
+          m.downloadFailed = false;
+          _autoDownloadStarted.remove(m.id);
+          _downloadIncoming(m);
+        },
+        icon: const Icon(Icons.refresh_rounded, size: 18),
+        label: const Text('Tap to retry download'),
       );
     }
     return FilledButton.icon(
@@ -4599,6 +4943,12 @@ class _ChatScreenState extends State<ChatScreen>
                                     onViewOnceOpened: !m.isMine && m.viewOnce
                                         ? () => _markViewOnceOpened(m)
                                         : null,
+                                    // Probed length (v1.4.41): a received
+                                    // voice that arrived without a
+                                    // duration gets its real length from
+                                    // the file — persist it on the message.
+                                    onDurationProbed: (secs) =>
+                                        _onVoiceDurationProbed(m, secs),
                                   )
                                 : _downloadButton(m, fg),
                           if (m.kind == MessageKind.document)
@@ -4654,17 +5004,57 @@ class _ChatScreenState extends State<ChatScreen>
                           // transparent background (no bubble). Old emoji
                           // stickers (plain glyphs) still render as big text.
                           if (m.text.isNotEmpty && m.kind != MessageKind.voice)
-                            if (m.kind == MessageKind.sticker &&
-                                _stickerNameFromRef(m.text) != null)
+                            // Sticker (v1.4.37): the name comes from
+                            // the group-prefix-stripped text, so a
+                            // group sticker renders too — and a
+                            // sticker NEVER falls through to the Text
+                            // branch below: a missing/unknown asset
+                            // shows a placeholder icon, never the raw
+                            // "sticker:..." ref (the bug the user
+                            // filmed). The text, not the kind flag,
+                            // decides: _stickerNameFromRef checks the
+                            // ref in the text itself.
+                            if (_stickerNameFromRef(_emojiOnlySource(m)) !=
+                                null)
                               Padding(
                                 padding: const EdgeInsets.only(top: 2),
                                 child: Image.asset(
-                                  _stickerAsset(_stickerNameFromRef(m.text)!),
+                                  _stickerAsset(
+                                    _stickerNameFromRef(_emojiOnlySource(m))!,
+                                  ),
                                   width: 140,
                                   height: 140,
-                                  errorBuilder: (_, __, ___) => Text(
-                                    _stickerNameFromRef(m.text)!,
-                                    style: const TextStyle(fontSize: 56),
+                                  errorBuilder: (_, __, ___) => Container(
+                                    width: 140,
+                                    height: 140,
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: fg.withOpacity(0.12),
+                                      borderRadius: BorderRadius.circular(16),
+                                    ),
+                                    child: Icon(
+                                      Icons.emoji_emotions_rounded,
+                                      size: 56,
+                                      color: fg.withOpacity(0.5),
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else if (m.kind == MessageKind.sticker)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 2),
+                                child: Container(
+                                  width: 140,
+                                  height: 140,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: fg.withOpacity(0.12),
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                  child: Icon(
+                                    Icons.emoji_emotions_rounded,
+                                    size: 56,
+                                    color: fg.withOpacity(0.5),
                                   ),
                                 ),
                               )
@@ -4686,8 +5076,6 @@ class _ChatScreenState extends State<ChatScreen>
                                     color: fg,
                                     fontSize: isBigEmoji
                                         ? _bigEmojiFontSize(emojiCount)
-                                        : m.kind == MessageKind.sticker
-                                        ? 56
                                         : 15,
                                     height: isBigEmoji ? 1.15 : null,
                                   ),
@@ -4813,8 +5201,8 @@ class _ChatScreenState extends State<ChatScreen>
                           else
                             // Ticks are REAL only (see MessageStatus): pending =
                             // clock, sent = single tick (server ack), delivered =
-                            // double tick, read = double tick in blue. The clock
-                            // time itself is hidden until the bubble is tapped.
+                            // double tick, read = two SOLID/filled ticks (v1.4.43).
+                            // The clock time itself is hidden until the bubble is tapped.
                             Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -4874,12 +5262,17 @@ class _ChatScreenState extends State<ChatScreen>
             ),
           ),
         ),
-        // Seen: the reader's small profile pic under a read message
-        // (1-1: the other person's pic; group: pics of everyone who
-        // read it). Only on my own read messages.
-        if (m.isMine && m.status == MessageStatus.read)
+        // Seen (v1.4.43, Messenger-style): the reader's small DP
+        // under the LAST message they read ONLY — never under every
+        // read message (the bug in the user's screenshot: a green
+        // "A" under every one of my messages, floating detached).
+        // Tucked snug under that bubble's bottom-right corner
+        // (right: 6 so it sits just inside the bubble's edge, no
+        // bottom gap so it never floats alone near the composer).
+        // It moves to the newest read message as they read more.
+        if (_isLastReadMessage(m))
           Padding(
-            padding: const EdgeInsets.only(top: 2, bottom: 2, right: 2),
+            padding: const EdgeInsets.only(top: 2, right: 6),
             child: _readAvatars(m),
           ),
       ],
@@ -4894,10 +5287,12 @@ class _ChatScreenState extends State<ChatScreen>
       // theme-aware SVG (assets/forward_arrow.svg, fill/stroke =
       // currentColor) — same size/colour as the old Material icon, so
       // it stays visible in light AND dark mode (never hard-coded
-      // black, which vanished in dark mode).
+      // black, which vanished in dark mode). v1.4.42: height 20
+      // rendered ~31px wide (viewBox 367x236) — too big beside a
+      // bubble, so 16 (~25px wide); the 32px tap target is kept.
       icon: SvgPicture.asset(
         'assets/forward_arrow.svg',
-        height: 20,
+        height: 16,
         colorFilter: ColorFilter.mode(
           Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
           BlendMode.srcIn,
@@ -4931,8 +5326,14 @@ class _ChatScreenState extends State<ChatScreen>
         '${TimeFormat.clockLabel(t)}';
   }
 
-  /// The tick icon for one of my messages. Driven ONLY by
-  /// [MessageStatus] — the server ack / delivered / read frames.
+  /// The tick for one of my messages (v1.4.43, WhatsApp-style).
+  /// Driven ONLY by [MessageStatus] — the server ack / delivered /
+  /// read frames. Sent = one thin tick, delivered = two thin ticks,
+  /// read = two SOLID (filled) ticks in full white. The "filled" is
+  /// drawn, not faked with opacity: the read checks are painted with
+  /// a thick round stroke so they read as solid. WhatsApp blue would
+  /// vanish on Buraq's blue bubble, so white is the filled colour
+  /// here (5.8:1 on the light bubble, vs ~1.5:1 for blue).
   Widget _tickIcon(ChatMessage m, Color fg) {
     switch (m.status) {
       case MessageStatus.pending:
@@ -4942,37 +5343,58 @@ class _ChatScreenState extends State<ChatScreen>
           color: fg.withOpacity(0.7),
         );
       case MessageStatus.sent:
-        return Icon(Icons.done_rounded, size: 14, color: fg.withOpacity(0.7));
+        return _CheckTicks(count: 1, filled: false, color: fg.withOpacity(0.7));
       case MessageStatus.delivered:
-        return Icon(
-          Icons.done_all_rounded,
-          size: 14,
-          color: fg.withOpacity(0.7),
-        );
+        return _CheckTicks(count: 2, filled: false, color: fg.withOpacity(0.7));
       case MessageStatus.read:
-        // Blue double tick on the blue bubble: white reads as the
-        // "seen" state, matching the old isRead rendering.
-        return Icon(
-          Icons.done_all_rounded,
-          size: 14,
-          color: Theme.of(context).colorScheme.onPrimary,
-        );
+        return const _CheckTicks(count: 2, filled: true, color: Colors.white);
     }
   }
 
-  /// Small profile pics of the reader(s) under a read message.
-  Widget _readAvatars(ChatMessage m) {
-    final names = <String>[];
+  /// v1.4.43: is [m] the newest message the peer has read? The
+  /// seen DP belongs ONLY here (Messenger-style). A newer own
+  /// message that is still unread does NOT move the marker — the
+  /// DP stays under the newest READ one until they read further.
+  bool _isLastReadMessage(ChatMessage m) {
+    if (!m.isMine || m.kind == MessageKind.system) return false;
     if (_isGroup) {
-      names.addAll(m.readBy);
-    } else {
-      names.add(_titleName);
+      if (m.readBy.isEmpty) return false;
+    } else if (m.status != MessageStatus.read) {
+      return false;
     }
-    if (names.isEmpty) return const SizedBox.shrink();
+    for (var i = _messages.length - 1; i >= 0; i--) {
+      final other = _messages[i];
+      if (!other.isMine || other.kind == MessageKind.system) continue;
+      if (_isGroup) {
+        if (other.readBy.isNotEmpty) return other.id == m.id;
+      } else if (other.status == MessageStatus.read) {
+        return other.id == m.id;
+      }
+    }
+    return false;
+  }
+
+  /// Small profile pic(s) of the reader(s) under the last read
+  /// message. 1-1: the peer's real photo when there is one
+  /// (UserAvatar prefers the saved file, then the URL, then the
+  /// initial letter — same as the header DP); groups: letter
+  /// tiles, since readers' photos are not available there.
+  Widget _readAvatars(ChatMessage m) {
+    if (!_isGroup) {
+      return UserAvatar(
+        name: _titleName,
+        color: widget.chat.avatarColor,
+        radius: 8,
+        online: false,
+        imageUrl: _peerAvatarUrl,
+        imageFile: _peerAvatarPath != null ? File(_peerAvatarPath!) : null,
+      );
+    }
+    if (m.readBy.isEmpty) return const SizedBox.shrink();
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        for (final name in names.take(5))
+        for (final name in m.readBy.take(5))
           Padding(
             padding: const EdgeInsets.only(left: 2),
             child: CircleAvatar(
@@ -4987,6 +5409,65 @@ class _ChatScreenState extends State<ChatScreen>
       ],
     );
   }
+}
+
+/// WhatsApp-style ticks, drawn (v1.4.43): Material has no "filled"
+/// done_all, so the read state's solid checks are painted — one
+/// check per [count], the second shifted right like WhatsApp's
+/// overlapping pair. Thin stroke = sent/delivered, thick round
+/// stroke = filled/read.
+class _CheckTicks extends StatelessWidget {
+  const _CheckTicks({
+    required this.count,
+    required this.filled,
+    required this.color,
+  });
+  final int count;
+  final bool filled;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      size: Size(count == 1 ? 10 : 15, 12),
+      painter: _CheckTicksPainter(count: count, filled: filled, color: color),
+    );
+  }
+}
+
+class _CheckTicksPainter extends CustomPainter {
+  _CheckTicksPainter({
+    required this.count,
+    required this.filled,
+    required this.color,
+  });
+  final int count;
+  final bool filled;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = filled ? 2.6 : 1.5
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    for (var i = 0; i < count; i++) {
+      final dx = i * 5.0;
+      canvas.drawPath(
+        Path()
+          ..moveTo(dx + 0.5, 6.5)
+          ..lineTo(dx + 3.5, 9.5)
+          ..lineTo(dx + 9.0, 2.0),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CheckTicksPainter old) =>
+      old.count != count || old.filled != filled || old.color != color;
 }
 
 /// Inline video preview (real file, video_player). It shows the

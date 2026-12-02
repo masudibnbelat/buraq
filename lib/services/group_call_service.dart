@@ -6,6 +6,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'auth_service.dart';
 import 'chat_service.dart';
+import 'turn_credentials.dart';
 
 enum GroupCallStatus { idle, incoming, calling, connected, ended }
 
@@ -30,37 +31,11 @@ class GroupCallService {
   }
   static final GroupCallService instance = GroupCallService._();
 
-  /// Same ICE as 1-1 calls: Google STUN + free OpenRelay TURN
-  /// (UDP + TCP 80/443 for mobile data).
-  static const _iceServers = <Map<String, dynamic>>[
-    {'urls': 'stun:stun.l.google.com:19302'},
-    {'urls': 'stun:stun.cloudflare.com:3478'},
-    {
-      'urls': 'turn:openrelay.metered.ca:80',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turn:openrelay.metered.ca:443',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turns:openrelay.metered.ca:443',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turn:openrelay.metered.ca:80?transport=tcp',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-    {
-      'urls': 'turn:openrelay.metered.ca:443?transport=tcp',
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
-  ];
+  /// Same ICE as 1-1 calls (v1.4.39): [TurnCredentials] — Google
+  /// STUN + Metered static-auth TURN, built fresh per peer so the
+  /// 24 h credential is never stale. The old static
+  /// `openrelayproject` pair stopped allocating, which broke group
+  /// calls the same way it broke 1-1 calls.
 
   /// At most this many OTHER members in one group call.
   static const maxPeers = 4;
@@ -162,7 +137,7 @@ class GroupCallService {
     final renderer = RTCVideoRenderer();
     await renderer.initialize();
     final pc = await createPeerConnection({
-      'iceServers': _iceServers,
+      'iceServers': TurnCredentials.iceServers(),
       'iceTransportPolicy': 'all',
       'sdpSemantics': 'unified-plan',
     });
