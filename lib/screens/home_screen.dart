@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -227,8 +228,9 @@ class ChatListPage extends StatefulWidget {
   State<ChatListPage> createState() => _ChatListPageState();
 }
 
-/// Inbox filter pills under the search bar (v1.1.26).
-enum _InboxFilter { all, group, request }
+/// Inbox filter pills under the search bar (v1.1.26, People added
+/// v1.4.2): All / People / Group / Request.
+enum _InboxFilter { all, people, group, request }
 
 class _ChatListPageState extends State<ChatListPage> {
   final _searchCtrl = TextEditingController();
@@ -965,6 +967,15 @@ class _ChatListPageState extends State<ChatListPage> {
       _upsertChat(from, 'Request accepted — say hi');
       return;
     }
+
+    // Delete / edit for both (v1.4.2): the peer deleted or edited
+    // one of THEIR messages. Never a new bubble and never a
+    // notification — apply it to the saved history in place and
+    // update the inbox preview to the tombstone / new text.
+    if (msg.kind == 'delete' || msg.kind == 'edit') {
+      unawaited(_applyRemoteDeleteEdit(msg, chatId, from));
+      return;
+    }
     // Group message: route to the group chat, prefixed by the sender.
     if (isGroupMsg) {
       final incoming = ChatScreen.messageFromLive(msg, chatId);
@@ -1030,6 +1041,40 @@ class _ChatListPageState extends State<ChatListPage> {
       store.addIncoming(from, msg.text, msg.time);
       if (mounted) setState(() {});
     }
+  }
+
+  /// Apply a peer's delete-for-both / edit to the saved history
+  /// (v1.4.2): find the message by id, tombstone it ("@x deleted
+  /// this message" — the inbox preview shows who deleted it) or
+  /// swap in the new text, then persist + refresh the preview.
+  Future<void> _applyRemoteDeleteEdit(
+    LiveMessage msg,
+    String chatId,
+    String from,
+  ) async {
+    try {
+      final payload = jsonDecode(msg.text) as Map<String, dynamic>;
+      final targetId = payload['id'] as String?;
+      if (targetId == null || targetId.isEmpty) return;
+      final messages = await ChatStore.instance.load(chatId);
+      final i = messages.indexWhere((m) => m.id == targetId);
+      if (i < 0) return;
+      final target = messages[i];
+      if (msg.kind == 'delete') {
+        target.text = '@$from deleted this message';
+        target.deletedBy = from;
+        target.reactions.clear();
+        await ChatStore.instance.save(chatId, messages);
+        _upsertChat(from, target.text);
+      } else {
+        final newText = payload['text'] as String?;
+        if (newText == null) return;
+        target.text = newText;
+        target.edited = true;
+        await ChatStore.instance.save(chatId, messages);
+        _upsertChat(from, newText);
+      }
+    } catch (_) {}
   }
 
   /// Write the inbox preview (last message + unread) into the
@@ -1677,10 +1722,13 @@ class _ChatListPageState extends State<ChatListPage> {
           (c) => !_archivedIds.contains(c.id) && !_hiddenIds.contains(c.id),
         )
         .toList();
-    // Filter pills (v1.1.26): All = everything; Group = groups
-    // only; Request = incoming requests + sent requests only.
+    // Filter pills (v1.1.26): All = everything; People = 1-1 chats
+    // only (no groups, no requests); Group = groups only; Request
+    // = incoming requests + sent requests only.
     final filteredChats = switch (_filter) {
       _InboxFilter.group => visibleChats.where((c) => c.isGroup).toList(),
+      _InboxFilter.people =>
+        visibleChats.where((c) => !c.isGroup && !c.isRequest).toList(),
       _InboxFilter.request => visibleChats.where((c) => c.isRequest).toList(),
       _InboxFilter.all => visibleChats,
     };
@@ -1844,59 +1892,26 @@ class _ChatListPageState extends State<ChatListPage> {
                   ),
                   padding: const EdgeInsets.only(bottom: 16),
                   children: [
-                    // Requests — hidden when empty, and hidden by
-                    // the Group pill (requests are not groups).
+                    // Requests — hidden when empty, and shown only
+                    // on All and Request (never under People/Group:
+                    // a request is neither a person-chat nor a group).
+                    // Accepting one removes it here and the chat
+                    // moves into People + All (see _acceptRequest).
                     if (requests.isNotEmpty &&
-                        _filter != _InboxFilter.group) ...[
+                        (_filter == _InboxFilter.all ||
+                            _filter == _InboxFilter.request)) ...[
                       const SectionTitle('Requests'),
                       ...requests.map(
                         (r) => AnimatedSize(
                           duration: const Duration(milliseconds: 250),
-                          child: Card(
-                            margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                            child: ListTile(
-                              leading: UserAvatar(
-                                name: r.username,
-                                color: Colors.teal,
-                                imageUrl: _avatarUrlFor(r.username),
-                                imageFile: _avatarFileFor(r.username),
-                              ),
-                              title: Text('@${r.username}'),
-                              subtitle: Text(
-                                r.text.isEmpty ? 'Wants to chat' : r.text,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  IconButton(
-                                    icon: Icon(
-                                      Icons.check_rounded,
-                                      color: scheme.primary,
-                                    ),
-                                    tooltip: 'Accept',
-                                    onPressed: () => _acceptRequest(r.username),
-                                  ),
-                                  IconButton(
-                                    icon: Icon(
-                                      Icons.close_rounded,
-                                      color: scheme.error,
-                                    ),
-                                    tooltip: 'Decline',
-                                    onPressed: () =>
-                                        _declineRequest(r.username),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
+                          child: _requestCard(r, scheme),
                         ),
                       ),
                     ],
                     // All: Pinned (Note to self + pinned) then
-                    // Chats. Group pill: only groups. Request pill:
-                    // incoming Requests above + sent requests here.
+                    // Chats. Group pill: only groups. People pill:
+                    // only 1-1 chats. Request pill: incoming
+                    // Requests above + sent requests here.
                     if (_filter == _InboxFilter.all) ...[
                       const SectionTitle('Pinned'),
                       _chatTile(_noteToSelf),
@@ -1914,6 +1929,18 @@ class _ChatListPageState extends State<ChatListPage> {
                         const Padding(
                           padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
                           child: Text('No groups yet — tap + to create one.'),
+                        ),
+                    ] else if (_filter == _InboxFilter.people) ...[
+                      if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
+                        const SectionTitle('People'),
+                        ...pinnedChats.map(_chatTile),
+                        ...otherChats.map(_chatTile),
+                      ] else
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
+                          child: Text(
+                            'No people yet — tap + to message someone.',
+                          ),
                         ),
                     ] else ...[
                       if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
@@ -1974,12 +2001,118 @@ class _ChatListPageState extends State<ChatListPage> {
     );
   }
 
-  /// Filter pills under the search bar (v1.1.26): All / Group /
-  /// Request. Small pills; selected = filled primary, unselected
-  /// = grey surface. Tapping one filters the list (see build()).
+  /// One incoming friend request, modern card (v1.4.2): avatar +
+  /// name + first message on top, then a row of two pill buttons —
+  /// Accept (filled, check icon) and Delete (soft red, trash icon).
+  /// Only unaccepted requests ever reach this card: accepting
+  /// removes it from the store, so it leaves Request and the chat
+  /// appears under People + All instead (see _acceptRequest).
+  Widget _requestCard(IncomingRequest r, ColorScheme scheme) {
+    return Card(
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      elevation: 0,
+      color: scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.5)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                UserAvatar(
+                  name: r.username,
+                  color: Colors.teal,
+                  imageUrl: _avatarUrlFor(r.username),
+                  imageFile: _avatarFileFor(r.username),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '@${r.username}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 15,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        r.text.isEmpty ? 'Wants to chat' : r.text,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                Text(
+                  TimeFormat.timeLabel(r.time),
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: () => _acceptRequest(r.username),
+                    icon: const Icon(Icons.check_rounded, size: 18),
+                    label: const Text('Accept'),
+                    style: FilledButton.styleFrom(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: () => _declineRequest(r.username),
+                    icon: const Icon(Icons.delete_rounded, size: 18),
+                    label: const Text('Delete'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: scheme.errorContainer,
+                      foregroundColor: scheme.onErrorContainer,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Filter pills under the search bar (v1.1.26, People added
+  /// v1.4.2): All / People / Group / Request. Small pills;
+  /// selected = filled primary, unselected = grey surface.
+  /// Tapping one filters the list (see build()).
   Widget _filterPills(ColorScheme scheme) {
     const labels = {
       _InboxFilter.all: 'All',
+      _InboxFilter.people: 'People',
       _InboxFilter.group: 'Group',
       _InboxFilter.request: 'Request',
     };
@@ -1997,6 +2130,8 @@ class _ChatListPageState extends State<ChatListPage> {
     final selected = _filter == f;
     final count = f == _InboxFilter.group
         ? _chats.where((c) => c.isGroup).length
+        : f == _InboxFilter.people
+        ? _chats.where((c) => !c.isGroup && !c.isRequest).length
         : f == _InboxFilter.request
         ? FriendRequestStore.instance.incomingList.length +
               _chats.where((c) => c.isRequest).length
@@ -2373,7 +2508,8 @@ class _TypingDotsState extends State<_TypingDots>
         // Staggered fade: each dot peaks 0.2 of the cycle after
         // the previous one, so the wave runs left to right.
         final phase = ((t - begin) / (end - begin)).clamp(0.0, 1.0);
-        final opacity = 0.25 + 0.75 * (phase < 0.5 ? phase * 2 : (1 - phase) * 2);
+        final opacity =
+            0.25 + 0.75 * (phase < 0.5 ? phase * 2 : (1 - phase) * 2);
         return Opacity(
           opacity: opacity,
           child: Container(

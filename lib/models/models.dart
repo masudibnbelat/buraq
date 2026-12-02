@@ -31,6 +31,8 @@ class ChatMessage {
     this.edited = false,
     this.isRead = false,
     this.isSending = false,
+    this.deletedBy,
+    this.uploadProgress = -1,
     this.isScheduled = false,
     this.scheduledFor,
     this.replyTo,
@@ -59,6 +61,19 @@ class ChatMessage {
   final DateTime time;
   final MessageKind kind;
   bool edited;
+
+  /// Delete-for-both tombstone (v1.4.2): the username of who deleted
+  /// this message for everyone, or null. The bubble then shows a
+  /// grey italic "X deleted this message" row instead of the content,
+  /// and the inbox preview shows the same line, so it is visible who
+  /// deleted it. Persisted.
+  String? deletedBy;
+
+  /// Upload progress of a media message being sent (v1.4.2):
+  /// -1 = not uploading, -2 = compressing, 0..1 = fraction uploaded.
+  /// Transient UI state only — never persisted (see toJson).
+  double uploadProgress;
+
   bool isRead;
   bool isSending;
 
@@ -86,16 +101,19 @@ class ChatMessage {
   /// messages (path inside the app documents directory). Null for
   /// plain text. Persisted with the message — this is what makes
   /// media survive leaving the chat and restarting the app.
-  final String? filePath;
-  final String? fileName;
-  final int fileSizeBytes;
+  /// Mutable (v1.4.2): sending finalises them in place — compression
+  /// swaps in the smaller file and the upload fills in mediaId —
+  /// instead of replacing the whole message object.
+  String? filePath;
+  String? fileName;
+  int fileSizeBytes;
 
   /// Server media id (POST /media/upload) for live chats, so the
   /// other side can download the file once. Null for local-only
   /// messages (Note to self). mediaKind is the true kind
   /// ('image' | 'video' | 'voice' | 'document' | 'drawing').
-  final String? mediaId;
-  final String? mediaKind;
+  String? mediaId;
+  String? mediaKind;
 
   /// View-once voice (the "1" circle in the recorder, WhatsApp
   /// style): the receiver can play it exactly once. [viewOnceOpened]
@@ -118,6 +136,7 @@ class ChatMessage {
     'time': time.toIso8601String(),
     'kind': kind.name,
     'edited': edited,
+    'deletedBy': deletedBy,
     'isRead': isRead,
     'status': status.name,
     'clientMsgId': clientMsgId ?? id,
@@ -152,6 +171,7 @@ class ChatMessage {
       time: DateTime.tryParse(j['time'] as String? ?? '') ?? DateTime.now(),
       kind: kind,
       edited: j['edited'] as bool? ?? false,
+      deletedBy: j['deletedBy'] as String?,
       isRead: j['isRead'] as bool? ?? false,
       // Old saves have no `status`: derive it from the old flags so
       // ticks do not regress to "pending" for already-sent messages.

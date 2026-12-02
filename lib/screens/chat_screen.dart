@@ -18,6 +18,7 @@ import '../services/chat_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/local_db.dart';
+import '../services/media_compress.dart';
 import '../services/media_downloader.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
@@ -167,7 +168,11 @@ class _ChatScreenState extends State<ChatScreen> {
   bool get _isGroup => widget.chat.isGroup;
   bool _outgoingPending = false;
   bool _incomingRequest = false;
-  bool _uploadingMedia = false;
+
+  /// Message selected by long-press (v1.4.2): the composer hides
+  /// and an emoji row + Edit / Delete-for-both / Delete-for-me bar
+  /// takes its place. Null = nothing selected.
+  ChatMessage? _selected;
 
   @override
   void initState() {
@@ -301,6 +306,16 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     final d = s ~/ 86400;
     return '$d day${d == 1 ? '' : 's'}';
+  }
+
+  /// Short disappearing badge for the top bar (v1.4.2): 1D / 1h /
+  /// 1min / 30s inside a small circle next to the call buttons.
+  String get _disappearingShort {
+    final s = _disappearingSecs;
+    if (s >= 86400) return '${s ~/ 86400}D';
+    if (s >= 3600) return '${s ~/ 3600}h';
+    if (s >= 60) return '${s ~/ 60}min';
+    return '${s}s';
   }
 
   Future<void> _loadDisappearing() async {
@@ -532,6 +547,38 @@ class _ChatScreenState extends State<ChatScreen> {
           );
         });
         _persist();
+        return;
+      }
+      // Delete / edit for both (v1.4.2): the peer deleted or edited
+      // one of THEIR messages. Apply in place — tombstone shows who
+      // deleted it ("@x deleted this message") — never a new bubble.
+      if (msg.kind == 'delete' || msg.kind == 'edit') {
+        try {
+          final payload = jsonDecode(msg.text) as Map<String, dynamic>;
+          final targetId = payload['id'] as String?;
+          final i = targetId == null
+              ? -1
+              : _messages.indexWhere((x) => x.id == targetId);
+          if (i >= 0) {
+            final target = _messages[i];
+            if (msg.kind == 'delete') {
+              setState(() {
+                target.text = '@${msg.fromUsername} deleted this message';
+                target.deletedBy = msg.fromUsername;
+                target.reactions.clear();
+              });
+            } else {
+              final newText = payload['text'] as String?;
+              if (newText != null) {
+                setState(() {
+                  target.text = newText;
+                  target.edited = true;
+                });
+              }
+            }
+            _persist();
+          }
+        } catch (_) {}
         return;
       }
       // A message from someone who has not accepted (and whom I have
@@ -852,9 +899,15 @@ class _ChatScreenState extends State<ChatScreen> {
     return path;
   }
 
-  /// Send a media message: saved locally + persisted, and for live
-  /// chats uploaded to the server (POST /media/upload) with the
-  /// media id carried in the chat envelope.
+  /// Send a media message (v1.4.2): the bubble appears at once with
+  /// a small circular upload ring in its corner, then:
+  /// 1. photos / drawings compress to lossy WebP (max 1280 px),
+  ///    videos to Medium quality — smaller file, faster upload;
+  /// 2. the compressed file uploads in 4 MB chunks and the ring
+  ///    fills with real progress;
+  /// 3. the envelope goes out with the media id.
+  /// Note to self / groups skip the upload (local-only by design)
+  /// but still get the compression.
   Future<void> _sendMedia({
     required MessageKind kind,
     required String filePath,
@@ -864,26 +917,92 @@ class _ChatScreenState extends State<ChatScreen> {
     bool viewOnce = false,
     List<double> waveform = const [],
   }) async {
-    final bytes = await File(filePath).readAsBytes();
     final store = FriendRequestStore.instance;
     if (_incomingRequest) await _acceptRequest();
     final isRequest =
         !_isNote &&
         !store.isAccepted(widget.chat.username) &&
         !_incomingRequest;
+    final mediaKind = kind == MessageKind.drawing ? 'drawing' : kind.name;
+    final isLive = !_isNote && !_isGroup;
+    final tempId = 'm${DateTime.now().millisecondsSinceEpoch}';
+    final isCompressible =
+        kind == MessageKind.image ||
+        kind == MessageKind.video ||
+        kind == MessageKind.drawing;
+    // The bubble goes in FIRST so the user sees it (and its progress
+    // ring) while compression + upload run underneath.
+    final placeholder = ChatMessage(
+      id: tempId,
+      chatId: widget.chat.id,
+      text: caption,
+      isMine: true,
+      time: DateTime.now(),
+      kind: kind,
+      filePath: filePath,
+      fileName: fileName,
+      fileSizeBytes: await File(filePath).length().catchError((_) => 0),
+      mediaKind: mediaKind,
+      durationSec: durationSec,
+      viewOnce: viewOnce,
+      waveform: waveform,
+      // -2 = compressing (indeterminate ring); -1 = not uploading.
+      uploadProgress: isCompressible && isLive ? -2 : -1,
+      // Pending until the server acks the envelope. An offline
+      // media message NEVER shows as sent: it never left the
+      // phone (upload needs a connection), so it stays pending
+      // and the bubble tap retries the send (see _retryMediaSend).
+      // Note to self and groups are local-only by design and keep
+      // showing as sent.
+      isSending: isLive,
+      status: isLive ? MessageStatus.pending : MessageStatus.sent,
+      clientMsgId: tempId,
+    );
+    if (!mounted) return;
+    setState(() {
+      if (isRequest) _outgoingPending = true;
+      _messages.add(placeholder);
+    });
+    _scheduleDisappearing(placeholder);
+    _persist();
+    _scrollToBottom();
+
+    // 1. Compress in place. The preview is the same picture, so the
+    // swap is silent; only the file behind it gets smaller.
+    var sendPath = filePath;
+    if (isCompressible) {
+      final File? compressed = kind == MessageKind.video
+          ? await MediaCompress.compressVideo(File(filePath))
+          : await MediaCompress.compressImage(File(filePath));
+      if (compressed != null && mounted) {
+        sendPath = compressed.path;
+        placeholder.filePath = sendPath;
+        placeholder.fileName = sendPath.split('/').last;
+        placeholder.fileSizeBytes = await compressed.length();
+        setState(() {});
+        _persist();
+      }
+    }
+    if (!mounted) return;
+
+    // 2. Upload with real progress on the bubble's corner ring.
     String? mediaId;
     String? liveId;
-    final mediaKind = kind == MessageKind.drawing ? 'drawing' : kind.name;
-    // Groups have no media endpoint yet — media stays on this phone.
-    if (!_isNote && !_isGroup && _liveConnected) {
+    if (isLive && _liveConnected) {
       final token = AuthService.instance.token;
       if (token != null) {
-        setState(() => _uploadingMedia = true);
         try {
+          final bytes = await File(sendPath).readAsBytes();
+          placeholder.uploadProgress = 0;
+          if (mounted) setState(() {});
           final uploaded = await ApiClient().uploadMedia(
             token: token,
             kind: mediaKind,
             bytes: bytes,
+            onProgress: (sent, total) {
+              placeholder.uploadProgress = total > 0 ? sent / total : 0;
+              if (mounted) setState(() {});
+            },
           );
           mediaId = uploaded.$1;
           liveId = _live?.send(
@@ -892,9 +1011,10 @@ class _ChatScreenState extends State<ChatScreen> {
             kind: isRequest ? 'request' : 'message',
             mediaId: mediaId,
             mediaKind: mediaKind,
-            fileName: fileName,
+            fileName: placeholder.fileName,
             viewOnce: viewOnce,
             waveform: waveform,
+            clientMsgId: tempId,
           );
           if (isRequest && liveId != null) {
             await store.markOutgoing(widget.chat.username);
@@ -907,44 +1027,18 @@ class _ChatScreenState extends State<ChatScreen> {
             );
           }
         } finally {
-          if (mounted) setState(() => _uploadingMedia = false);
+          placeholder.uploadProgress = -1;
+          if (mounted) setState(() {});
         }
       }
     }
     if (!mounted) return;
-    setState(() {
-      if (isRequest) _outgoingPending = true;
-      _messages.add(
-        ChatMessage(
-          id: liveId ?? 'm${DateTime.now().millisecondsSinceEpoch}',
-          chatId: widget.chat.id,
-          text: caption,
-          isMine: true,
-          time: DateTime.now(),
-          kind: kind,
-          filePath: filePath,
-          fileName: fileName,
-          fileSizeBytes: bytes.length,
-          mediaId: mediaId,
-          mediaKind: mediaKind,
-          durationSec: durationSec,
-          viewOnce: viewOnce,
-          waveform: waveform,
-          // Pending until the server acks the envelope. An offline
-          // media message NEVER shows as sent: it never left the
-          // phone (upload needs a connection), so it stays pending
-          // and the bubble tap retries the send (see
-          // _retryMediaSend). Note to self and groups are
-          // local-only by design and keep showing as sent.
-          isSending: liveId != null || (!_isNote && !_isGroup),
-          status: liveId != null || (!_isNote && !_isGroup)
-              ? MessageStatus.pending
-              : MessageStatus.sent,
-          clientMsgId: liveId,
-        ),
-      );
-    });
-    _scheduleDisappearing(_messages.last);
+    if (mediaId != null) placeholder.mediaId = mediaId;
+    placeholder.isSending = liveId != null || isLive;
+    placeholder.status = liveId != null || isLive
+        ? MessageStatus.pending
+        : MessageStatus.sent;
+    setState(() {});
     _persist();
     if (_isGroup) {
       showInfoSnack(
@@ -952,7 +1046,6 @@ class _ChatScreenState extends State<ChatScreen> {
         'Saved on this phone — group media delivery is coming.',
       );
     }
-    _scrollToBottom();
   }
 
   /// Retry sending a media message that never left the phone
@@ -985,11 +1078,19 @@ class _ChatScreenState extends State<ChatScreen> {
         (m.kind == MessageKind.drawing ? 'drawing' : m.kind.name);
     try {
       final bytes = await file.readAsBytes();
+      // The corner ring fills with real progress here too.
+      m.uploadProgress = 0;
+      if (mounted) setState(() {});
       final uploaded = await ApiClient().uploadMedia(
         token: token,
         kind: mediaKind,
         bytes: bytes,
+        onProgress: (sent, total) {
+          m.uploadProgress = total > 0 ? sent / total : 0;
+          if (mounted) setState(() {});
+        },
       );
+      m.uploadProgress = -1;
       final store = FriendRequestStore.instance;
       final isRequest =
           !store.isAccepted(widget.chat.username) && !_incomingRequest;
@@ -1028,7 +1129,9 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       );
     } catch (_) {
+      m.uploadProgress = -1;
       if (mounted) {
+        setState(() {});
         showInfoSnack(
           context,
           'Could not send media — tap the message to try again.',
@@ -1049,22 +1152,23 @@ class _ChatScreenState extends State<ChatScreen> {
     if (path == null || !mounted) return;
     final saved = await _copyToAppFiles(path, 'media');
     if (!mounted) return;
-    final caption = await Navigator.push<String?>(
+    final edited = await Navigator.push<PhotoEditResult?>(
       context,
       MaterialPageRoute(builder: (_) => PhotoEditorScreen(imagePath: saved)),
     );
-    if (caption == null || !mounted) return;
+    if (edited == null || !mounted) return;
     await _sendMedia(
       kind: MessageKind.image,
-      filePath: saved,
-      fileName: saved.split('/').last,
-      caption: caption,
+      filePath: edited.path,
+      fileName: edited.path.split('/').last,
+      caption: edited.caption,
     );
   }
 
-  /// Photo / video gallery panel (v1.1.35): a bottom sheet exactly
-  /// 1/3 of the screen high with the phone's gallery grid (see
-  /// media_gallery_panel.dart). Tapping an item sends it.
+  /// Photo / video gallery panel (v1.1.35, video select v1.4.2): a
+  /// bottom sheet exactly 1/3 of the screen high with the phone's
+  /// gallery grid (see media_gallery_panel.dart). Photos send on
+  /// tap; videos are selected first, then Preview / Send.
   void _showGalleryPanel({required bool video}) {
     showModalBottomSheet<void>(
       context: context,
@@ -1084,8 +1188,12 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// Send one gallery asset picked from the panel above: copy it
   /// into app files (local-first, offline rule), photos go
-  /// through the caption editor like before, videos send at once.
-  Future<void> _sendPickedAsset(AssetEntity entity, {required bool video}) async {
+  /// through the caption + mark editor like before, videos send
+  /// at once (the panel only calls onPick after Preview / Send).
+  Future<void> _sendPickedAsset(
+    AssetEntity entity, {
+    required bool video,
+  }) async {
     final file = await entity.loadFile();
     if (file == null || !mounted) return;
     final path = await _copyToAppFiles(file.path, 'media');
@@ -1098,16 +1206,16 @@ class _ChatScreenState extends State<ChatScreen> {
       );
       return;
     }
-    final caption = await Navigator.push<String?>(
+    final edited = await Navigator.push<PhotoEditResult?>(
       context,
       MaterialPageRoute(builder: (_) => PhotoEditorScreen(imagePath: path)),
     );
-    if (caption == null || !mounted) return;
+    if (edited == null || !mounted) return;
     await _sendMedia(
       kind: MessageKind.image,
-      filePath: path,
-      fileName: file.path.split('/').last,
-      caption: caption,
+      filePath: edited.path,
+      fileName: edited.path.split('/').last,
+      caption: edited.caption,
     );
   }
 
@@ -1245,80 +1353,38 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  void _showMessageMenu(ChatMessage m) {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.emoji_emotions_rounded),
-              title: const Text('React'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _showReact(m);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.forward_rounded),
-              title: const Text('Forward'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _forwardMessage(m);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.reply_rounded),
-              title: const Text('Reply'),
-              onTap: () {
-                Navigator.pop(ctx);
-                setState(() => _replying = m);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.edit_rounded),
-              title: const Text('Edit (within 48 hours)'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _editMessage(m);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_rounded),
-              title: const Text('Unsend for everyone (within 24 hours)'),
-              onTap: () {
-                Navigator.pop(ctx);
-                setState(() => m.text = 'This message was deleted');
-                _persist();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline_rounded),
-              title: const Text('Delete for me'),
-              onTap: () {
-                Navigator.pop(ctx);
-                setState(() => _messages.remove(m));
-                _persist();
-              },
-            ),
-            if (m.isSending)
-              ListTile(
-                leading: const Icon(Icons.cancel_rounded),
-                title: const Text('Cancel sending'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  setState(() => _messages.remove(m));
-                  _persist();
-                },
-              ),
-          ],
-        ),
-      ),
-    );
+  /// Message selection (v1.4.2): long-press (or double-tap) a bubble
+  /// selects it — the composer hides and an emoji row + an action
+  /// bar (Edit / Delete for both / Delete for me) takes its place.
+  /// There is no popup menu any more: React lives in the emoji row,
+  /// Reply is a swipe, Forward is the small icon beside every bubble.
+  void _selectMessage(ChatMessage m) {
+    if (m.deletedBy != null) return;
+    setState(() => _selected = m);
   }
 
+  /// One reaction per message (WhatsApp-style): tapping the same
+  /// emoji again removes it, tapping another swaps it.
+  void _toggleReaction(ChatMessage m, String emoji) {
+    setState(() {
+      if (m.reactions.contains(emoji)) {
+        m.reactions.clear();
+      } else {
+        m.reactions
+          ..clear()
+          ..add(emoji);
+      }
+      _selected = null;
+    });
+    _persist();
+  }
+
+  /// Edit my own text message — NO time limit any more (v1.4.2).
+  /// The new text is also sent to the other phone as an 'edit'
+  /// envelope, so both sides see the edit (1-1 chats; groups and
+  /// Note to self stay local-only, as before).
   void _editMessage(ChatMessage m) {
+    if (!m.isMine || m.kind != MessageKind.text) return;
     final ctrl = TextEditingController(text: m.text);
     showDialog<void>(
       context: context,
@@ -1332,11 +1398,21 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
           FilledButton(
             onPressed: () {
+              final newText = ctrl.text.trim();
+              if (newText.isEmpty) return;
               setState(() {
-                m.text = ctrl.text;
+                m.text = newText;
                 m.edited = true;
+                _selected = null;
               });
               _persist();
+              if (!_isGroup && !_isNote) {
+                _live?.send(
+                  toUsername: widget.chat.username,
+                  text: jsonEncode({'id': m.id, 'text': newText}),
+                  kind: 'edit',
+                );
+              }
               Navigator.pop(ctx);
             },
             child: const Text('Save'),
@@ -1346,41 +1422,37 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  void _showReact(ChatMessage m) {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.all(20),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: ['❤️', '👍', '😂', '😮', '😢', '🙏']
-                .map(
-                  (e) => GestureDetector(
-                    onTap: () {
-                      // Tap again to remove your reaction.
-                      setState(() {
-                        if (m.reactions.contains(e)) {
-                          m.reactions.remove(e);
-                        } else {
-                          m.reactions.add(e);
-                        }
-                      });
-                      _persist();
-                      Navigator.pop(ctx);
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      child: Text(e, style: const TextStyle(fontSize: 32)),
-                    ),
-                  ),
-                )
-                .toList(),
-          ),
-        ),
-      ),
+  /// Delete for both (v1.4.2, replaces "Unsend"): my message becomes
+  /// a tombstone on BOTH phones — "You deleted this message" here,
+  /// "@me deleted this message" there — and the inbox preview shows
+  /// the same line, so it is visible who deleted it. The 'delete'
+  /// envelope rides the normal relay (server stores it for an
+  /// offline peer, no server change needed). Groups: no cross-phone
+  /// delete yet, so the button is hidden there.
+  Future<void> _deleteForBoth(ChatMessage m) async {
+    if (!m.isMine || _isGroup || _isNote) return;
+    final me = AuthService.instance.username ?? '';
+    setState(() {
+      m.text = 'You deleted this message';
+      m.deletedBy = me.isEmpty ? 'You' : me;
+      m.reactions.clear();
+      _selected = null;
+    });
+    _persist();
+    _live?.send(
+      toUsername: widget.chat.username,
+      text: jsonEncode({'id': m.id}),
+      kind: 'delete',
     );
+  }
+
+  /// Delete for me: removes the message from THIS phone only.
+  void _deleteForMe(ChatMessage m) {
+    setState(() {
+      _messages.remove(m);
+      _selected = null;
+    });
+    _persist();
   }
 
   /// Forward this message to another chat. The copy is really sent
@@ -1575,25 +1647,41 @@ class _ChatScreenState extends State<ChatScreen> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  GridView.builder(
-                    shrinkWrap: true,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 4,
-                          crossAxisSpacing: 12,
-                          mainAxisSpacing: 12,
-                        ),
-                    itemCount: pack.stickers.length,
-                    itemBuilder: (context, i) {
-                      final name = pack.stickers[i];
-                      return GestureDetector(
-                        onTap: () {
-                          Navigator.pop(ctx);
-                          _sendSticker(_stickerRef(name));
-                        },
-                        child: Image.asset(_stickerAsset(name)),
-                      );
-                    },
+                  // Fixed height: the old shrinkWrap grid inside a
+                  // bottom sheet could collapse to zero height on
+                  // some phones, so the stickers never showed at
+                  // all. A missing asset now falls back to its name
+                  // instead of a blank cell.
+                  SizedBox(
+                    height: 220,
+                    child: GridView.builder(
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 4,
+                            crossAxisSpacing: 12,
+                            mainAxisSpacing: 12,
+                          ),
+                      itemCount: pack.stickers.length,
+                      itemBuilder: (context, i) {
+                        final name = pack.stickers[i];
+                        return GestureDetector(
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            _sendSticker(_stickerRef(name));
+                          },
+                          child: Image.asset(
+                            _stickerAsset(name),
+                            errorBuilder: (_, __, ___) => Center(
+                              child: Text(
+                                name,
+                                style: const TextStyle(fontSize: 11),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ],
               ),
@@ -1691,23 +1779,17 @@ class _ChatScreenState extends State<ChatScreen> {
     _scrollToBottom();
   }
 
-  /// Attachment sheet (v1.1.35): a GRID of large icon tiles, not
-  /// the old vertical list — 3 columns, each tile a big rounded
-  /// icon with its label underneath. Same six actions, same
-  /// behaviour: Photo opens the 1/3-height gallery grid, Camera
-  /// opens Buraq's in-app camera, Video the 1/3-height video
-  /// grid, Drawing / Document / Sticker as before.
+  /// Attachment sheet (v1.1.35, Camera tile removed v1.4.2): a GRID
+  /// of large icon tiles — 3 columns, each tile a big rounded icon
+  /// with its label underneath. The camera lives ONLY on the
+  /// composer's camera button outside this sheet (two camera icons
+  /// was confusing), so there is no Camera tile here any more.
   void _showAttachments() {
     final tiles = <_AttachmentTile>[
       _AttachmentTile(
         icon: Icons.photo_rounded,
         label: 'Photo',
         onTap: () => _showGalleryPanel(video: false),
-      ),
-      _AttachmentTile(
-        icon: Icons.camera_alt_rounded,
-        label: 'Camera',
-        onTap: _openCamera,
       ),
       _AttachmentTile(
         icon: Icons.videocam_rounded,
@@ -1740,13 +1822,12 @@ class _ChatScreenState extends State<ChatScreen> {
             child: GridView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              gridDelegate:
-                  const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
-                    crossAxisSpacing: 16,
-                    mainAxisSpacing: 16,
-                    childAspectRatio: 1.05,
-                  ),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 16,
+                mainAxisSpacing: 16,
+                childAspectRatio: 1.05,
+              ),
               itemCount: tiles.length,
               itemBuilder: (context, i) {
                 final tile = tiles[i];
@@ -1773,10 +1854,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      Text(
-                        tile.label,
-                        style: const TextStyle(fontSize: 13),
-                      ),
+                      Text(tile.label, style: const TextStyle(fontSize: 13)),
                     ],
                   ),
                 );
@@ -1792,6 +1870,86 @@ class _ChatScreenState extends State<ChatScreen> {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  String _formatDuration(int seconds) {
+    final min = seconds ~/ 60;
+    final sec = seconds % 60;
+    return '$min:${sec.toString().padLeft(2, '0')}';
+  }
+
+  /// True while this message's file is still compressing / uploading
+  /// (v1.4.2): my media with no server media id yet and a live
+  /// uploadProgress value.
+  bool _isUploading(ChatMessage m) =>
+      m.isMine && m.mediaId == null && m.uploadProgress >= -2;
+
+  /// Small dark chip with the file size (and duration for video),
+  /// overlaid on a media bubble corner (v1.4.2).
+  Widget _sizeChip(int bytes, int? durationSec) {
+    final label = durationSec != null && durationSec > 0
+        ? '${_formatSize(bytes)} • ${_formatDuration(durationSec)}'
+        : _formatSize(bytes);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: Colors.black54,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        label,
+        style: const TextStyle(color: Colors.white, fontSize: 11),
+      ),
+    );
+  }
+
+  /// Small circular upload indicator (v1.4.2): a determinate ring
+  /// while uploading, an indeterminate spinner while compressing.
+  Widget _uploadRing(ChatMessage m) {
+    final p = m.uploadProgress;
+    return Container(
+      width: 28,
+      height: 28,
+      alignment: Alignment.center,
+      decoration: const BoxDecoration(
+        color: Colors.black54,
+        shape: BoxShape.circle,
+      ),
+      child: SizedBox(
+        width: 20,
+        height: 20,
+        child: CircularProgressIndicator(
+          strokeWidth: 2,
+          value: p >= 0 ? p : null,
+          color: Colors.white,
+        ),
+      ),
+    );
+  }
+
+  /// Upload status row for voice / document bubbles (v1.4.2):
+  /// ring + "Uploading 45%" / "Compressing…" text.
+  Widget _uploadStatusRow(ChatMessage m, Color fg) {
+    final p = m.uploadProgress;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            value: p >= 0 ? p : null,
+            color: fg,
+          ),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          p >= 0 ? 'Uploading ${(p * 100).toInt()}%' : 'Compressing…',
+          style: TextStyle(fontSize: 11, color: fg.withOpacity(0.8)),
+        ),
+      ],
+    );
   }
 
   @override
@@ -1821,7 +1979,17 @@ class _ChatScreenState extends State<ChatScreen> {
         leadingWidth: narrow ? 88 : 96,
         leading: Row(
           children: [
-            const BackButton(),
+            BackButton(
+              // Back first clears a message selection (v1.4.2),
+              // then leaves the chat.
+              onPressed: () {
+                if (_selected != null) {
+                  setState(() => _selected = null);
+                } else {
+                  Navigator.maybePop(context);
+                }
+              },
+            ),
             if (_isGroup)
               CircleAvatar(
                 radius: narrow ? 16 : 18,
@@ -1886,6 +2054,33 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         ),
         actions: [
+          // Disappearing-messages badge (v1.4.2): the old full-width
+          // banner under the AppBar is gone — the timer now lives
+          // here as a small circle: 1D / 1h / 1min / 30s.
+          if (_disappearingSecs > 0)
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: Tooltip(
+                message: 'Disappearing messages: $_disappearingLabel',
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: scheme.primaryContainer,
+                  ),
+                  child: Text(
+                    _disappearingShort,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onPrimaryContainer,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           // Audio call sits next to video call, always visible.
           IconButton(
             icon: const Icon(Icons.call_rounded),
@@ -1905,7 +2100,9 @@ class _ChatScreenState extends State<ChatScreen> {
       body: Column(
         children: [
           // No warning banner here any more — the user asked for no
-          // extra text at the top of every chat.
+          // extra text at the top of every chat. Upload progress
+          // lives on the sending bubble now (v1.4.2), and the
+          // disappearing timer is a circle in the AppBar.
           // Friend-request banners (animated in/out).
           AnimatedSize(
             duration: const Duration(milliseconds: 250),
@@ -1949,11 +2146,21 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                           FilledButton(
                             onPressed: _acceptRequest,
+                            style: FilledButton.styleFrom(
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                            ),
                             child: const Text('Accept'),
                           ),
                           const SizedBox(width: 8),
                           OutlinedButton(
                             onPressed: _declineRequest,
+                            style: OutlinedButton.styleFrom(
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                            ),
                             child: const Text('Decline'),
                           ),
                         ],
@@ -1962,27 +2169,6 @@ class _ChatScreenState extends State<ChatScreen> {
                   : const SizedBox.shrink(),
             ),
           ),
-          if (_uploadingMedia) const LinearProgressIndicator(),
-          if (_disappearingSecs > 0)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
-              color: scheme.primaryContainer,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.timer_rounded, size: 14),
-                  const SizedBox(width: 4),
-                  Flexible(
-                    child: Text(
-                      'Disappearing: $_disappearingLabel',
-                      style: const TextStyle(fontSize: 12),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-            ),
           Expanded(
             child: Center(
               child: ConstrainedBox(
@@ -2051,157 +2237,282 @@ class _ChatScreenState extends State<ChatScreen> {
                 ],
               ),
             ),
-          // Signal-style composer, compact height: one dark pill with
-          // the text field + camera + mic inside, and a blue circle
-          // button on the right — + when empty, send when typing.
-          // (Long-press the send button to schedule a message.)
-          SafeArea(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 800),
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    narrowInput ? 4 : 8,
-                    2,
-                    narrowInput ? 4 : 8,
-                    6,
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Expanded(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color:
-                                Theme.of(context).brightness == Brightness.dark
-                                ? const Color(0xFF262626)
-                                : Theme.of(
-                                    context,
-                                  ).colorScheme.surfaceContainerHigh,
-                            borderRadius: BorderRadius.circular(24),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              // While a voice recording runs, the
-                              // Message field and the camera hide and
-                              // the recording panel takes the FULL
-                              // width (WhatsApp-style) — that is what
-                              // fixes the old 14 px overflow, where
-                              // the field + camera + panel + green
-                              // send + blue + button all fought for
-                              // the same row.
-                              if (!_voiceRecording)
-                                Expanded(
-                                  child: TextField(
-                                    controller: _input,
-                                    minLines: 1,
-                                    maxLines: 4,
-                                    textCapitalization:
-                                        TextCapitalization.sentences,
-                                    decoration: const InputDecoration(
-                                      hintText: 'Message',
-                                      border: InputBorder.none,
-                                      isDense: true,
-                                      contentPadding: EdgeInsets.symmetric(
-                                        horizontal: 16,
-                                        vertical: 10,
+          // Message selected (v1.4.2): the composer hides and the
+          // selection bar takes its place — an emoji row on top,
+          // then Edit / Delete for both / Delete for me below it.
+          if (_selected != null)
+            _selectionBar(scheme)
+          else
+            // Signal-style composer, compact height: one dark pill with
+            // the text field + camera + mic inside, and a blue circle
+            // button on the right — + when empty, send when typing.
+            // (Long-press the send button to schedule a message.)
+            SafeArea(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 800),
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      narrowInput ? 4 : 8,
+                      2,
+                      narrowInput ? 4 : 8,
+                      6,
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Expanded(
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color:
+                                  Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? const Color(0xFF262626)
+                                  : Theme.of(
+                                      context,
+                                    ).colorScheme.surfaceContainerHigh,
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                // While a voice recording runs, the
+                                // Message field and the camera hide and
+                                // the recording panel takes the FULL
+                                // width (WhatsApp-style) — that is what
+                                // fixes the old 14 px overflow, where
+                                // the field + camera + panel + green
+                                // send + blue + button all fought for
+                                // the same row.
+                                if (!_voiceRecording)
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _input,
+                                      minLines: 1,
+                                      maxLines: 4,
+                                      textCapitalization:
+                                          TextCapitalization.sentences,
+                                      decoration: const InputDecoration(
+                                        hintText: 'Message',
+                                        border: InputBorder.none,
+                                        isDense: true,
+                                        contentPadding: EdgeInsets.symmetric(
+                                          horizontal: 16,
+                                          vertical: 10,
+                                        ),
                                       ),
+                                      onChanged: (_) => _onTyping(),
+                                      onSubmitted: (_) => _send(),
                                     ),
-                                    onChanged: (_) => _onTyping(),
-                                    onSubmitted: (_) => _send(),
                                   ),
-                                ),
-                              if (!_voiceRecording) ...[
-                                IconButton(
-                                  icon: const Icon(
-                                    Icons.image_outlined,
-                                    size: 22,
+                                if (!_voiceRecording) ...[
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.image_outlined,
+                                      size: 22,
+                                    ),
+                                    tooltip: 'Send a photo',
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 40,
+                                      minHeight: 40,
+                                    ),
+                                    onPressed: () =>
+                                        _showGalleryPanel(video: false),
                                   ),
-                                  tooltip: 'Send a photo',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 40,
-                                    minHeight: 40,
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.camera_alt_outlined,
+                                      size: 22,
+                                    ),
+                                    tooltip: 'Take a photo',
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 40,
+                                      minHeight: 40,
+                                    ),
+                                    onPressed: _openCamera,
                                   ),
-                                  onPressed: () =>
-                                      _showGalleryPanel(video: false),
-                                ),
-                                IconButton(
-                                  icon: const Icon(
-                                    Icons.camera_alt_outlined,
-                                    size: 22,
-                                  ),
-                                  tooltip: 'Take a photo',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 40,
-                                    minHeight: 40,
-                                  ),
-                                  onPressed: _openCamera,
+                                ],
+                                VoiceRecorderBar(
+                                  onSendVoice:
+                                      (path, secs, viewOnce, waveform) =>
+                                          _sendVoice(
+                                            path,
+                                            secs,
+                                            viewOnce: viewOnce,
+                                            waveform: waveform,
+                                          ),
+                                  onRecordingChanged: (recording) {
+                                    if (_voiceRecording != recording) {
+                                      setState(
+                                        () => _voiceRecording = recording,
+                                      );
+                                    }
+                                  },
                                 ),
                               ],
-                              VoiceRecorderBar(
-                                onSendVoice: (path, secs, viewOnce, waveform) =>
-                                    _sendVoice(
-                                      path,
-                                      secs,
-                                      viewOnce: viewOnce,
-                                      waveform: waveform,
-                                    ),
-                                onRecordingChanged: (recording) {
-                                  if (_voiceRecording != recording) {
-                                    setState(() => _voiceRecording = recording);
-                                  }
-                                },
-                              ),
-                            ],
+                            ),
                           ),
                         ),
-                      ),
-                      // The + / send button hides while recording —
-                      // the green send circle inside the panel is the
-                      // only send button then.
-                      if (!_voiceRecording) ...[
-                        const SizedBox(width: 8),
-                        GestureDetector(
-                          onLongPress: _hasText ? _pickSchedule : null,
-                          child: Material(
-                            color: Theme.of(context).colorScheme.primary,
-                            shape: const CircleBorder(),
-                            clipBehavior: Clip.antiAlias,
-                            child: InkWell(
-                              onTap: _hasText
-                                  ? () => _send()
-                                  : _showAttachments,
-                              child: SizedBox(
-                                width: 44,
-                                height: 44,
-                                child: AnimatedSwitcher(
-                                  duration: const Duration(milliseconds: 200),
-                                  child: Icon(
-                                    _hasText
-                                        ? Icons.send_rounded
-                                        : Icons.add_rounded,
-                                    key: ValueKey(_hasText),
-                                    color: Theme.of(
-                                      context,
-                                    ).colorScheme.onPrimary,
-                                    size: 24,
+                        // The + / send button hides while recording —
+                        // the green send circle inside the panel is the
+                        // only send button then.
+                        if (!_voiceRecording) ...[
+                          const SizedBox(width: 8),
+                          GestureDetector(
+                            onLongPress: _hasText ? _pickSchedule : null,
+                            child: Material(
+                              color: Theme.of(context).colorScheme.primary,
+                              shape: const CircleBorder(),
+                              clipBehavior: Clip.antiAlias,
+                              child: InkWell(
+                                onTap: _hasText
+                                    ? () => _send()
+                                    : _showAttachments,
+                                child: SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: AnimatedSwitcher(
+                                    duration: const Duration(milliseconds: 200),
+                                    child: Icon(
+                                      _hasText
+                                          ? Icons.send_rounded
+                                          : Icons.add_rounded,
+                                      key: ValueKey(_hasText),
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onPrimary,
+                                      size: 24,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
         ],
+      ),
+    );
+  }
+
+  /// Selection bar (v1.4.2): replaces the composer while a message
+  /// is selected. Top: the emoji row — tap one and it reacts on the
+  /// message at once. Bottom: Edit (my text only) | Delete for both
+  /// (my messages, 1-1 only) | Delete for me | close.
+  Widget _selectionBar(ColorScheme scheme) {
+    final m = _selected!;
+    final canEdit = m.isMine && m.kind == MessageKind.text;
+    final canDeleteBoth = m.isMine && !_isGroup && !_isNote;
+    const emojis = ['❤️', '👍', '😂', '😮', '😢', '🙏', '😍', '🔥'];
+    return SafeArea(
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 800),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      for (final e in emojis)
+                        GestureDetector(
+                          onTap: () => _toggleReaction(m, e),
+                          child: AnimatedScale(
+                            scale: m.reactions.contains(e) ? 1.25 : 1.0,
+                            duration: const Duration(milliseconds: 150),
+                            child: Text(
+                              e,
+                              style: const TextStyle(fontSize: 28),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    if (canEdit)
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: FilledButton.tonalIcon(
+                            onPressed: () => _editMessage(m),
+                            icon: const Icon(Icons.edit_rounded, size: 18),
+                            label: const Text(
+                              'Edit',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (canDeleteBoth)
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          child: FilledButton.tonalIcon(
+                            onPressed: () => _deleteForBoth(m),
+                            icon: const Icon(
+                              Icons.delete_forever_rounded,
+                              size: 18,
+                            ),
+                            label: const Text(
+                              'Delete for both',
+                              style: TextStyle(fontSize: 12),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                      ),
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: FilledButton.tonalIcon(
+                          onPressed: () => _deleteForMe(m),
+                          icon: const Icon(
+                            Icons.delete_outline_rounded,
+                            size: 18,
+                          ),
+                          label: const Text(
+                            'Delete for me',
+                            style: TextStyle(fontSize: 12),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded),
+                      tooltip: 'Close',
+                      onPressed: () => setState(() => _selected = null),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -2274,6 +2585,57 @@ class _ChatScreenState extends State<ChatScreen> {
     final fg = m.isMine
         ? Theme.of(context).colorScheme.onPrimary
         : Theme.of(context).colorScheme.onSurface;
+    // Delete-for-both tombstone (v1.4.2): grey italic line saying
+    // who deleted it — no media, no forward icon, no selection.
+    if (m.deletedBy != null) {
+      return Column(
+        crossAxisAlignment: m.isMine
+            ? CrossAxisAlignment.end
+            : CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Align(
+            alignment: align,
+            child: Container(
+              constraints: BoxConstraints(
+                maxWidth: Responsive.bubbleMaxWidth(context),
+              ),
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: m.isMine
+                    ? bubbleMine.withValues(alpha: 0.35)
+                    : Theme.of(context).brightness == Brightness.dark
+                    ? const Color(0xFF262626)
+                    : Theme.of(context).colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.block_rounded,
+                    size: 16,
+                    color: fg.withOpacity(0.6),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      m.text,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontStyle: FontStyle.italic,
+                        color: fg.withOpacity(0.6),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     final hasLocalFile = m.filePath != null && File(m.filePath!).existsSync();
     final showTimestamp = _expandedTimestamps.contains(m.id);
     return Column(
@@ -2282,291 +2644,394 @@ class _ChatScreenState extends State<ChatScreen> {
           : CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Align(
-          alignment: align,
-          child: GestureDetector(
-            // Tap toggles the full timestamp under the bubble
-            // (hidden by default); long-press = menu, double-tap =
-            // react — those are untouched. EXCEPT: a pending media
-            // message I sent never left the phone, so tapping it
-            // retries the send instead of showing the timestamp.
-            onTap: () {
-              if (m.isMine &&
-                  !_isGroup &&
-                  m.status == MessageStatus.pending &&
-                  m.mediaId == null &&
-                  m.filePath != null &&
-                  (m.kind == MessageKind.image ||
-                      m.kind == MessageKind.video ||
-                      m.kind == MessageKind.voice ||
-                      m.kind == MessageKind.document ||
-                      m.kind == MessageKind.drawing)) {
-                unawaited(_retryMediaSend(m));
-                return;
-              }
-              setState(() {
-                if (showTimestamp) {
-                  _expandedTimestamps.remove(m.id);
-                } else {
-                  _expandedTimestamps.add(m.id);
-                }
-              });
-            },
-            onLongPress: () => _showMessageMenu(m),
-            onDoubleTap: () => _showReact(m),
-            child: Container(
-              constraints: BoxConstraints(
-                maxWidth: Responsive.bubbleMaxWidth(context),
-              ),
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: bg,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (m.replyTo != null)
-                    Text(
-                      '↩ ${m.replyTo!}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: fg.withOpacity(0.75),
+        // Swipe right to reply (v1.4.2): the bubble slides and the
+        // reply bar opens; the gesture never dismisses anything.
+        // The small forward icon beside every bubble replaces the
+        // old menu's Forward row.
+        Dismissible(
+          key: ValueKey('msg-${m.id}'),
+          direction: DismissDirection.startToEnd,
+          confirmDismiss: (_) async {
+            setState(() => _replying = m);
+            return false;
+          },
+          background: Container(
+            alignment: Alignment.centerLeft,
+            padding: const EdgeInsets.only(left: 20),
+            child: Icon(
+              Icons.reply_rounded,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+          ),
+          child: Align(
+            alignment: align,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                if (m.isMine) _forwardIcon(m),
+                Flexible(
+                  child: GestureDetector(
+                    // Tap toggles the full timestamp under the bubble
+                    // (hidden by default); long-press / double-tap =
+                    // select (emoji row + action bar). While a message
+                    // is selected, tapping another bubble selects it.
+                    // EXCEPT: a pending media message I sent never
+                    // left the phone, so tapping it retries the send
+                    // instead of showing the timestamp.
+                    onTap: () {
+                      if (_selected != null) {
+                        _selectMessage(m);
+                        return;
+                      }
+                      if (m.isMine &&
+                          !_isGroup &&
+                          m.status == MessageStatus.pending &&
+                          m.mediaId == null &&
+                          m.filePath != null &&
+                          (m.kind == MessageKind.image ||
+                              m.kind == MessageKind.video ||
+                              m.kind == MessageKind.voice ||
+                              m.kind == MessageKind.document ||
+                              m.kind == MessageKind.drawing)) {
+                        unawaited(_retryMediaSend(m));
+                        return;
+                      }
+                      setState(() {
+                        if (showTimestamp) {
+                          _expandedTimestamps.remove(m.id);
+                        } else {
+                          _expandedTimestamps.add(m.id);
+                        }
+                      });
+                    },
+                    onLongPress: () => _selectMessage(m),
+                    onDoubleTap: () => _selectMessage(m),
+                    child: Container(
+                      constraints: BoxConstraints(
+                        maxWidth: Responsive.bubbleMaxWidth(context),
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  if (m.isScheduled)
-                    Chip(
-                      label: Text(
-                        'Scheduled · ${m.scheduledFor != null ? TimeFormat.clockLabel(m.scheduledFor!) : ''}',
-                        style: const TextStyle(fontSize: 11),
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
                       ),
-                      padding: EdgeInsets.zero,
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  // --- real media preview ---
-                  if (m.kind == MessageKind.image ||
-                      m.kind == MessageKind.drawing)
-                    hasLocalFile
-                        ? GestureDetector(
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) => MediaViewerScreen(
-                                  message: m,
-                                  onForward: () => _forwardMessage(m),
-                                ),
+                      decoration: BoxDecoration(
+                        color: bg,
+                        borderRadius: BorderRadius.circular(16),
+                        // Selected message (v1.4.2): a primary ring so the
+                        // emoji row + action bar clearly belong to it.
+                        border: _selected == m
+                            ? Border.all(
+                                color: Theme.of(context).colorScheme.primary,
+                                width: 2,
+                              )
+                            : null,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (m.replyTo != null)
+                            Text(
+                              '↩ ${m.replyTo!}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: fg.withOpacity(0.75),
                               ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(8),
-                              child: Image.file(
-                                File(m.filePath!),
-                                height: Responsive.bubbleMediaHeight(context),
-                                width: Responsive.bubbleMediaWidth(context),
-                                fit: BoxFit.cover,
+                          if (m.isScheduled)
+                            Chip(
+                              label: Text(
+                                'Scheduled · ${m.scheduledFor != null ? TimeFormat.clockLabel(m.scheduledFor!) : ''}',
+                                style: const TextStyle(fontSize: 11),
                               ),
+                              padding: EdgeInsets.zero,
+                              visualDensity: VisualDensity.compact,
                             ),
-                          )
-                        : m.mediaId != null
-                        ? _downloadButton(m)
-                        : const Icon(Icons.broken_image_rounded),
-                  if (m.kind == MessageKind.video)
-                    hasLocalFile
-                        ? GestureDetector(
-                            // Tap the video bubble to open it full
-                            // screen (pause button + Save / Forward
-                            // in the 3-dot menu there).
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) => MediaViewerScreen(
-                                  message: m,
-                                  onForward: () => _forwardMessage(m),
-                                ),
-                              ),
-                            ),
-                            child: _VideoBubble(path: m.filePath!),
-                          )
-                        : m.mediaId != null
-                        ? _downloadButton(m)
-                        : const Icon(Icons.broken_image_rounded),
-                  if (m.kind == MessageKind.voice)
-                    hasLocalFile || m.filePath == null && m.mediaId == null
-                        ? VoiceBubble(
-                            durationSec: m.durationSec,
-                            isMine: m.isMine,
-                            filePath: m.filePath,
-                            viewOnce: m.viewOnce,
-                            viewOnceOpened: m.viewOnceOpened,
-                            waveform: m.waveform,
-                            // Sender avatar on the left, WhatsApp-style.
-                            avatarName: m.isMine
-                                ? (AuthService.instance.username ?? '')
-                                : widget.chat.name,
-                            avatarColor: m.isMine
-                                ? Theme.of(context).colorScheme.primary
-                                : widget.chat.avatarColor,
-                            avatarUrl: ApiClient().avatarUrl(
-                              m.isMine
-                                  ? (AuthService.instance.username ?? '')
-                                  : widget.chat.username,
-                            ),
-                            // Received view-once voices: one full
-                            // play uses them up (file deleted).
-                            onViewOnceOpened: !m.isMine && m.viewOnce
-                                ? () => _markViewOnceOpened(m)
-                                : null,
-                          )
-                        : _downloadButton(m),
-                  if (m.kind == MessageKind.document)
-                    hasLocalFile
-                        ? Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.insert_drive_file_rounded,
-                                size: 32,
-                              ),
-                              const SizedBox(width: 8),
-                              Flexible(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      m.fileName ?? 'Document',
-                                      style: TextStyle(
-                                        color: fg,
-                                        fontWeight: FontWeight.w600,
+                          // --- real media preview ---
+                          if (m.kind == MessageKind.image ||
+                              m.kind == MessageKind.drawing)
+                            hasLocalFile
+                                ? GestureDetector(
+                                    onTap: () => Navigator.push(
+                                      context,
+                                      MaterialPageRoute(
+                                        builder: (_) => MediaViewerScreen(
+                                          message: m,
+                                          onForward: () => _forwardMessage(m),
+                                        ),
                                       ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
                                     ),
-                                    Text(
-                                      _formatSize(m.fileSizeBytes),
+                                    child: Stack(
+                                      children: [
+                                        ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                            8,
+                                          ),
+                                          child: Image.file(
+                                            File(m.filePath!),
+                                            height:
+                                                Responsive.bubbleMediaHeight(
+                                                  context,
+                                                ),
+                                            width: Responsive.bubbleMediaWidth(
+                                              context,
+                                            ),
+                                            fit: BoxFit.cover,
+                                          ),
+                                        ),
+                                        // Size chip, bottom-left (v1.4.2).
+                                        if (m.fileSizeBytes > 0)
+                                          Positioned(
+                                            left: 6,
+                                            bottom: 6,
+                                            child: _sizeChip(
+                                              m.fileSizeBytes,
+                                              null,
+                                            ),
+                                          ),
+                                        // Upload ring, bottom-right corner.
+                                        if (_isUploading(m))
+                                          Positioned(
+                                            right: 6,
+                                            bottom: 6,
+                                            child: _uploadRing(m),
+                                          ),
+                                      ],
+                                    ),
+                                  )
+                                : m.mediaId != null
+                                ? _downloadButton(m)
+                                : const Icon(Icons.broken_image_rounded),
+                          if (m.kind == MessageKind.video)
+                            hasLocalFile
+                                ? GestureDetector(
+                                    // Tap the video bubble to open it full
+                                    // screen (pause button + Save / Forward
+                                    // in the 3-dot menu there).
+                                    onTap: () => Navigator.push(
+                                      context,
+                                      MaterialPageRoute(
+                                        builder: (_) => MediaViewerScreen(
+                                          message: m,
+                                          onForward: () => _forwardMessage(m),
+                                        ),
+                                      ),
+                                    ),
+                                    child: _VideoBubble(
+                                      path: m.filePath!,
+                                      sizeBytes: m.fileSizeBytes,
+                                      durationSec: m.durationSec,
+                                      uploadProgress: m.uploadProgress,
+                                      showUploadRing: _isUploading(m),
+                                    ),
+                                  )
+                                : m.mediaId != null
+                                ? _downloadButton(m)
+                                : const Icon(Icons.broken_image_rounded),
+                          // Upload status for voice / document (v1.4.2): image
+                          // and video carry the ring on the media corner.
+                          if (_isUploading(m) &&
+                              (m.kind == MessageKind.voice ||
+                                  m.kind == MessageKind.document))
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: _uploadStatusRow(m, fg),
+                            ),
+                          if (m.kind == MessageKind.voice)
+                            hasLocalFile ||
+                                    m.filePath == null && m.mediaId == null
+                                ? VoiceBubble(
+                                    durationSec: m.durationSec,
+                                    isMine: m.isMine,
+                                    filePath: m.filePath,
+                                    viewOnce: m.viewOnce,
+                                    viewOnceOpened: m.viewOnceOpened,
+                                    waveform: m.waveform,
+                                    sizeBytes: m.fileSizeBytes,
+                                    // Sender avatar on the left, WhatsApp-style.
+                                    avatarName: m.isMine
+                                        ? (AuthService.instance.username ?? '')
+                                        : widget.chat.name,
+                                    avatarColor: m.isMine
+                                        ? Theme.of(context).colorScheme.primary
+                                        : widget.chat.avatarColor,
+                                    avatarUrl: ApiClient().avatarUrl(
+                                      m.isMine
+                                          ? (AuthService.instance.username ??
+                                                '')
+                                          : widget.chat.username,
+                                    ),
+                                    // Received view-once voices: one full
+                                    // play uses them up (file deleted).
+                                    onViewOnceOpened: !m.isMine && m.viewOnce
+                                        ? () => _markViewOnceOpened(m)
+                                        : null,
+                                  )
+                                : _downloadButton(m),
+                          if (m.kind == MessageKind.document)
+                            hasLocalFile
+                                ? Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.insert_drive_file_rounded,
+                                        size: 32,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Flexible(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              m.fileName ?? 'Document',
+                                              style: TextStyle(
+                                                color: fg,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                            Text(
+                                              _formatSize(m.fileSizeBytes),
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: fg.withOpacity(0.7),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  )
+                                : m.mediaId != null
+                                ? _downloadButton(m)
+                                : const Icon(Icons.insert_drive_file_rounded),
+                          // Caption / text under the media (or the message itself).
+                          // Emoji: verified rendering — the bubble sizes to its
+                          // content (no fixed height, no clipping/overlap); the
+                          // text runs at 15px so emoji glyphs sit on the same
+                          // baseline as the words instead of overflowing them.
+                          // Stickers (v1.1.35): a sticker ref renders as the
+                          // bundled PNG image, larger than an emoji, on the
+                          // transparent background (no bubble). Old emoji
+                          // stickers (plain glyphs) still render as big text.
+                          if (m.text.isNotEmpty && m.kind != MessageKind.voice)
+                            if (m.kind == MessageKind.sticker &&
+                                _stickerNameFromRef(m.text) != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 2),
+                                child: Image.asset(
+                                  _stickerAsset(_stickerNameFromRef(m.text)!),
+                                  width: 140,
+                                  height: 140,
+                                  errorBuilder: (_, __, ___) => Text(
+                                    _stickerNameFromRef(m.text)!,
+                                    style: const TextStyle(fontSize: 56),
+                                  ),
+                                ),
+                              )
+                            else
+                              Padding(
+                                padding: EdgeInsets.only(
+                                  top: (m.kind == MessageKind.text) ? 0 : 6,
+                                ),
+                                child: Text(
+                                  m.text,
+                                  style: TextStyle(
+                                    color: fg,
+                                    fontSize: m.kind == MessageKind.sticker
+                                        ? 56
+                                        : 15,
+                                  ),
+                                ),
+                              ),
+                          // Voice bubbles show the WhatsApp footer: clock
+                          // time + tick at the bottom-RIGHT, inside the
+                          // bubble. Other bubbles keep the old footer (tick
+                          // only, time hidden until tapped).
+                          if (m.kind == MessageKind.voice)
+                            Row(
+                              mainAxisSize: MainAxisSize.max,
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                Text(
+                                  TimeFormat.clockLabel(m.time),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: fg.withOpacity(0.7),
+                                  ),
+                                ),
+                                if (m.isMine) ...[
+                                  const SizedBox(width: 4),
+                                  _tickIcon(m, fg),
+                                ],
+                              ],
+                            )
+                          else
+                            // Ticks are REAL only (see MessageStatus): pending =
+                            // clock, sent = single tick (server ack), delivered =
+                            // double tick, read = double tick in blue. The clock
+                            // time itself is hidden until the bubble is tapped.
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (m.edited)
+                                  Text(
+                                    'Edited',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: fg.withOpacity(0.7),
+                                    ),
+                                  ),
+                                if (m.isMine) ...[
+                                  const SizedBox(width: 4),
+                                  _tickIcon(m, fg),
+                                ],
+                              ],
+                            ),
+                          // Full timestamp, shown only after a tap, with a
+                          // subtle expand animation. Tap again to hide.
+                          AnimatedSize(
+                            duration: const Duration(milliseconds: 200),
+                            alignment: Alignment.topCenter,
+                            child: showTimestamp
+                                ? Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Text(
+                                      _fullTimestamp(m.time),
                                       style: TextStyle(
                                         fontSize: 11,
                                         color: fg.withOpacity(0.7),
                                       ),
                                     ),
-                                  ],
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                          if (m.reactions.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              // Reactions at 20px with line height so multi-emoji
+                              // rows never overlap the bubble text above them.
+                              child: Text(
+                                m.reactions.join(' '),
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  height: 1.2,
                                 ),
                               ),
-                            ],
-                          )
-                        : m.mediaId != null
-                        ? _downloadButton(m)
-                        : const Icon(Icons.insert_drive_file_rounded),
-                  // Caption / text under the media (or the message itself).
-                  // Emoji: verified rendering — the bubble sizes to its
-                  // content (no fixed height, no clipping/overlap); the
-                  // text runs at 15px so emoji glyphs sit on the same
-                  // baseline as the words instead of overflowing them.
-                  // Stickers (v1.1.35): a sticker ref renders as the
-                  // bundled PNG image, larger than an emoji, on the
-                  // transparent background (no bubble). Old emoji
-                  // stickers (plain glyphs) still render as big text.
-                  if (m.text.isNotEmpty && m.kind != MessageKind.voice)
-                    if (m.kind == MessageKind.sticker &&
-                        _stickerNameFromRef(m.text) != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Image.asset(
-                          _stickerAsset(_stickerNameFromRef(m.text)!),
-                          width: 140,
-                          height: 140,
-                        ),
-                      )
-                    else
-                      Padding(
-                        padding: EdgeInsets.only(
-                          top: (m.kind == MessageKind.text) ? 0 : 6,
-                        ),
-                        child: Text(
-                          m.text,
-                          style: TextStyle(
-                            color: fg,
-                            fontSize: m.kind == MessageKind.sticker ? 56 : 15,
-                          ),
-                        ),
+                            ),
+                        ],
                       ),
-                  // Voice bubbles show the WhatsApp footer: clock
-                  // time + tick at the bottom-RIGHT, inside the
-                  // bubble. Other bubbles keep the old footer (tick
-                  // only, time hidden until tapped).
-                  if (m.kind == MessageKind.voice)
-                    Row(
-                      mainAxisSize: MainAxisSize.max,
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        Text(
-                          TimeFormat.clockLabel(m.time),
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: fg.withOpacity(0.7),
-                          ),
-                        ),
-                        if (m.isMine) ...[
-                          const SizedBox(width: 4),
-                          _tickIcon(m, fg),
-                        ],
-                      ],
-                    )
-                  else
-                    // Ticks are REAL only (see MessageStatus): pending =
-                    // clock, sent = single tick (server ack), delivered =
-                    // double tick, read = double tick in blue. The clock
-                    // time itself is hidden until the bubble is tapped.
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (m.edited)
-                          Text(
-                            'Edited',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: fg.withOpacity(0.7),
-                            ),
-                          ),
-                        if (m.isMine) ...[
-                          const SizedBox(width: 4),
-                          _tickIcon(m, fg),
-                        ],
-                      ],
                     ),
-                  // Full timestamp, shown only after a tap, with a
-                  // subtle expand animation. Tap again to hide.
-                  AnimatedSize(
-                    duration: const Duration(milliseconds: 200),
-                    alignment: Alignment.topCenter,
-                    child: showTimestamp
-                        ? Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Text(
-                              _fullTimestamp(m.time),
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: fg.withOpacity(0.7),
-                              ),
-                            ),
-                          )
-                        : const SizedBox.shrink(),
                   ),
-                  if (m.reactions.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      // Reactions at 20px with line height so multi-emoji
-                      // rows never overlap the bubble text above them.
-                      child: Text(
-                        m.reactions.join(' '),
-                        style: const TextStyle(fontSize: 20, height: 1.2),
-                      ),
-                    ),
-                ],
-              ),
+                ),
+                if (!m.isMine) _forwardIcon(m),
+              ],
             ),
           ),
         ),
@@ -2579,6 +3044,25 @@ class _ChatScreenState extends State<ChatScreen> {
             child: _readAvatars(m),
           ),
       ],
+    );
+  }
+
+  /// Small forward icon beside every bubble (v1.4.2) — the menu's
+  /// Forward row is gone, so this is how a message is forwarded.
+  Widget _forwardIcon(ChatMessage m) {
+    return IconButton(
+      icon: Icon(
+        Icons.forward_rounded,
+        size: 20,
+        color: Theme.of(
+          context,
+        ).colorScheme.onSurfaceVariant.withValues(alpha: 0.6),
+      ),
+      tooltip: 'Forward',
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+      splashRadius: 16,
+      onPressed: () => _forwardMessage(m),
     );
   }
 
@@ -2660,10 +3144,24 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 }
 
-/// Inline video preview + play/pause (real file, video_player).
+/// Inline video preview (real file, video_player). It shows the
+/// first frame only — tapping plays nothing inline any more
+/// (v1.4.2): the outer bubble tap opens the full-screen viewer,
+/// and the old inner tap-to-play used to swallow that tap. A corner
+/// chip shows size + duration, and an upload ring while sending.
 class _VideoBubble extends StatefulWidget {
-  const _VideoBubble({required this.path});
+  const _VideoBubble({
+    required this.path,
+    this.sizeBytes = 0,
+    this.durationSec = 0,
+    this.uploadProgress = -1,
+    this.showUploadRing = false,
+  });
   final String path;
+  final int sizeBytes;
+  final int durationSec;
+  final double uploadProgress;
+  final bool showUploadRing;
 
   @override
   State<_VideoBubble> createState() => _VideoBubbleState();
@@ -2692,6 +3190,18 @@ class _VideoBubbleState extends State<_VideoBubble> {
     super.dispose();
   }
 
+  String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  String _formatDuration(int seconds) {
+    final min = seconds ~/ 60;
+    final sec = seconds % 60;
+    return '$min:${sec.toString().padLeft(2, '0')}';
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!_ready || _controller == null) {
@@ -2703,39 +3213,76 @@ class _VideoBubbleState extends State<_VideoBubble> {
       );
     }
     final c = _controller!;
-    return GestureDetector(
-      onTap: () {
-        if (c.value.isPlaying) {
-          c.pause();
-        } else {
-          c.play();
-        }
-        setState(() {});
-      },
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: AspectRatio(
-              aspectRatio: c.value.aspectRatio,
-              child: VideoPlayer(c),
+    final chipLabel = [
+      if (widget.sizeBytes > 0) _formatSize(widget.sizeBytes),
+      if (widget.durationSec > 0)
+        _formatDuration(widget.durationSec)
+      else if (c.value.duration.inSeconds > 0)
+        _formatDuration(c.value.duration.inSeconds),
+    ].join(' • ');
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: AspectRatio(
+            aspectRatio: c.value.aspectRatio,
+            child: VideoPlayer(c),
+          ),
+        ),
+        Container(
+          decoration: const BoxDecoration(
+            color: Colors.black45,
+            shape: BoxShape.circle,
+          ),
+          child: const Icon(
+            Icons.play_arrow_rounded,
+            size: 40,
+            color: Colors.white,
+          ),
+        ),
+        if (chipLabel.isNotEmpty)
+          Positioned(
+            left: 6,
+            bottom: 6,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                chipLabel,
+                style: const TextStyle(color: Colors.white, fontSize: 11),
+              ),
             ),
           ),
-          if (!c.value.isPlaying)
-            Container(
-              decoration: BoxDecoration(
-                color: Colors.black45,
+        if (widget.showUploadRing)
+          Positioned(
+            right: 6,
+            bottom: 6,
+            child: Container(
+              width: 28,
+              height: 28,
+              alignment: Alignment.center,
+              decoration: const BoxDecoration(
+                color: Colors.black54,
                 shape: BoxShape.circle,
               ),
-              child: const Icon(
-                Icons.play_arrow_rounded,
-                size: 40,
-                color: Colors.white,
+              child: SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  value: widget.uploadProgress >= 0
+                      ? widget.uploadProgress
+                      : null,
+                  color: Colors.white,
+                ),
               ),
             ),
-        ],
-      ),
+          ),
+      ],
     );
   }
 }

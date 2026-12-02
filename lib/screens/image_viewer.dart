@@ -33,6 +33,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _showPauseIcon = false;
   int _lastSecond = -1;
   bool _lastPlaying = false;
+  double _speed = 1.0;
 
   bool get _isVideo => widget.message.kind == MessageKind.video;
 
@@ -98,15 +99,15 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         await Gal.putImage(path);
       }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Saved to gallery.')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Saved to gallery.')));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not save: $e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save: $e')));
       }
     }
   }
@@ -119,12 +120,29 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   String _fmt(Duration d) =>
       '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
 
+  String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  void _cycleSpeed() {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    setState(() {
+      _speed = _speed == 1.0
+          ? 1.5
+          : _speed == 1.5
+          ? 2.0
+          : 1.0;
+      c.setPlaybackSpeed(_speed);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final m = widget.message;
-    final title = m.kind == MessageKind.drawing
-        ? 'Drawing'
-        : m.fileName ?? '';
+    final title = m.kind == MessageKind.drawing ? 'Drawing' : m.fileName ?? '';
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -178,17 +196,38 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         ),
       );
     }
-    return Center(
-      child: InteractiveViewer(
-        child: Image.file(
-          File(path),
-          fit: BoxFit.contain,
-          errorBuilder: (_, _, _) => const Text(
-            'Image file is gone.',
-            style: TextStyle(color: Colors.white),
+    return Stack(
+      children: [
+        Center(
+          child: InteractiveViewer(
+            child: Image.file(
+              File(path),
+              fit: BoxFit.contain,
+              errorBuilder: (_, _, _) => const Text(
+                'Image file is gone.',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
           ),
         ),
-      ),
+        // Size chip in one corner (v1.4.2), same as video.
+        if (m.fileSizeBytes > 0)
+          Positioned(
+            top: 12,
+            right: 12,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                _formatSize(m.fileSizeBytes),
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -207,6 +246,11 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
     final duration = c.value.duration;
     final position = c.value.position;
+    // Size + duration chip in one corner of the video (v1.4.2).
+    final chipLabel = [
+      if (m.fileSizeBytes > 0) _formatSize(m.fileSizeBytes),
+      _fmt(duration),
+    ].join(' • ');
     return Column(
       children: [
         Expanded(
@@ -229,11 +273,29 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                     color: Colors.white70,
                     size: 72,
                   ),
+                Positioned(
+                  top: 12,
+                  right: 12,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      chipLabel,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
         ),
-        // Playback controls: pause/resume button + progress bar.
+        // Playback controls: pause/resume + progress bar + speed.
         Container(
           padding: const EdgeInsets.fromLTRB(8, 0, 16, 20),
           child: Row(
@@ -273,6 +335,13 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               Text(
                 _fmt(duration),
                 style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+              TextButton(
+                onPressed: _cycleSpeed,
+                child: Text(
+                  '${_speed}x',
+                  style: const TextStyle(color: Colors.white),
+                ),
               ),
             ],
           ),

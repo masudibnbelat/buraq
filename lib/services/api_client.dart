@@ -401,10 +401,15 @@ class ApiClient {
   /// document bytes are uploaded in the `video` slot (100 MB limit)
   /// until the server gains audio/document kinds — the true kind
   /// travels in the chat envelope (media_kind), not in this call.
+  /// Chunked upload (4 MB chunks). [onProgress] is called after
+  /// every chunk with (sentBytes, totalBytes) so the chat can show
+  /// a small circular upload indicator on the sending bubble
+  /// (v1.4.2) instead of a full-width bar.
   Future<(String, String)> uploadMedia({
     required String token,
     required String kind,
     required List<int> bytes,
+    void Function(int sentBytes, int totalBytes)? onProgress,
   }) async {
     final serverKind = (kind == 'image') ? 'image' : 'video';
     const chunkSize = 4 * 1024 * 1024; // 4 MB chunks, well under 10 MB
@@ -429,6 +434,7 @@ class ApiClient {
           )
           .timeout(ApiConfig.longTimeout);
       last = _decode(res);
+      onProgress?.call(end, bytes.length);
     }
     return (last['media_id'] as String, last['url'] as String? ?? '');
   }

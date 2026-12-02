@@ -35,9 +35,15 @@ class VoiceRecorderBar extends StatefulWidget {
     required this.onSendVoice,
     this.onRecordingChanged,
   });
+
   /// path, seconds, viewOnce, waveform levels (0..1, sampled while
   /// recording — the bubble draws these as the WhatsApp waveform).
-  final void Function(String filePath, int seconds, bool viewOnce, List<double> waveform)
+  final void Function(
+    String filePath,
+    int seconds,
+    bool viewOnce,
+    List<double> waveform,
+  )
   onSendVoice;
 
   /// Fires when recording starts / stops, so the chat screen can
@@ -194,9 +200,9 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
                                     fontWeight: FontWeight.w600,
                                     color: paused
                                         ? scheme.onSurfaceVariant
-                                        : Theme.of(context)
-                                              .colorScheme
-                                              .onSurface,
+                                        : Theme.of(
+                                            context,
+                                          ).colorScheme.onSurface,
                                   ),
                                 ),
                               ],
@@ -274,8 +280,7 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
                           builder: (context, paused, _) => FilledButton.icon(
                             onPressed: _togglePause,
                             style: FilledButton.styleFrom(
-                              backgroundColor:
-                                  scheme.surfaceContainerHighest,
+                              backgroundColor: scheme.surfaceContainerHighest,
                               foregroundColor: scheme.onSurface,
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(28),
@@ -393,6 +398,7 @@ class VoiceBubble extends StatefulWidget {
     required this.avatarName,
     required this.avatarColor,
     this.avatarUrl,
+    this.sizeBytes = 0,
   });
   final int durationSec;
   final bool isMine;
@@ -401,6 +407,9 @@ class VoiceBubble extends StatefulWidget {
   final bool viewOnceOpened;
   final VoidCallback? onViewOnceOpened;
   final List<double> waveform;
+
+  /// File size in bytes (v1.4.2) — shown next to the duration.
+  final int sizeBytes;
 
   /// Sender avatar shown on the left (mine = me, otherwise the
   /// other person). Falls back to the initial letter when there is
@@ -473,6 +482,12 @@ class _VoiceBubbleState extends State<VoiceBubble> {
 
   String _fmt(Duration d) =>
       '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
+
+  String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -553,8 +568,13 @@ class _VoiceBubbleState extends State<VoiceBubble> {
               Text(
                 _playing
                     ? _fmt(_position)
+                    : widget.sizeBytes > 0
+                    ? '${_formatSize(widget.sizeBytes)} • 0:${widget.durationSec.toString().padLeft(2, '0')}'
                     : '0:${widget.durationSec.toString().padLeft(2, '0')}',
-                style: TextStyle(fontSize: 12, color: fg.withValues(alpha: 0.8)),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: fg.withValues(alpha: 0.8),
+                ),
               ),
             ],
           ),
@@ -610,9 +630,7 @@ class _BubbleWaveform extends StatelessWidget {
                     width: 3,
                     height: h,
                     decoration: BoxDecoration(
-                      color: i < played
-                          ? color
-                          : color.withValues(alpha: 0.35),
+                      color: i < played ? color : color.withValues(alpha: 0.35),
                       borderRadius: BorderRadius.circular(2),
                     ),
                   );

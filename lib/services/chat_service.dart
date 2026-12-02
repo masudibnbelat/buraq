@@ -28,7 +28,7 @@ class LiveMessage {
   });
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
-  final String kind; // 'message' | 'request' | 'accept' | 'group'
+  final String kind; // 'message' | 'request' | 'accept' | 'group' | 'delete' | 'edit'
   final String id;
   final String text;
   final DateTime time;

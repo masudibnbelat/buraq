@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import '../theme/app_theme.dart';
 import 'responsive.dart';
 
 /// Shared lightweight widgets: avatar, empty state, section title.
@@ -64,9 +63,13 @@ class _UserAvatarState extends State<UserAvatar> {
       children: [
         CircleAvatar(
           radius: widget.radius,
-          backgroundColor: widget.color,
-          // Luminance-based letter colour: white on dark avatars,
-          // black on light ones — never washed out either way.
+          // No photo: light purple background + deep purple letter
+          // (v1.4.2) — the old solid teal/grey letter tile looked
+          // heavy; this reads soft and modern in both themes. A real
+          // photo keeps the passed colour behind it as before.
+          backgroundColor: showAnyImage
+              ? widget.color
+              : const Color(0xFFEDE7F6),
           backgroundImage: showFile
               ? FileImage(widget.imageFile!)
               : showImage
@@ -90,7 +93,7 @@ class _UserAvatarState extends State<UserAvatar> {
               : Text(
                   initial,
                   style: TextStyle(
-                    color: ThemeController.onColor(widget.color),
+                    color: const Color(0xFF6D28D9),
                     fontWeight: FontWeight.bold,
                     fontSize: widget.radius * 0.8,
                   ),
