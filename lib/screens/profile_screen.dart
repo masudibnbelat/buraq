@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -58,6 +60,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// every chat uses the default Buraq blue.)
   int _disappearingSecs = 0;
 
+  /// Disappearing-timer changes arriving from the peer (v1.6.0).
+  StreamSubscription<Map<String, dynamic>>? _disappearingSub;
+
   String get _chatId => 'live-$_username';
 
   String get _disappearingLabel {
@@ -115,6 +120,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
     } else {
       _loadVisitorProfile();
     }
+    // Disappearing-timer sync (v1.6.0): if the peer changes the
+    // timer while this profile is open, refresh the row at once.
+    // The service already saved the prefs value. Next open
+    // re-reads prefs anyway, so this is live-refresh only.
+    _disappearingSub = ChatService.instance.disappearingChanged.listen((e) {
+      if (!mounted || e['chatId'] != _chatId) return;
+      setState(() => _disappearingSecs = e['seconds'] as int? ?? 0);
+    });
+  }
+
+  @override
+  void dispose() {
+    _disappearingSub?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadOwnProfile() async {
@@ -432,6 +451,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
     await prefs.setInt('chat_disappearing_secs_$_chatId', secs);
     if (!mounted) return;
     setState(() => _disappearingSecs = secs);
+    // Sync to the peer (v1.6.0, 1-1 only): the envelope carries the
+    // seconds in its text; the peer's ChatService applies it with
+    // no bubble and never sends one back, so this cannot loop.
+    // Own profile has no peer (and this row is visitor-only), and
+    // groups never open this screen, so no group guard is needed.
+    if (!_isMine) {
+      ChatService.instance.sendDisappearing(
+        toUsername: _username,
+        seconds: secs,
+      );
+    }
     showInfoSnack(
       context,
       'Messages disappear $_disappearingLabel after they are sent.',

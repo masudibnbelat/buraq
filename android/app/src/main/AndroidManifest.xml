@@ -93,6 +93,16 @@
          Android asks once to allow "Install unknown apps" for Buraq. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Live call survival (v1.6.0, item 10): the battery-
+         optimisation exemption is what keeps a call alive on
+         realme/ColorOS after the app is swiped away — the
+         foreground service alone does not survive their
+         background kills. MainActivity's "burak/battery" channel
+         fires ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, which
+         needs this permission declared. Sideloaded app, not on
+         Play, so Play's restricted-permission policy for it does
+         not apply here. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
     <!-- Screen Share (MediaProjection) on Android 14+ needs its own
          foreground-service type, or the capture is refused. -->

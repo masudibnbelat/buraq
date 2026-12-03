@@ -251,6 +251,9 @@ class _ChatScreenState extends State<ChatScreen>
   Timer? _presenceTimer;
   late final AnimationController _presencePulse;
 
+  /// Disappearing-timer changes arriving from the peer (v1.6.0).
+  StreamSubscription<Map<String, dynamic>>? _disappearingSub;
+
   /// Message ids whose timestamp row is expanded (tap a bubble to
   /// toggle). Timestamps are hidden by default — only the tick row
   /// shows until the user taps.
@@ -270,6 +273,8 @@ class _ChatScreenState extends State<ChatScreen>
   bool get _isNote => widget.chat.id == 'note-to-self';
   bool get _isGroup => widget.chat.isGroup;
   bool _outgoingPending = false;
+  // v1.6.0 (Bug 3): in-flight Accept guard (see _acceptRequest).
+  bool _accepting = false;
   bool _incomingRequest = false;
 
   /// Message selected by long-press (v1.4.2): the composer hides
@@ -357,6 +362,14 @@ class _ChatScreenState extends State<ChatScreen>
       setState(() => _messages.add(row));
       _persist();
       _scrollToBottom();
+    });
+    // Disappearing-timer sync (v1.6.0): the peer changed the timer
+    // on their phone — apply it to this open chat at once (header
+    // badge + prune timers), no reopen needed. The service already
+    // saved the prefs value; this only updates live state.
+    _disappearingSub = ChatService.instance.disappearingChanged.listen((e) {
+      if (!mounted || e['chatId'] != widget.chat.id) return;
+      _applyDisappearingSecs(e['seconds'] as int? ?? 0);
     });
     if (!_isNote) {
       // Groups have no friend requests — but they still need the
@@ -638,6 +651,22 @@ class _ChatScreenState extends State<ChatScreen>
     unawaited(_pruneDisappearing());
   }
 
+  /// Apply a disappearing-timer value received from the peer
+  /// (v1.6.0, via _disappearingSub): update the header badge and
+  /// re-arm prune timers. Turning it Off cancels every armed timer
+  /// so nothing disappears after the peer switched it off.
+  void _applyDisappearingSecs(int secs) {
+    setState(() => _disappearingSecs = secs);
+    if (secs <= 0) {
+      for (final t in _disappearingTimers.values) {
+        t.cancel();
+      }
+      _disappearingTimers.clear();
+      return;
+    }
+    unawaited(_pruneDisappearing());
+  }
+
   /// Delete messages older than the timer, and arm a timer for the rest.
   /// Uses the shared [ChatStore.pruneExpired] (v1.4.29) so expired
   /// rows are really deleted from SQLite — the old version only
@@ -782,7 +811,10 @@ class _ChatScreenState extends State<ChatScreen>
           setState(() => _totalCount = freshTotal);
         }
       }
-      _scrollToBottom();
+      // Entry: always land on the latest message (v1.6.0) — see
+      // _scrollToBottomOnEntry. The old plain _scrollToBottom()
+      // here could return early and leave only the jump pill.
+      _scrollToBottomOnEntry();
       // Retry pending media downloads (v1.1.35, offline-first): a
       // message that arrived while this chat was closed — or while
       // the phone was offline — may still be waiting for its file.
@@ -960,6 +992,15 @@ class _ChatScreenState extends State<ChatScreen>
           );
         });
         _persist();
+        return;
+      }
+      // Declined (v1.6.0, Bug 1): the peer declined my request.
+      // Drop the pending banner — I am no longer waiting.
+      if (msg.kind == 'decline') {
+        unawaited(
+          FriendRequestStore.instance.clearOutgoing(widget.chat.username),
+        );
+        setState(() => _outgoingPending = false);
         return;
       }
       // Reaction from the peer (v1.4.5): one emoji per person —
@@ -1346,6 +1387,7 @@ class _ChatScreenState extends State<ChatScreen>
     _signalSub?.cancel();
     _callHistorySub?.cancel();
     _presenceSub?.cancel();
+    _disappearingSub?.cancel();
     _presenceTimer?.cancel();
     _presencePulse.dispose();
     // Do NOT dispose _live: ChatService is a shared singleton — the
@@ -1362,13 +1404,29 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   Future<void> _acceptRequest() async {
-    await FriendRequestStore.instance.accept(widget.chat.username);
-    _live?.sendSystem(toUsername: widget.chat.username, kind: 'accept');
-    if (mounted) setState(() => _incomingRequest = false);
+    if (_accepting) return;
+    _accepting = true;
+    try {
+      await FriendRequestStore.instance.accept(widget.chat.username);
+      _live?.sendSystem(
+        toUsername: widget.chat.username,
+        kind: 'accept',
+        clientMsgId: 'accept-${widget.chat.username}',
+      );
+      if (mounted) setState(() => _incomingRequest = false);
+    } finally {
+      _accepting = false;
+    }
   }
 
   Future<void> _declineRequest() async {
     await FriendRequestStore.instance.decline(widget.chat.username);
+    // v1.6.0 (Bug 1): tell the requester, like Home's decline.
+    _live?.sendSystem(
+      toUsername: widget.chat.username,
+      kind: 'decline',
+      clientMsgId: 'decline-${widget.chat.username}',
+    );
     if (mounted) Navigator.pop(context);
   }
 
@@ -1444,6 +1502,10 @@ class _ChatScreenState extends State<ChatScreen>
   Future<void> _send({bool schedule = false, DateTime? when}) async {
     final text = _input.text.trim();
     if (text.isEmpty) return;
+    // v1.6.0 (Bug 3): clear the composer BEFORE any await — a
+    // second tap/Enter in the await window used to re-read the
+    // same text and send a duplicate request envelope.
+    if (mounted) setState(() => _input.clear());
     if (schedule) {
       // Scheduled send is local-only — the server has no
       // scheduled-send endpoint yet; it stays pending on this phone.
@@ -1816,7 +1878,6 @@ class _ChatScreenState extends State<ChatScreen>
     );
     if (!mounted) return;
     setState(() {
-      if (isRequest) _outgoingPending = true;
       _messages.add(placeholder);
       _replying = null;
     });
@@ -1893,6 +1954,12 @@ class _ChatScreenState extends State<ChatScreen>
           );
           if (isRequest && liveId != null) {
             await store.markOutgoing(widget.chat.username);
+            // v1.6.0 (Bug 2): the pending banner only goes up
+            // AFTER the envelope actually sent — the old code set
+            // it before upload, so an offline/failed media send
+            // still claimed "Request sent" while the peer got
+            // nothing.
+            if (mounted) setState(() => _outgoingPending = true);
           }
         } catch (e) {
           if (mounted) {
@@ -2392,6 +2459,23 @@ class _ChatScreenState extends State<ChatScreen>
           curve: Curves.easeOut,
         );
       }
+    });
+  }
+
+  /// Entry jump (v1.6.0): after the initial history load, ALWAYS
+  /// land on the latest message. The plain _scrollToBottom() is
+  /// not enough here: it returns early (showing only the jump
+  /// pill) when _isNearBottom() is false, and on entry the list
+  /// has not laid out yet, so one attempt can land short — media
+  /// still loading shifts maxScrollExtent afterwards. So: a forced
+  /// jump now (post-frame) plus a second forced attempt ~300ms
+  /// later, after images/layout settle. New arrivals while the
+  /// user is reading old history are untouched — only the entry
+  /// jump is forced.
+  void _scrollToBottomOnEntry() {
+    _scrollToBottom(force: true);
+    Future.delayed(const Duration(milliseconds: 300), () {
+      if (mounted) _scrollToBottom(force: true);
     });
   }
 
@@ -3186,30 +3270,6 @@ class _ChatScreenState extends State<ChatScreen>
       child: Text(
         label,
         style: const TextStyle(color: Colors.white, fontSize: 11),
-      ),
-    );
-  }
-
-  /// Small circular upload indicator (v1.4.2): a determinate ring
-  /// while uploading, an indeterminate spinner while compressing.
-  Widget _uploadRing(ChatMessage m) {
-    final p = m.uploadProgress;
-    return Container(
-      width: 28,
-      height: 28,
-      alignment: Alignment.center,
-      decoration: const BoxDecoration(
-        color: Colors.black54,
-        shape: BoxShape.circle,
-      ),
-      child: SizedBox(
-        width: 20,
-        height: 20,
-        child: CircularProgressIndicator(
-          strokeWidth: 2,
-          value: p >= 0 ? p : null,
-          color: Colors.white,
-        ),
       ),
     );
   }
@@ -4867,13 +4927,6 @@ class _ChatScreenState extends State<ChatScreen>
                                               null,
                                             ),
                                           ),
-                                        // Upload ring, bottom-right corner.
-                                        if (_isUploading(m))
-                                          Positioned(
-                                            right: 6,
-                                            bottom: 6,
-                                            child: _uploadRing(m),
-                                          ),
                                       ],
                                     ),
                                   )
@@ -4899,8 +4952,6 @@ class _ChatScreenState extends State<ChatScreen>
                                       path: m.filePath!,
                                       sizeBytes: m.fileSizeBytes,
                                       durationSec: m.durationSec,
-                                      uploadProgress: m.uploadProgress,
-                                      showUploadRing: _isUploading(m),
                                     ),
                                   )
                                 : m.mediaId != null
@@ -5474,20 +5525,17 @@ class _CheckTicksPainter extends CustomPainter {
 /// first frame only — tapping plays nothing inline any more
 /// (v1.4.2): the outer bubble tap opens the full-screen viewer,
 /// and the old inner tap-to-play used to swallow that tap. A corner
-/// chip shows size + duration, and an upload ring while sending.
+/// chip shows size + duration. Upload progress is NOT shown here
+/// (v1.6.0): the status row under the bubble is the only place.
 class _VideoBubble extends StatefulWidget {
   const _VideoBubble({
     required this.path,
     this.sizeBytes = 0,
     this.durationSec = 0,
-    this.uploadProgress = -1,
-    this.showUploadRing = false,
   });
   final String path;
   final int sizeBytes;
   final int durationSec;
-  final double uploadProgress;
-  final bool showUploadRing;
 
   @override
   State<_VideoBubble> createState() => _VideoBubbleState();
@@ -5580,31 +5628,6 @@ class _VideoBubbleState extends State<_VideoBubble> {
               child: Text(
                 chipLabel,
                 style: const TextStyle(color: Colors.white, fontSize: 11),
-              ),
-            ),
-          ),
-        if (widget.showUploadRing)
-          Positioned(
-            right: 6,
-            bottom: 6,
-            child: Container(
-              width: 28,
-              height: 28,
-              alignment: Alignment.center,
-              decoration: const BoxDecoration(
-                color: Colors.black54,
-                shape: BoxShape.circle,
-              ),
-              child: SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  value: widget.uploadProgress >= 0
-                      ? widget.uploadProgress
-                      : null,
-                  color: Colors.white,
-                ),
               ),
             ),
           ),

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'local_db.dart';
+import 'chat_store.dart';
 
 /// Friend-request state, stored locally only (shared_preferences).
 /// No server endpoint exists for requests — the existing WebSocket
@@ -112,8 +113,18 @@ class FriendRequestStore {
 
   bool _loaded = false;
 
-  Future<void> load() async {
-    if (_loaded) return;
+  /// In-flight load (v1.6.0, Bug 7): _loaded was set true BEFORE
+  /// the first await, so a second concurrent load() returned at
+  /// once with empty sets and callers read empty state. Concurrent
+  /// callers now await the same future.
+  Future<void>? _loadFuture;
+
+  Future<void> load() {
+    if (_loaded) return Future.value();
+    return _loadFuture ??= _loadInner();
+  }
+
+  Future<void> _loadInner() async {
     _loaded = true;
     final prefs = await SharedPreferences.getInstance();
     _owner = prefs.getString(_ownerKey) ?? _owner;
@@ -191,10 +202,24 @@ class FriendRequestStore {
   Future<void> accept(String username) async => markAccepted(username);
 
   /// Decline: request disappears, no chat, no message sent.
+  /// v1.6.0 (Bug 5): the pre-decline message history is also
+  /// cleared — otherwise opening the decliner's profile still
+  /// showed the full pre-decline history.
   Future<void> decline(String username) async {
     incoming.remove(username);
     await _save();
     _unmirror(username);
+    try {
+      await ChatStore.instance.clear('live-$username');
+    } catch (_) {}
+  }
+
+  /// Clear only the outgoing-pending flag (v1.6.0, Bug 1): the
+  /// peer declined my request, so I am no longer waiting — but
+  /// the contact itself is NOT forgotten (accepted untouched).
+  Future<void> clearOutgoing(String username) async {
+    if (!outgoingPending.remove(username)) return;
+    await _save();
   }
 
   Future<void> addIncoming(String username, String text, DateTime time) async {

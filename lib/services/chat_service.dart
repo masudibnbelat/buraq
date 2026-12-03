@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../config/api_config.dart';
@@ -37,7 +38,7 @@ class LiveMessage {
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
   final String
-  kind; // 'message' | 'request' | 'accept' | 'group' | 'delete' | 'edit' | 'react'
+  kind; // 'message' | 'request' | 'accept' | 'group' | 'delete' | 'edit' | 'react' | 'disappearing'
   final String id;
   final String text;
   final DateTime time;
@@ -240,6 +241,18 @@ class ChatService {
   final StreamController<Map<String, dynamic>> _presenceController =
       StreamController<Map<String, dynamic>>.broadcast();
   Stream<Map<String, dynamic>> get presence => _presenceController.stream;
+
+  /// Disappearing-timer sync (v1.6.0): one map per received
+  /// 'disappearing' envelope — {'chatId', 'username', 'seconds'}.
+  /// The chatId is the usual 1-1 id for the sender. The service saves
+  /// the prefs value itself before emitting, so listeners only
+  /// update live state (header badge, prune timers). Never a
+  /// bubble: the envelope is intercepted in _onFrame and never
+  /// reaches the incoming LiveMessage stream.
+  final StreamController<Map<String, dynamic>> _disappearingController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  Stream<Map<String, dynamic>> get disappearingChanged =>
+      _disappearingController.stream;
 
   /// Recovery warnings the server sends on connect.
   Stream<String> get warnings => _warningsController.stream;
@@ -671,14 +684,57 @@ class ChatService {
   Future<int> pendingOutboxCount() => LocalDb.instance.outboxCount();
 
   /// System frame: 'accept' tells the other side their request was
-  /// accepted, so their chat unlocks. No text, no chat message.
-  /// Queued like a normal message when offline.
+  /// accepted, 'decline' tells them it was declined, so their chat
+  /// stops waiting. No text, no chat message. Queued like a normal
+  /// message when offline. v1.6.0: [clientMsgId] lets callers mint
+  /// a deterministic id (e.g. 'accept-<username>') so a double-tap
+  /// re-sends the SAME envelope id and the peer dedups it instead
+  /// of showing two system rows.
   String sendSystem({
     required String toUsername,
     required String kind,
     String? chatId,
+    String? clientMsgId,
   }) {
-    return send(toUsername: toUsername, text: '', kind: kind, chatId: chatId);
+    return send(
+      toUsername: toUsername,
+      text: '',
+      kind: kind,
+      chatId: chatId,
+      clientMsgId: clientMsgId,
+    );
+  }
+
+  /// Send a disappearing-timer change to a 1-1 peer (v1.6.0).
+  /// Rides the normal opaque envelope channel via [send] with
+  /// kind 'disappearing' and the seconds value as the text, so no
+  /// server change is needed and an offline sender gets the
+  /// outbox queue + reconnect flush for free. The receiver's
+  /// _onFrame intercepts it (no bubble, no re-send back), so this
+  /// cannot echo-loop. Callers must only call this for 1-1 chats.
+  String sendDisappearing({
+    required String toUsername,
+    required int seconds,
+  }) {
+    return send(
+      toUsername: toUsername,
+      text: seconds.toString(),
+      kind: 'disappearing',
+    );
+  }
+
+  /// Apply a received 'disappearing' envelope: persist the timer
+  /// under the same prefs key the chat/profile screens read
+  /// (the per-chat key for the sender), then notify live
+  /// listeners. Receipt only — this never sends anything back.
+  Future<void> _applyIncomingDisappearing(String chatId, int seconds) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('chat_disappearing_secs_$chatId', seconds);
+    _disappearingController.add({
+      'chatId': chatId,
+      'username': chatId.startsWith('live-') ? chatId.substring(5) : '',
+      'seconds': seconds,
+    });
   }
 
   void sendTyping(String toUsername) {
@@ -842,6 +898,26 @@ class ChatService {
         print(
           'Buraq: message frame from=${decoded.$1} kind=${decoded.$2} id=$id',
         );
+        // Disappearing-timer sync (v1.6.0): the peer changed the
+        // timer on their phone. Intercept here, BEFORE the
+        // LiveMessage stream — Home and ChatScreen must never see
+        // this as a bubble. Save + notify, ack so the server
+        // deletes its stored copy, then return. No sendDelivered:
+        // there is no message to tick. Receipt never sends, so no
+        // echo loop is possible.
+        if (decoded.$2 == 'disappearing') {
+          final secs = int.tryParse(decoded.$3.trim()) ?? -1;
+          final from = decoded.$1;
+          if (from.isNotEmpty && from != _myUsername && secs >= 0) {
+            unawaited(_applyIncomingDisappearing('live-$from', secs));
+          }
+          if (id.isNotEmpty) {
+            try {
+              _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
+            } catch (_) {}
+          }
+          return;
+        }
         _incomingController.add(
           LiveMessage(
             fromUserId: data['from'] as String? ?? 'unknown',
@@ -1079,6 +1155,7 @@ class ChatService {
     _peerOfflineController.close();
     _peerRingingController.close();
     _presenceController.close();
+    _disappearingController.close();
     connected.dispose();
   }
 }

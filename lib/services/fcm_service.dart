@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'auth_service.dart';
 import 'call_service.dart';
 import 'notification_service.dart';
+import 'pending_incoming_call.dart';
 
 /// Firebase Cloud Messaging — closed-app push (v1.1.29).
 ///
@@ -101,9 +102,24 @@ class FcmService {
         // CallScreen when the socket connects. The FCM push is
         // only sent when the peer was offline, so this never
         // doubles the socket-path ring.
+        // v1.6.0: the push is ALSO saved as a pending incoming
+        // call (caller + server call id + when it arrived) — a
+        // tap on this notification, or a cold start while it
+        // rings, adopts it into a real ringing call instead of
+        // landing on Home with nothing to join. Without this
+        // save the offer was only in memory after the socket
+        // forwarded it, and a killed app had nothing to join.
         final username =
             data['from_user'] as String? ?? data['from'] as String? ?? '';
         if (username.isEmpty) return;
+        unawaited(
+          PendingIncomingCall.save(
+            callerUsername: username,
+            callerName: data['from_name'] as String? ?? username,
+            isVideo: data['is_video'] == 'true',
+            callId: data['call_id'] as String? ?? '',
+          ),
+        );
         await NotificationService.instance.showIncomingCall(
           callerName: data['from_name'] as String? ?? username,
           callerUsername: username,

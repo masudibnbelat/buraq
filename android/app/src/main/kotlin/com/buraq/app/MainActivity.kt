@@ -14,6 +14,7 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Rational
 import androidx.core.app.NotificationManagerCompat
@@ -352,6 +353,51 @@ class MainActivity : FlutterActivity() {
                             )
                             result.success(true)
                         } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        // Battery-optimisation exemption (channel "burak/battery",
+        // v1.6.0, item 10). A live call's foreground service
+        // survives a Recents swipe on stock Android, but on
+        // realme/ColorOS Doze + the OEM task killer stop the
+        // process and its service anyway once the app is
+        // backgrounded — the exemption is what keeps the call
+        // going. Dart asks once, when a call first connects
+        // (main.dart). Both calls always answer and never throw.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/battery")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isIgnoringBatteryOptimizations" -> {
+                        try {
+                            val powerManager =
+                                getSystemService(Context.POWER_SERVICE) as PowerManager
+                            result.success(
+                                powerManager.isIgnoringBatteryOptimizations(packageName),
+                            )
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "requestIgnoreBatteryOptimizations" -> {
+                        try {
+                            val powerManager =
+                                getSystemService(Context.POWER_SERVICE) as PowerManager
+                            if (powerManager.isIgnoringBatteryOptimizations(packageName)) {
+                                result.success(true)
+                            } else {
+                                val intent =
+                                    Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    ).apply {
+                                        data = Uri.parse("package:$packageName")
+                                    }
+                                startActivity(intent)
+                                result.success(true)
+                            }
+                        } catch (_: Exception) {
                             result.success(false)
                         }
                     }

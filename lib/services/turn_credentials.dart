@@ -57,19 +57,25 @@ class TurnCredentials {
       {'urls': 'stun:stun.l.google.com:19302'},
       {'urls': 'stun:stun.cloudflare.com:3478'},
       {'urls': 'stun:stun1.l.google.com:19302'},
-      // Static-auth TURN first (UDP, then TLS, then TCP 80/443 —
-      // mobile carriers often block TURN UDP, TCP looks like web).
-      turn('turn:$_staticAuthHost:80'),
-      turn('turn:$_staticAuthHost:443'),
+      // Static-auth TURN, TLS/TCP FIRST (v1.6.0): mobile carriers
+      // often block or shape UDP, so a UDP relay allocation is
+      // gathered last, not first — the TLS (turns:443) and TCP
+      // (turn:443/80?transport=tcp) relays, which look like web
+      // traffic, are allocated up front. UDP entries stay: on
+      // networks where UDP works they are still gathered and
+      // usable, and libwebrtc still prefers a working UDP relay
+      // pair in its checks. Same order for the legacy fallback.
       turn('turns:$_staticAuthHost:443'),
-      turn('turn:$_staticAuthHost:80?transport=tcp'),
       turn('turn:$_staticAuthHost:443?transport=tcp'),
+      turn('turn:$_staticAuthHost:80?transport=tcp'),
+      turn('turn:$_staticAuthHost:443'),
+      turn('turn:$_staticAuthHost:80'),
       // Legacy OpenRelay entries as a fallback.
-      legacyTurn('turn:openrelay.metered.ca:80'),
-      legacyTurn('turn:openrelay.metered.ca:443'),
       legacyTurn('turns:openrelay.metered.ca:443'),
-      legacyTurn('turn:openrelay.metered.ca:80?transport=tcp'),
       legacyTurn('turn:openrelay.metered.ca:443?transport=tcp'),
+      legacyTurn('turn:openrelay.metered.ca:80?transport=tcp'),
+      legacyTurn('turn:openrelay.metered.ca:443'),
+      legacyTurn('turn:openrelay.metered.ca:80'),
     ];
   }
 }

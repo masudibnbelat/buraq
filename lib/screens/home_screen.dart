@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -407,6 +408,10 @@ class _ChatListPageState extends State<ChatListPage>
   // + button animation (v1.4.10): true while the New chat/group
   // sheet is open — the + rotates 45° into an ×, then back.
   bool _newSheetOpen = false;
+  // v1.6.0 (Bug 3): in-flight Accept guard — a double-tap used to
+  // send two 'accept' envelopes (new UUID each) and push two
+  // stacked ChatScreens.
+  bool _accepting = false;
   // Local display-name overrides, set from inside a chat.
   Map<String, String> _displayNames = {};
   StreamSubscription<LiveMessage>? _incomingSub;
@@ -680,6 +685,8 @@ class _ChatListPageState extends State<ChatListPage>
   /// dot instead of a wrong green one. Throttled to once per 30s
   /// unless [force]d (reconnect / first load), so a reload storm
   /// never hammers the endpoint (it is rate-limited server-side).
+  /// v1.6.0: pending outgoing requests are 1-1 chats too — their
+  /// dot must show, so isRequest chats are included here.
   Future<void> _refreshPresence({bool force = false}) async {
     if (_presenceFetching) return;
     final now = DateTime.now();
@@ -689,7 +696,7 @@ class _ChatListPageState extends State<ChatListPage>
       return;
     }
     final usernames = _chats
-        .where((c) => !c.isGroup && c.username.isNotEmpty && !c.isRequest)
+        .where((c) => !c.isGroup && c.username.isNotEmpty)
         .map((c) => c.username)
         .toSet()
         .toList();
@@ -1321,10 +1328,13 @@ class _ChatListPageState extends State<ChatListPage>
       return;
     }
     if (msg.kind == 'accept') {
-      store.markAccepted(from);
-      // Deterministic fallback id (v1.4.29): the old timestamp
-      // id minted a new row on every re-delivery, and never
-      // matched the open chat's row — same accept, twice.
+      // v1.6.0 (Bug 4): markAccepted must land BEFORE the reload
+      // and the reload must actually run — the old code never
+      // awaited the mark and only _upsertChat'd, which rebuilds
+      // the row via _withLast() copying isRequest: true, so the
+      // stale pending row survived until the next reload.
+      // (_onIncoming is sync, so the ordered awaits live in a
+      // fire-and-forget block instead of inline awaits.)
       final row = ChatMessage(
         id: msg.id.isEmpty ? 'accept-$from' : msg.id,
         chatId: chatId,
@@ -1333,8 +1343,28 @@ class _ChatListPageState extends State<ChatListPage>
         time: msg.time,
         kind: MessageKind.system,
       );
-      unawaited(ChatStore.instance.upsert(chatId, row));
-      _upsertChat(from, 'Request accepted — say hi');
+      unawaited(() async {
+        await store.markAccepted(from);
+        await ChatStore.instance.upsert(chatId, row);
+        unawaited(_reloadFromStore());
+      }());
+      return;
+    }
+    // Declined (v1.6.0, Bug 1): the peer declined my request.
+    // Un-stick the requester: clear the outgoing-pending flag
+    // and show "Request declined" instead of the pending banner
+    // forever. A later message from me is a fresh request.
+    if (msg.kind == 'decline') {
+      unawaited(() async {
+        await store.clearOutgoing(from);
+        _touchContact(
+          'live-$from',
+          'Request declined',
+          DateTime.now(),
+          username: from,
+        );
+        unawaited(_reloadFromStore());
+      }());
       return;
     }
 
@@ -1998,16 +2028,37 @@ class _ChatListPageState extends State<ChatListPage>
   }
 
   Future<void> _acceptRequest(String username) async {
-    await FriendRequestStore.instance.accept(username);
-    ChatService.instance.sendSystem(toUsername: username, kind: 'accept');
-    _reloadFromStore();
-    if (mounted) {
-      _openChat(_chatFor(username, 'Tap to open chat'));
+    if (_accepting) return;
+    _accepting = true;
+    try {
+      await FriendRequestStore.instance.accept(username);
+      // Deterministic envelope id (v1.6.0, Bug 3): a re-sent
+      // accept carries the same id, so the peer's upsert dedups
+      // it instead of adding a second system row.
+      ChatService.instance.sendSystem(
+        toUsername: username,
+        kind: 'accept',
+        clientMsgId: 'accept-$username',
+      );
+      await _reloadFromStore();
+      if (mounted) {
+        _openChat(_chatFor(username, 'Tap to open chat'));
+      }
+    } finally {
+      _accepting = false;
     }
   }
 
   Future<void> _declineRequest(String username) async {
     await FriendRequestStore.instance.decline(username);
+    // v1.6.0 (Bug 1): tell the requester — the old decline was
+    // local-only, so they waited on "Request sent" forever.
+    // Queued in the outbox when offline, like 'accept'.
+    ChatService.instance.sendSystem(
+      toUsername: username,
+      kind: 'decline',
+      clientMsgId: 'decline-$username',
+    );
     if (mounted) setState(() {});
   }
 
@@ -2311,7 +2362,13 @@ class _ChatListPageState extends State<ChatListPage>
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
                                   fontWeight: FontWeight.bold,
-                                  fontSize: 22,
+                                  // v1.6.0: % size — ~6.5% of width
+                                  // (23 on a 360px phone), capped so
+                                  // a wide web window doesn't explode.
+                                  fontSize: math.min(
+                                    Responsive.wPct(context, 0.065),
+                                    26.0,
+                                  ),
                                   // A little letter spacing on the
                                   // wordmark (v1.4.8).
                                   letterSpacing: 2,
@@ -2656,6 +2713,12 @@ class _ChatListPageState extends State<ChatListPage>
   /// removes it from the store, so it leaves Request and the chat
   /// appears under People + All instead (see _acceptRequest).
   Widget _requestCard(IncomingRequest r, ColorScheme scheme) {
+    // v1.6.0: % sizes, same 16%-of-width avatar as the chat tiles,
+    // capped so a wide web window doesn't explode.
+    final avatarRadius = math.min(Responsive.wPct(context, 0.08), 34.0);
+    final nameSize = math.min(Responsive.wPct(context, 0.045), 17.0);
+    final subtitleSize = math.min(Responsive.wPct(context, 0.038), 15.0);
+    final timeSize = math.min(Responsive.wPct(context, 0.032), 13.0);
     return Card(
       margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       elevation: 0,
@@ -2674,6 +2737,7 @@ class _ChatListPageState extends State<ChatListPage>
                 UserAvatar(
                   name: r.username,
                   color: Colors.teal,
+                  radius: avatarRadius,
                   imageUrl: _avatarUrlFor(r.username),
                   imageFile: _avatarFileFor(r.username),
                 ),
@@ -2684,9 +2748,9 @@ class _ChatListPageState extends State<ChatListPage>
                     children: [
                       Text(
                         '@${r.username}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontWeight: FontWeight.w600,
-                          fontSize: 15,
+                          fontSize: nameSize,
                         ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -2695,7 +2759,7 @@ class _ChatListPageState extends State<ChatListPage>
                       Text(
                         r.text.isEmpty ? 'Wants to chat' : r.text,
                         style: TextStyle(
-                          fontSize: 13,
+                          fontSize: subtitleSize,
                           color: scheme.onSurfaceVariant,
                         ),
                         maxLines: 1,
@@ -2707,7 +2771,7 @@ class _ChatListPageState extends State<ChatListPage>
                 Text(
                   TimeFormat.timeLabel(r.time),
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: timeSize,
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
@@ -2811,7 +2875,11 @@ class _ChatListPageState extends State<ChatListPage>
       behavior: HitTestBehavior.opaque,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+        // v1.6.0: % padding — 4% of width / 1.2% of height.
+        padding: EdgeInsets.symmetric(
+          horizontal: Responsive.wPct(context, 0.04),
+          vertical: Responsive.hPct(context, 0.012),
+        ),
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(20),
@@ -2819,7 +2887,9 @@ class _ChatListPageState extends State<ChatListPage>
         child: Text(
           label,
           style: TextStyle(
-            fontSize: 13,
+            // v1.6.0: % size — 3.8% of width (14 on a 360px
+            // phone), capped at 15.
+            fontSize: math.min(Responsive.wPct(context, 0.038), 15.0),
             fontWeight: FontWeight.w600,
             color: hasRequests || selected
                 ? Colors.white
@@ -2837,6 +2907,11 @@ class _ChatListPageState extends State<ChatListPage>
   /// searches usernames live, exactly as before.
   Widget _signalSearchBar(ColorScheme scheme) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    // v1.6.0: % sizes — hint 4.5% of width (16 on a 360px phone,
+    // capped at 17), search icon 5.5% (20 on a 360px phone, capped
+    // at 24), vertical padding 1.8% of height.
+    final hintSize = math.min(Responsive.wPct(context, 0.045), 17.0);
+    final searchIconSize = math.min(Responsive.wPct(context, 0.055), 24.0);
     const radius = BorderRadius.all(Radius.circular(24));
     final noBorder = OutlineInputBorder(
       borderRadius: radius,
@@ -2852,13 +2927,13 @@ class _ChatListPageState extends State<ChatListPage>
           decoration: InputDecoration(
             prefixIcon: Icon(
               Icons.search_rounded,
-              size: 22,
+              size: searchIconSize,
               color: scheme.onSurfaceVariant,
             ),
             hintText: 'Search chats and usernames',
             hintStyle: TextStyle(
               color: isDark ? const Color(0xFF9E9E9E) : const Color(0xFF848484),
-              fontSize: 16,
+              fontSize: hintSize,
             ),
             suffixIcon: value.text.isEmpty
                 ? null
@@ -2879,9 +2954,9 @@ class _ChatListPageState extends State<ChatListPage>
             enabledBorder: noBorder,
             focusedBorder: noBorder,
             isDense: true,
-            contentPadding: const EdgeInsets.symmetric(
+            contentPadding: EdgeInsets.symmetric(
               horizontal: 16,
-              vertical: 12,
+              vertical: Responsive.hPct(context, 0.018),
             ),
           ),
         );
@@ -2891,6 +2966,19 @@ class _ChatListPageState extends State<ChatListPage>
 
   Widget _chatTile(ChatItem chat) {
     final scheme = Theme.of(context).colorScheme;
+    // v1.6.0: BIG list — % sizes, capped so a wide web window
+    // doesn't explode. On a 360px phone: avatar radius ~29
+    // (diameter ~58, 16% of width), name 18, preview 15, time 12,
+    // badge radius ~12, pin ~13, dot ~16.
+    final avatarRadius = math.min(Responsive.wPct(context, 0.08), 34.0);
+    final nameSize = math.min(Responsive.wPct(context, 0.05), 20.0);
+    final previewSize = math.min(Responsive.wPct(context, 0.042), 17.0);
+    final timeSize = math.min(Responsive.wPct(context, 0.033), 13.0);
+    final badgeRadius = math.min(Responsive.wPct(context, 0.032), 14.0);
+    final badgeFontSize = math.min(Responsive.wPct(context, 0.032), 13.0);
+    final pinSize = math.min(Responsive.wPct(context, 0.035), 16.0);
+    final groupIconSize = math.min(Responsive.wPct(context, 0.045), 20.0);
+    final dotSize = math.min(Responsive.wPct(context, 0.045), 18.0);
     final time = chat.id == 'note-to-self'
         ? null
         : TimeFormat.timeLabel(chat.time);
@@ -2910,11 +2998,21 @@ class _ChatListPageState extends State<ChatListPage>
       typingLabel = 'typing…';
     }
     return ListTile(
+      // v1.6.0: roomier rows — vertical 1.2% of height, horizontal
+      // 4% of width.
+      contentPadding: EdgeInsets.symmetric(
+        vertical: Responsive.hPct(context, 0.012),
+        horizontal: Responsive.wPct(context, 0.04),
+      ),
       leading: chat.isGroup
           ? CircleAvatar(
-              radius: 24,
+              radius: avatarRadius,
               backgroundColor: Colors.teal,
-              child: const Icon(Icons.group_rounded, color: Colors.white),
+              child: Icon(
+                Icons.group_rounded,
+                color: Colors.white,
+                size: groupIconSize,
+              ),
             )
           // v1.1.26: the photo URL finally reaches the inbox tile —
           // the old code never passed imageUrl here, so only the
@@ -2923,12 +3021,15 @@ class _ChatListPageState extends State<ChatListPage>
           // v1.5.9: the same green presence dot as the chat
           // header, on the DP's bottom-right corner — live from
           // the _presence map (green = online, grey = offline).
-          // Groups, Note to self (no username) and pending
-          // requests get no dot: presence is 1-1 only.
+          // v1.6.0: groups and Note to self (no username) get no
+          // dot, but pending requests DO — their dot was missing
+          // because _PresenceAvatar used to bail out on isRequest.
           : _PresenceAvatar(
               chat: chat,
               online: _presence[chat.username] ?? chat.online,
               pulse: _presencePulse,
+              radius: avatarRadius,
+              dotSize: dotSize,
             ),
       title: Row(
         children: [
@@ -2936,9 +3037,12 @@ class _ChatListPageState extends State<ChatListPage>
             child: Text(
               chat.name,
               // v1.4.42: name is bold in the raw/main colour.
+              // v1.6.0: % size — 5% of width (18 on a 360px
+              // phone), capped at 20.
               style: TextStyle(
                 fontWeight: FontWeight.bold,
                 color: scheme.onSurface,
+                fontSize: nameSize,
               ),
               overflow: TextOverflow.ellipsis,
             ),
@@ -2947,7 +3051,7 @@ class _ChatListPageState extends State<ChatListPage>
             const SizedBox(width: 4),
             Icon(
               Icons.push_pin_rounded,
-              size: 14,
+              size: pinSize,
               color: scheme.onSurfaceVariant,
             ),
           ],
@@ -2967,6 +3071,7 @@ class _ChatListPageState extends State<ChatListPage>
                     style: TextStyle(
                       color: scheme.primary,
                       fontWeight: FontWeight.w600,
+                      fontSize: previewSize,
                     ),
                   ),
                 ),
@@ -2981,6 +3086,8 @@ class _ChatListPageState extends State<ChatListPage>
               // v1.4.42: a READ preview is grey; only an UNREAD
               // preview is strong (main colour, semibold). The old
               // code styled the preview exactly like the name.
+              // v1.6.0: % size — 4.2% of width (15 on a 360px
+              // phone), capped at 17.
               style: TextStyle(
                 color: chat.unread > 0
                     ? scheme.onSurface
@@ -2988,6 +3095,7 @@ class _ChatListPageState extends State<ChatListPage>
                 fontWeight: chat.unread > 0
                     ? FontWeight.w600
                     : FontWeight.normal,
+                fontSize: previewSize,
               ),
             ),
       trailing: Column(
@@ -2997,16 +3105,20 @@ class _ChatListPageState extends State<ChatListPage>
           if (time != null)
             Text(
               time,
-              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+              style: TextStyle(
+                fontSize: timeSize,
+                color: scheme.onSurfaceVariant,
+              ),
             ),
           if (chat.unread > 0) ...[
             const SizedBox(height: 4),
             CircleAvatar(
-              radius: 11,
+              radius: badgeRadius,
               backgroundColor: scheme.primary,
               child: Text(
                 '${chat.unread}',
-                style: TextStyle(color: scheme.onPrimary, fontSize: 11),
+                style:
+                    TextStyle(color: scheme.onPrimary, fontSize: badgeFontSize),
               ),
             ),
           ],
@@ -3021,27 +3133,40 @@ class _ChatListPageState extends State<ChatListPage>
 
 /// Home tile avatar (v1.5.9): the contact's [UserAvatar] with the
 /// shared [PresenceDot] overlaid on the DP's bottom-right corner.
-/// The dot only renders for real 1-1 chats — never for groups,
-/// Note to self (empty username) or pending requests.
+/// The dot only renders for real 1-1 chats — never for Note to
+/// self (empty username). v1.6.0: pending outgoing requests DO get
+/// a dot (the old isRequest early-return hid devil's dot); only
+/// the empty username is excluded. [radius] is the explicit home
+/// tile radius (UserAvatar's own default 24 is untouched — other
+/// screens rely on it); [dotSize] is the bigger home dot, with
+/// boxSize = dotSize * 2 (PresenceDot's defaults are untouched —
+/// the chat header keeps dotSize 13 / boxSize 25).
 class _PresenceAvatar extends StatelessWidget {
   const _PresenceAvatar({
     required this.chat,
     required this.online,
     required this.pulse,
+    this.radius = 24,
+    this.dotSize = 13,
   });
   final ChatItem chat;
   final bool online;
   final Animation<double> pulse;
+  final double radius;
+  final double dotSize;
 
   @override
   Widget build(BuildContext context) {
     final avatar = UserAvatar(
       name: chat.name,
       color: chat.avatarColor,
+      radius: radius,
       imageUrl: chat.avatarUrl,
       imageFile: chat.avatarPath != null ? File(chat.avatarPath!) : null,
     );
-    if (chat.username.isEmpty || chat.isRequest) return avatar;
+    // v1.6.0: only Note to self (empty username) has no dot —
+    // pending requests are 1-1 chats and show the dot too.
+    if (chat.username.isEmpty) return avatar;
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -3049,7 +3174,12 @@ class _PresenceAvatar extends StatelessWidget {
         Positioned(
           right: 0,
           bottom: 0,
-          child: PresenceDot(online: online, pulse: pulse),
+          child: PresenceDot(
+            online: online,
+            pulse: pulse,
+            dotSize: dotSize,
+            boxSize: dotSize * 2,
+          ),
         ),
       ],
     );

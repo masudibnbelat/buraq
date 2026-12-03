@@ -3,7 +3,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import 'api_client.dart';
@@ -37,19 +36,18 @@ class MediaDownloader {
   /// on "Tap to download" until the chat was reopened.
   static final Map<String, Future<(ChatMessage?, bool)>> _inFlight = {};
 
-  /// Auto-download setting (v1.4.37, Settings → Chat): ON by
-  /// default, for Wi-Fi and mobile data alike. OFF means media
-  /// waits for an explicit tap. Key shared with SettingsScreen.
-  static const autoDownloadKey = 'auto_download_media_v1';
-
-  static Future<bool> shouldAutoDownload() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getBool(autoDownloadKey) ?? true;
-    } catch (_) {
-      return true;
-    }
-  }
+  /// Auto-download is ALWAYS ON by design (v1.6.0): there is no
+  /// setting and no OFF state — every received photo / video /
+  /// voice / document downloads the moment it arrives, on Wi-Fi
+  /// and mobile data alike, so "Tap to download" never appears
+  /// as the normal state. Files land ONLY in private app storage
+  /// (getApplicationDocumentsDirectory()/media, see _mediaDir)
+  /// and NEVER in the gallery; gallery export happens ONLY via
+  /// the manual Save action (Gal.putImage/putVideo in
+  /// image_viewer.dart, Gal.putImageBytes in avatar_viewer.dart).
+  /// Kept as an async method (same signature) so the existing
+  /// callers in Home/ChatScreen keep compiling unchanged.
+  static Future<bool> shouldAutoDownload() async => true;
 
   static String _extFor(ChatMessage m) {
     return switch (m.mediaKind) {

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'responsive.dart';
@@ -288,12 +289,22 @@ class SectionTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
+      // v1.6.0: % padding — 4% of width horizontal, 2% of height
+      // top, 0.8% bottom (was 16 / 20 / 16 / 8 fixed).
+      padding: EdgeInsets.fromLTRB(
+        Responsive.wPct(context, 0.04),
+        Responsive.hPct(context, 0.02),
+        Responsive.wPct(context, 0.04),
+        Responsive.hPct(context, 0.008),
+      ),
       child: Text(
         text,
         style: TextStyle(
           color: Theme.of(context).colorScheme.primary,
           fontWeight: FontWeight.bold,
+          // v1.6.0: % size — 4.2% of width (15 on a 360px phone),
+          // capped at 17.
+          fontSize: math.min(Responsive.wPct(context, 0.042), 17.0),
         ),
       ),
     );

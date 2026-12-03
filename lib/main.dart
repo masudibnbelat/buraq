@@ -15,11 +15,13 @@ import 'screens/welcome_screen.dart';
 import 'screens/home_screen.dart';
 import 'services/app_lock_service.dart';
 import 'services/auth_service.dart';
+import 'services/battery_optimization_service.dart';
 import 'services/call_service.dart';
 import 'services/chat_service.dart';
 import 'services/fcm_service.dart';
 import 'services/friend_requests.dart';
 import 'services/notification_service.dart';
+import 'services/pending_incoming_call.dart';
 import 'services/share_service.dart';
 import 'theme/app_theme.dart';
 
@@ -130,19 +132,23 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       final caller = _fcmSenderName(data);
       final username = _fcmSenderUsername(data);
       final isVideo = data['is_video'] == 'true';
-      // Remember when this caller rang (v1.1.35): a 'missed_call'
-      // push arriving within ~25 s of it was sent at offer time,
-      // not after a real miss — the missed_call branch below
-      // drops it. The background isolate cannot read CallService
-      // state, so this timestamp in SharedPreferences is the
-      // bridge. Failures are swallowed: worst case the guard just
-      // does not apply for that push.
+      // v1.6.0 (item 9): SAVE the pending call, not just the
+      // ring timestamp. The tap / cold-start path adopts this
+      // record into a real ringing call; without the save, a
+      // killed app had nothing to join — the offer only existed
+      // in memory after the socket forwarded it.
       if (username.isNotEmpty) {
         try {
           final prefs = await SharedPreferences.getInstance();
           await prefs.setInt(
             'last_call_push_$username',
             DateTime.now().millisecondsSinceEpoch,
+          );
+          await PendingIncomingCall.save(
+            callerUsername: username,
+            callerName: caller,
+            isVideo: isVideo,
+            callId: data['call_id'] as String? ?? '',
           );
         } catch (_) {}
       }
@@ -161,6 +167,11 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
             largeIcon: DrawableResourceAndroidBitmap('ic_app_logo'),
             ongoing: true,
             fullScreenIntent: true,
+            // v1.6.0 (item 9): green Answer / red Decline actions
+            // — same pair as CallScreen, not a bare notification.
+            // Both launch the app into the main isolate, where
+            // NotificationService routes the action id.
+            actions: NotificationService.callActions,
             category: AndroidNotificationCategory.call,
             visibility: NotificationVisibility.public,
           ),
@@ -243,6 +254,15 @@ Future<void> main() async {
       username: AuthService.instance.username ?? '',
     );
     CallService.instance.ensureListening();
+    // v1.6.0 (item 10) — REJOIN ON COLD START: Home only mounts
+    // after the app lock is cleared, so a relaunch after a
+    // swipe-away used to wait for Home to try the rejoin — and
+    // the window could expire under the lock screen. Start the
+    // rejoin here, behind the lock screen if needed; Home's own
+    // _maybeRejoinCall no-ops once this one has started
+    // (tryRejoin returns false unless status is idle), and pushes
+    // CallScreen when the call is live again.
+    unawaited(CallService.instance.tryRejoinPersistedCall());
   }
   // v1.1.29 — FCM listeners + first token registration (only sends
   // the token when logged in; unawaited, never blocks startup).
@@ -256,6 +276,8 @@ Future<void> main() async {
   unawaited(
     NotificationService.instance.init().then((_) {
       NotificationService.instance.onNotificationTap = handleNotificationTap;
+      NotificationService.instance.onCallAction =
+          handleCallNotificationAction;
     }),
   );
 }
@@ -276,10 +298,150 @@ Future<void> _drainInitialMessage() async {
     final message = await FirebaseMessaging.instance.getInitialMessage();
     if (message == null) return;
     print('Buraq: FCM initial message type=${message.data['type'] ?? ''}');
+    // v1.6.0 (item 9): a tap on the FCM system notification
+    // (not on the app's own local notification) launches the app
+    // WITHOUT the background handler ever running — so the
+    // pending call was never saved. Save it here from the
+    // message data itself, or the tap below has nothing to adopt.
+    if (message.data['type'] == 'call') {
+      final username =
+          message.data['from_user'] as String? ??
+          message.data['from'] as String? ??
+          '';
+      if (username.isNotEmpty) {
+        await PendingIncomingCall.save(
+          callerUsername: username,
+          callerName:
+              message.data['from_name'] as String? ?? username,
+          isVideo: message.data['is_video'] == 'true',
+          callId: message.data['call_id'] as String? ?? '',
+        );
+      }
+    }
     final payload = FcmService.payloadFor(message);
     if (payload != null) await handleNotificationTap(payload);
   } catch (e) {
     print('Buraq: FCM initial message handling failed: $e');
+  }
+}
+
+/// The notification (if any) that launched the app from fully
+/// closed, via the local-notifications plugin (v1.6.0, item 9).
+/// This is the path a tap on the app's OWN incoming-call
+/// notification takes when the app was killed — including taps on
+/// its green Answer / red Decline actions, which carry an action
+/// id the FCM initial-message path cannot see. Never throws.
+/// Dedupe is by CallService's `incoming` claim flag (see
+/// [handleNotificationTap]): a tap already handled through
+/// [_drainInitialMessage] is a no-op here.
+Future<void> _drainLaunchNotification() async {
+  try {
+    final response =
+        await NotificationService.instance.getLaunchNotificationResponse();
+    if (response == null) return;
+    final payload = response.payload;
+    if (payload == null || payload.isEmpty) return;
+    final actionId = response.actionId;
+    if (actionId != null && actionId.isNotEmpty) {
+      await handleCallNotificationAction(actionId, payload);
+      return;
+    }
+    await handleNotificationTap(payload);
+  } catch (e) {
+    print('Buraq: launch notification handling failed: $e');
+  }
+}
+
+/// A stored pending incoming call, adopted on a NORMAL launch
+/// (v1.6.0, item 9): the push rang while the app was closed and
+/// the user opened Buraq from the launcher icon instead of
+/// tapping the notification. Without this the ringing call sat
+/// on Home with no screen until the socket forwarded the offer.
+/// No-op when there is no fresh pending call, when the user is
+/// not logged in, or when the call is already ringing on screen.
+Future<void> _drainPendingIncomingCall() async {
+  try {
+    if (!AuthService.instance.isLoggedIn) return;
+    final call = CallService.instance;
+    if (call.status.value != CallStatus.idle) return;
+    // Never adopt over the top of a tap that is already being
+    // handled — the tap path below claims `incoming` itself.
+    final pending = await PendingIncomingCall.load();
+    if (pending == null) return;
+    if (pending.callerUsername.isEmpty) return;
+    await PendingIncomingCall.clear();
+    final adopted = call.adoptPendingIncomingCall(
+      callerUsername: pending.callerUsername,
+      callerName: pending.callerName,
+      isVideo: pending.isVideo,
+      receivedAt: pending.receivedAt,
+    );
+    if (!adopted) return;
+    // Claim the screen push (same flag the tap path uses) so a
+    // second drain / the resume handler cannot stack a second
+    // CallScreen on top of this one.
+    call.incoming.value = false;
+    navigatorKey.currentState?.push(
+      MaterialPageRoute(builder: (_) => const CallScreen()),
+    );
+  } catch (e) {
+    print('Buraq: pending incoming call handling failed: $e');
+  }
+}
+
+/// A notification ACTION tap: the green Answer / red Decline
+/// buttons on the incoming-call notification (v1.6.0, item 9).
+/// Answer opens the ringing call screen and answers it (at once
+/// when the offer is already here, via auto-answer when it is
+/// still on its way); Decline sends the decline signal so the
+/// caller hears "declined" instead of ringing for 30 s. A
+/// Decline tapped before the offer arrived is queued — the offer
+/// handler declines it when it lands. Never throws; anything
+/// that is not a live call tap just leaves the user on Home.
+Future<void> handleCallNotificationAction(
+  String actionId,
+  String payload,
+) async {
+  if (!payload.startsWith('incoming_call:')) return;
+  final username = payload.substring('incoming_call:'.length);
+  if (username.isEmpty) return;
+  final call = CallService.instance;
+  if (actionId == 'decline_call') {
+    await NotificationService.instance.cancelCall();
+    if (call.status.value == CallStatus.incoming &&
+        call.peerUsername == username) {
+      // declineIncoming writes the callee-side missed row, so
+      // the queued copy must say so — otherwise the offer path
+      // would write a second row for the same call.
+      await PendingIncomingCall.saveQueuedDecline(
+        callerUsername: username,
+        callId: '',
+        rowWritten: true,
+      );
+      call.declineIncoming();
+    } else {
+      // No live ringing state (app woken only by the action):
+      // queue the decline for the offer handler, and drop the
+      // stored pending call — it was just declined.
+      await PendingIncomingCall.saveQueuedDecline(
+        callerUsername: username,
+        callId: '',
+        rowWritten: false,
+      );
+      await PendingIncomingCall.clearIfCaller(username);
+    }
+    return;
+  }
+  if (actionId != 'answer_call') return;
+  // Green Answer: the user already said "answer". Remember it so
+  // the offer handler answers at once when the forwarded offer
+  // lands, then open the ringing screen like a body tap. If the
+  // offer is already here (live ringing call), answer right now.
+  call.requestAutoAnswer(username);
+  await handleNotificationTap(payload);
+  if (call.status.value == CallStatus.incoming &&
+      call.peerUsername == username) {
+    unawaited(call.acceptIncoming());
   }
 }
 
@@ -309,13 +471,35 @@ Future<void> handleNotificationTap(String payload) async {
       nav.push(MaterialPageRoute(builder: (_) => const CallScreen()));
       return;
     }
-    // PUSH-TO-RING (v1.1.30): the offer has NOT arrived yet — the
-    // tap only woke the app, and the stored offer is forwarded
-    // when the socket connects. Do NOT require CallStatus.incoming
-    // here: just stay on Home and let the offer drive CallScreen
-    // (Home / resume handler) when it arrives. A call that already
-    // ended / was answered elsewhere lands here too — Home either
-    // way.
+    // v1.6.0 (item 9): PUSH-TO-RING, ADOPTED. The offer has NOT
+    // arrived yet — the tap only woke the app — but the FCM push
+    // saved who is calling, so adopt that record into a real
+    // ringing call and open CallScreen NOW (green Receive / red
+    // Decline, ringing, no-answer timer) instead of landing on
+    // Home with nothing to join. The stored offer is forwarded
+    // when the socket connects and completes the call; a call
+    // that already ended / was answered elsewhere lands on Home
+    // either way. Not logged in (stale token): there is no
+    // socket to forward the offer, so do not ring either.
+    if (AuthService.instance.isLoggedIn) {
+      final pending = await PendingIncomingCall.consumeFor(username);
+      if (pending != null) {
+        final adopted = call.adoptPendingIncomingCall(
+          callerUsername: pending.callerUsername,
+          callerName: pending.callerName,
+          isVideo: pending.isVideo,
+          receivedAt: pending.receivedAt,
+        );
+        if (adopted) {
+          call.incoming.value = false;
+          nav.push(MaterialPageRoute(builder: (_) => const CallScreen()));
+          return;
+        }
+      }
+    }
+    // No stored pending call (expired, or the push never saved
+    // one): stay on Home and let the offer drive CallScreen
+    // (Home / resume handler) when it arrives, as before.
     return;
   }
   if (payload.startsWith('message:')) {
@@ -428,11 +612,24 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   /// When the app was last backgrounded (null = never / in use).
   DateTime? _backgroundedAt;
 
+  /// One-time prompt guards (v1.6.0): the full-screen-intent
+  /// dialog (item 9) and the battery-exemption dialog (item 10)
+  /// are each shown at most once ever — a flag in
+  /// SharedPreferences, plus an in-memory guard so two triggers
+  /// racing on the same launch cannot show the same dialog twice.
+  bool _fsiPromptRunning = false;
+  bool _batteryPromptScheduled = false;
+
   @override
   void initState() {
     super.initState();
     themeController = widget.themeController;
     WidgetsBinding.instance.addObserver(this);
+    // v1.6.0 (item 10): when the first call connects, ask once
+    // for the battery-optimisation exemption — it is what keeps
+    // a live call alive on realme/ColorOS after the app is
+    // closed. The listener is removed in dispose().
+    CallService.instance.status.addListener(_maybePromptBatteryExemption);
     // Permissions are asked once, after the first frame, and never
     // awaited — startup never blocks on a dialog. v1.1.26: init()
     // is awaited FIRST so the permission request cannot race ahead
@@ -440,7 +637,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(
         NotificationService.instance.init().then(
-          (_) => NotificationService.instance.requestPermissions(),
+          (_) => _requestPermissionsWithFsiPrompt(),
         ),
       );
       // A notification tap that launched the app cold was queued
@@ -454,11 +651,155 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       // payload, so the tapped chat/call never opened. Routed
       // through the same handleNotificationTap as every other tap.
       unawaited(_drainInitialMessage());
+      // v1.6.0 (item 9): the same tap, via the local-notifications
+      // plugin — including Answer / Decline action taps, which
+      // the FCM path cannot see. Dedupe is by CallService's
+      // `incoming` claim flag, so a tap handled twice still
+      // pushes CallScreen only once.
+      unawaited(_drainLaunchNotification());
+      // v1.6.0 (item 9): opened from the launcher icon while a
+      // call was ringing — adopt the stored pending call instead
+      // of sitting on Home.
+      unawaited(_drainPendingIncomingCall());
+    });
+  }
+
+  /// Notification permissions + the one-time full-screen-intent
+  /// prompt (v1.6.0, item 9). On Android 14+ a closed-app call
+  /// only rings full-screen when the user granted the
+  /// full-screen-intent permission; without it the call is a
+  /// quiet heads-up banner the user can miss. The prompt explains
+  /// that ONCE (SharedPreferences flag) and, on "Open Settings",
+  /// calls the normal permission request — which opens the system
+  /// full-screen-intent page only when the permission is not
+  /// already granted. On later launches the full-screen request
+  /// is skipped entirely: re-requesting it would yank the user to
+  /// Settings on every cold start.
+  Future<void> _requestPermissionsWithFsiPrompt() async {
+    if (_fsiPromptRunning) return;
+    _fsiPromptRunning = true;
+    try {
+      if (!_loggedIn) {
+        unawaited(
+          NotificationService.instance.requestPermissions(
+            includeFullScreenIntent: false,
+          ),
+        );
+        return;
+      }
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('fsi_prompt_shown_v1') == true) {
+        unawaited(
+          NotificationService.instance.requestPermissions(
+            includeFullScreenIntent: false,
+          ),
+        );
+        return;
+      }
+      await prefs.setBool('fsi_prompt_shown_v1', true);
+      if (!mounted) {
+        unawaited(
+          NotificationService.instance.requestPermissions(
+            includeFullScreenIntent: false,
+          ),
+        );
+        return;
+      }
+      final allow = await showDialog<bool>(
+        context: context,
+        barrierDismissible: true,
+        builder: (context) => AlertDialog(
+          title: const Text('Calls when the app is closed'),
+          content: const Text(
+            'On Android 14 and newer, Buraq needs the full-screen permission to ring for incoming calls when the app is fully closed. Without it, a call only shows as a quiet banner you can miss. Open Settings to allow it.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Not now'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Open Settings'),
+            ),
+          ],
+        ),
+      );
+      if (allow == true) {
+        // Includes the full-screen request: opens the system
+        // page when not granted, no-op when already granted.
+        unawaited(NotificationService.instance.requestPermissions());
+      } else {
+        unawaited(
+          NotificationService.instance.requestPermissions(
+            includeFullScreenIntent: false,
+          ),
+        );
+      }
+    } catch (_) {
+      // Never block startup on a prompt that could not show.
+      unawaited(
+        NotificationService.instance.requestPermissions(
+          includeFullScreenIntent: false,
+        ),
+      );
+    } finally {
+      _fsiPromptRunning = false;
+    }
+  }
+
+  /// Battery-optimisation exemption prompt (v1.6.0, item 10):
+  /// fires once, when a call first connects. The foreground
+  /// service alone does not survive realme/ColorOS background
+  /// kills — the exemption is what lets the call keep going
+  /// after the app is swiped away. The dialog opens Android's
+  /// own exemption page ("Don't optimise"); "Not now" never
+  /// asks again. Never runs when the user is logged out, when
+  /// the exemption is already granted, or when the prompt was
+  /// already shown once.
+  void _maybePromptBatteryExemption() {
+    if (CallService.instance.status.value != CallStatus.connected) return;
+    if (!_loggedIn) return;
+    if (_batteryPromptScheduled) return;
+    _batteryPromptScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (prefs.getBool('battery_opt_prompt_shown_v1') == true) return;
+        await prefs.setBool('battery_opt_prompt_shown_v1', true);
+        if (!mounted) return;
+        if (await BatteryOptimizationService.instance.isExempt()) return;
+        if (!mounted) return;
+        final allow = await showDialog<bool>(
+          context: context,
+          barrierDismissible: true,
+          builder: (context) => AlertDialog(
+            title: const Text('Keep calls alive when the app is closed'),
+            content: const Text(
+              'Android can stop Buraq in the background to save battery — on some phones (including realme) that cuts a live call when the app is swiped away. Allow Buraq to run without battery optimisation so your calls keep going.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('Not now'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('Allow'),
+              ),
+            ],
+          ),
+        );
+        if (allow == true) {
+          await BatteryOptimizationService.instance.requestExemption();
+        }
+      } catch (_) {}
     });
   }
 
   @override
   void dispose() {
+    CallService.instance.status.removeListener(_maybePromptBatteryExemption);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -626,6 +967,13 @@ class _SignalCloneAppState extends State<SignalCloneApp>
                       // Just signed in: the lock (if set) applies from
                       // the next backgrounding, not immediately.
                       _locked = false;
+                    });
+                    // v1.6.0 (item 9): the full-screen-intent prompt
+                    // only runs for logged-in users — offer it now
+                    // that there is a session (once ever; the flag
+                    // inside guards a second showing).
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      unawaited(_requestPermissionsWithFsiPrompt());
                     });
                   },
                 ),

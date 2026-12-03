@@ -13,6 +13,7 @@ import 'chat_service.dart';
 import 'chat_store.dart';
 import 'local_db.dart';
 import 'notification_service.dart';
+import 'pending_incoming_call.dart';
 import 'turn_credentials.dart';
 
 enum CallStatus { idle, calling, incoming, connected, ended }
@@ -97,6 +98,14 @@ class CallService {
 
   static const _noAnswerTimeout = Duration(seconds: 30);
 
+  /// Answered-but-still-connecting timeout (v1.6.0): 45 s, longer
+  /// than the 30 s no-answer window. TURN gathering over mobile
+  /// data — TCP/TLS allocation, then DTLS — routinely takes
+  /// longer than 30 s, so the old shared 30 s timer could kill a
+  /// call (or spend its one ICE restart) while the first gather
+  /// was still in flight. The no-answer case keeps 30 s.
+  static const _connectingTimeout = Duration(seconds: 45);
+
   final ValueNotifier<CallStatus> status = ValueNotifier(CallStatus.idle);
 
   /// True when an offer arrived while idle. Home shows the call
@@ -148,8 +157,20 @@ class CallService {
   /// of the other side getting a hangup. `savedAtMs` is refreshed
   /// on every save, so the rejoin window runs from the last time
   /// the call was known alive, not from when the call started.
+  ///
+  /// v1.6.0 (item 10): the window is 10 minutes, not 2. The peer
+  /// never ends the call when this side's socket drops (the server
+  /// sends no hangup on disconnect, and ICE `disconnected` after
+  /// `connected` never ends a call here either), so a longer
+  /// window is safe — and 2 minutes was too short for a real
+  /// kill: unlock the phone, find the notification, reopen the
+  /// app, wait for the socket, and the window was already gone.
+  /// A rejoin to a call the peer already ended is ignored by the
+  /// peer (its status is idle) and fails locally on the connecting
+  /// timeout, so a stale window costs one failed rejoin, never a
+  /// ghost call.
   static const _persistedCallKey = 'active_call_v1';
-  static const _rejoinWindow = Duration(seconds: 120);
+  static const _rejoinWindow = Duration(minutes: 10);
 
   final RTCVideoRenderer localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
@@ -176,6 +197,26 @@ class CallService {
   /// video even though the PeerConnection was still alive.
   MediaStream? _remoteStream;
   Map<String, dynamic>? _pendingOffer;
+
+  /// True while an incoming call adopted from the stored pending
+  /// call (v1.6.0, item 9) is ringing WITHOUT its offer SDP yet:
+  /// the FCM push woke the app, but the socket has not forwarded
+  /// the stored offer. [acceptIncoming] waits briefly for the
+  /// offer instead of failing at once, and the offer handler
+  /// fills [_pendingOffer] in instead of declining as "busy".
+  /// Cleared on every end path (see [_resetState]/[_cleanup]).
+  bool _awaitingOffer = false;
+
+  /// Auto-answer requested from the notification's green Answer
+  /// action (v1.6.0, item 9): the user already said "answer",
+  /// so when the forwarded offer lands the call is answered at
+  /// once instead of waiting for a second tap on Receive. Only
+  /// valid for [_autoAnswerPeer] and only until
+  /// [_autoAnswerUntil] (30 s, the server's pending-call
+  /// lifetime) — a stale flag must never answer a later call.
+  /// Cleared on every end path.
+  String _autoAnswerPeer = '';
+  DateTime? _autoAnswerUntil;
 
   /// ICE candidates that arrived before the remote description was
   /// set (very common: candidates trickle in while the offer/answer
@@ -206,6 +247,7 @@ class CallService {
   StreamSubscription<String>? _offlineSub;
   StreamSubscription<String>? _peerRingingSub;
   Timer? _noAnswerTimer;
+  Timer? _iceDisconnectedTimer;
   Timer? _elapsedTimer;
   Timer? _autoResetTimer;
 
@@ -328,10 +370,19 @@ class CallService {
   /// gathering so a failed call can be diagnosed from the log —
   /// 0 relay candidates = the TURN server refused allocation,
   /// which is the prime suspect for "stuck on Connecting…".
-  /// Reset in _setupPeerConnection.
+  /// Reset in _setupPeerConnection and in _doIceRestart, so the
+  /// counts (and _iceFailureReason) always describe the LATEST
+  /// gather, not the first failed one.
   int _iceHostCount = 0;
   int _iceSrflxCount = 0;
   int _iceRelayCount = 0;
+
+  /// True while the ICE layer is in `disconnected` (v1.6.0): the
+  /// 10 s grace timer in onIceConnectionState only spends the one
+  /// restart if ICE is STILL disconnected when it fires — if the
+  /// checks recovered to `checking`/`connected` meanwhile, the
+  /// restart must not interrupt the recovering pair.
+  bool _iceDisconnected = false;
 
   /// True once the user picked an audio route by hand in this
   /// call (audio sheet / speaker toggle, v1.4.11): the
@@ -611,18 +662,134 @@ class CallService {
     }
   }
 
+  /// Adopt a stored pending incoming call into a real ringing
+  /// call (v1.6.0, item 9 — the closed-app path). The FCM push
+  /// woke the app and [PendingIncomingCall] saved who is calling;
+  /// this turns that record into status `incoming` with the
+  /// ringtone, the persistent full-screen notification and the
+  /// no-answer timer, so CallScreen opens with its green Receive
+  /// / red Decline buttons and the forwarded offer completes it
+  /// when the socket connects. Returns false when there is no
+  /// call to adopt (busy, or the server's 30 s window is nearly
+  /// gone — then the missed-call path owns it, not a ringing
+  /// screen that can never be answered).
+  ///
+  /// The caller consumes (deletes) the stored record first; this
+  /// method only reads the values it is given.
+  bool adoptPendingIncomingCall({
+    required String callerUsername,
+    required String callerName,
+    required bool isVideo,
+    required DateTime receivedAt,
+  }) {
+    if (status.value != CallStatus.idle) return false;
+    if (callerUsername.isEmpty) return false;
+    // The server expires the pending call 30 s after the offer;
+    // with under ~3 s left the offer cannot arrive and be
+    // answered in time — do not ring for a call that is already
+    // a missed call server-side.
+    final remaining = const Duration(seconds: 30) -
+        DateTime.now().difference(receivedAt);
+    if (remaining < const Duration(seconds: 3)) return false;
+    ensureListening();
+    peerUsername = callerUsername;
+    peerDisplayName = callerName;
+    this.isVideo = isVideo;
+    _pendingOffer = null;
+    _awaitingOffer = true;
+    endReason = '';
+    _wasAnswered = false;
+    _wasConnected = false;
+    _iAmCaller = false;
+    _callId =
+        'in_${callerUsername}_${receivedAt.millisecondsSinceEpoch}';
+    _incomingSince = receivedAt;
+    status.value = CallStatus.incoming;
+    incoming.value = true;
+    unawaited(_playRing('ringtone.wav'));
+    // Tell the caller the phone is ringing (v1.1.34): their
+    // screen switches from "Calling…" to "Ringing…" while the
+    // offer is still on its way to this phone.
+    _sendSignal({
+      'kind': 'ringing',
+      'from': _myUsername,
+    });
+    // The notification may not be up yet on this path (a tap on
+    // the FCM system notification, not on the local one): re-show
+    // it so the ringing call has its Answer / Decline actions.
+    // Same id as the FCM path, so this only updates it.
+    unawaited(
+      NotificationService.instance.showIncomingCall(
+        callerName: callerName,
+        callerUsername: callerUsername,
+        isVideo: isVideo,
+      ),
+    );
+    // No-answer timer for the time LEFT in the server's window,
+    // not a fresh 30 s — the caller's 30 s started at the offer.
+    _noAnswerTimer?.cancel();
+    _noAnswerTimer = Timer(remaining, () {
+      if (status.value == CallStatus.incoming && _awaitingOffer) {
+        unawaited(_endLocally('No answer'));
+      }
+    });
+    if (isVideo) unawaited(startPreAnswerPreview());
+    return true;
+  }
+
+  /// The notification's green Answer action was tapped for [peer]
+  /// (v1.6.0, item 9): answer as soon as the forwarded offer
+  /// lands, instead of waiting for a second tap on Receive.
+  /// Harmless when no offer ever arrives — the flag expires with
+  /// the server's 30 s window and is cleared on every end path.
+  void requestAutoAnswer(String peer) {
+    if (peer.isEmpty) return;
+    _autoAnswerPeer = peer;
+    _autoAnswerUntil = DateTime.now().add(const Duration(seconds: 30));
+  }
+
   /// Accept the pending incoming offer. Returns false on failure.
   /// While it runs, [accepting] is true (CallScreen spinner). On
   /// failure the screen stays up with [lastError] — the old code
   /// dropped status to idle, the screen died, and the user felt
   /// the Receive button did nothing.
   Future<bool> acceptIncoming() async {
-    if (status.value != CallStatus.incoming || _pendingOffer == null) {
+    if (status.value != CallStatus.incoming) {
       lastError = 'No incoming call to answer.';
       return false;
     }
+    // One accept at a time (v1.6.0, item 9): the notification
+    // Answer action and the offer handler's auto-answer can both
+    // trigger an accept for the same call — a second concurrent
+    // accept would build a second peer connection and send a
+    // second answer. CallScreen also disables Receive while
+    // [accepting] is true, so this guards the button too.
+    if (accepting.value) return false;
     accepting.value = true;
     try {
+      // v1.6.0 (item 9): the call was adopted from the stored
+      // pending call and its offer is still on its way from the
+      // socket — the green Receive button must not fail at once
+      // with "No incoming call to answer" for a call that is
+      // visibly ringing. Wait briefly (the offer normally lands
+      // 1–2 s after the socket connects); the spinner shows while
+      // waiting, and only a real timeout fails with a retryable
+      // message instead of killing the screen.
+      if (_pendingOffer == null && _awaitingOffer) {
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (_pendingOffer == null &&
+            _awaitingOffer &&
+            status.value == CallStatus.incoming &&
+            DateTime.now().isBefore(deadline)) {
+          await Future.delayed(const Duration(milliseconds: 200));
+        }
+      }
+      if (_pendingOffer == null) {
+        lastError = _awaitingOffer
+            ? 'Still connecting — the call offer is on its way. Tap Receive again.'
+            : 'No incoming call to answer.';
+        return false;
+      }
       return await _acceptIncomingInner();
     } finally {
       accepting.value = false;
@@ -706,6 +873,10 @@ class CallService {
     final callId = _callId;
     final video = isVideo;
     incoming.value = false;
+    // v1.6.0 (item 9): the stored pending call for this caller
+    // is consumed — a later launch must not re-adopt a call
+    // that was just declined.
+    unawaited(PendingIncomingCall.clearIfCaller(peer));
     unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
     if (peerUsername.isNotEmpty) {
@@ -854,6 +1025,9 @@ class CallService {
     } catch (_) {}
     _autoResetTimer?.cancel();
     _autoResetTimer = null;
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _wasAnswered = false;
@@ -873,6 +1047,12 @@ class CallService {
     wiredAvailable.value = false;
     _lastHeadsetDeviceId = null;
     _routeBeforeHeadset = null;
+    // v1.6.0 (item 9): an adopted call that never got its offer,
+    // and a notification Answer tap, both die with the call —
+    // a stale flag must never answer a later call.
+    _awaitingOffer = false;
+    _autoAnswerPeer = '';
+    _autoAnswerUntil = null;
     unawaited(_stopRing());
     // The pre-answer camera (if it ever started) goes off here:
     // decline / timeout / auto-reset must never leave it running.
@@ -1510,6 +1690,9 @@ class CallService {
     _pc!.onConnectionState = (state) {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         _noAnswerTimer?.cancel();
+        _iceDisconnectedTimer?.cancel();
+        _iceDisconnectedTimer = null;
+        _iceDisconnected = false;
         // Connected — the ringback stops now.
         unawaited(_stopRing());
         if (status.value == CallStatus.calling ||
@@ -1538,13 +1721,47 @@ class CallService {
         unawaited(_tryIceRestartOrEnd());
       }
     };
-    // ICE connection-state logging (v1.1.30): the next
-    // connect-then-cut failure is diagnosed from the log — e.g.
-    // stuck at `checking` = no usable candidate pair (TURN
-    // blocked), `disconnected`/`failed` after `connected` = the
-    // network dropped the pair. No behaviour change.
+    // ICE connection-state logging (v1.1.30) + action (v1.6.0):
+    // `failed` used to be only logged here — the restart only
+    // fired from the PeerConnectionState handler or the
+    // connecting timeout, so a stuck ICE layer could sit at
+    // `failed`/`disconnected` while the call stayed on
+    // "Connecting…" until the timeout. Act on it directly: ICE
+    // `failed` spends the one restart at once; `disconnected`
+    // while still connecting (never connected) gets a 10 s grace
+    // to recover on its own, then spends the restart — but only
+    // if ICE is STILL disconnected when the timer fires
+    // (_iceDisconnected), so a recovering pair is never
+    // interrupted. After `connected` neither path can fire:
+    // _tryIceRestartOrEnd requires status `calling`.
     _pc!.onIceConnectionState = (state) {
       print('Buraq: ICE connection state: $state');
+      if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        _iceDisconnected = false;
+        _iceDisconnectedTimer?.cancel();
+        _iceDisconnectedTimer = null;
+        if (status.value == CallStatus.calling) {
+          unawaited(_tryIceRestartOrEnd());
+        }
+        return;
+      }
+      if (state ==
+          RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        if (status.value != CallStatus.calling) return;
+        _iceDisconnected = true;
+        _iceDisconnectedTimer?.cancel();
+        _iceDisconnectedTimer = Timer(const Duration(seconds: 10), () {
+          if (status.value == CallStatus.calling && _iceDisconnected) {
+            unawaited(_tryIceRestartOrEnd());
+          }
+        });
+        return;
+      }
+      // Any other state (new / checking / connected / completed
+      // / closed): not disconnected any more.
+      _iceDisconnected = false;
+      _iceDisconnectedTimer?.cancel();
+      _iceDisconnectedTimer = null;
     };
     // The local stream already exists here: _ensureLocalMedia
     // acquired it above (or the pre-answer preview did), so the
@@ -1653,8 +1870,54 @@ class CallService {
           _autoResetTimer = null;
           _resetState();
         }
+        // v1.6.0 (item 9): Decline was already tapped on the
+        // notification before this offer arrived (killed app, or
+        // socket not up yet). Do NOT ring: send the decline now
+        // so the caller hears "declined" instead of ringing for
+        // 30 s, and write the missed row only when the tap path
+        // did not already write one.
+        final queuedDecline =
+            await PendingIncomingCall.loadQueuedDeclineFor(from);
+        if (queuedDecline != null) {
+          await PendingIncomingCall.clearQueuedDecline();
+          await PendingIncomingCall.clearIfCaller(from);
+          ChatService.instance.sendSignal(
+            toUsername: from,
+            payload: {'kind': 'decline', 'from': _myUsername},
+          );
+          if (!queuedDecline.rowWritten) {
+            unawaited(
+              _writeCallHistoryRow(
+                peer: from,
+                callId:
+                    'in_${from}_${DateTime.now().millisecondsSinceEpoch}',
+                isMine: false,
+                label:
+                    'Missed ${(payload['isVideo'] as bool? ?? true) ? 'video' : 'voice'} call',
+                unreadDelta: 1,
+              ),
+            );
+          }
+          // The call may already be ringing on screen (adopted
+          // from the stored pending call): stop it. An idle
+          // phone has nothing to stop.
+          if (status.value == CallStatus.incoming) _resetState();
+          return;
+        }
         // Busy in another call — politely decline.
-        if (status.value != CallStatus.idle) {
+        // v1.6.0 (item 9): EXCEPT the offer an adopted pending
+        // call was waiting for — same caller, still incoming,
+        // still no offer SDP. That is not "busy", it is the
+        // offer this ringing call exists for: fall through and
+        // fill it in below. Without this exception the forwarded
+        // offer of every woken-up call was auto-declined here.
+        final wasAwaitingOffer =
+            status.value == CallStatus.incoming &&
+            _awaitingOffer &&
+            _pendingOffer == null &&
+            peerUsername == from;
+        final adoptedSince = wasAwaitingOffer ? _incomingSince : null;
+        if (status.value != CallStatus.idle && !wasAwaitingOffer) {
           ChatService.instance.sendSignal(
             toUsername: from,
             payload: {'kind': 'decline', 'from': _myUsername},
@@ -1715,6 +1978,47 @@ class CallService {
         // touch the camera. A camera failure here is swallowed:
         // the avatar stays and Receive retries media setup.
         if (isVideo) unawaited(startPreAnswerPreview());
+        // v1.6.0 (item 9): the real offer landed. The stored
+        // pending call served its purpose — clear it so a later
+        // launch never re-adopts this call.
+        unawaited(PendingIncomingCall.clearIfCaller(from));
+        if (wasAwaitingOffer) {
+          _awaitingOffer = false;
+          // The no-answer timer runs from the ADOPT time, not
+          // from the offer's arrival: the server's 30 s started
+          // at the offer, and a fresh 30 s here would ring past
+          // the caller's timeout. With under ~3 s left the call
+          // is already a missed call server-side — end it now
+          // instead of ringing for a dead call.
+          final since = adoptedSince;
+          if (since != null) {
+            _incomingSince = since;
+            final remaining =
+                const Duration(seconds: 30) -
+                DateTime.now().difference(since);
+            _noAnswerTimer?.cancel();
+            if (remaining > const Duration(seconds: 3)) {
+              _noAnswerTimer = Timer(remaining, () {
+                if (status.value == CallStatus.incoming) {
+                  unawaited(_endLocally('No answer'));
+                }
+              });
+            } else {
+              unawaited(_endLocally('No answer'));
+              return;
+            }
+          }
+          // The notification's green Answer action was tapped
+          // while this offer was on its way: answer now, no
+          // second tap on Receive needed.
+          if (_autoAnswerPeer == from &&
+              _autoAnswerUntil != null &&
+              DateTime.now().isBefore(_autoAnswerUntil!)) {
+            _autoAnswerPeer = '';
+            _autoAnswerUntil = null;
+            unawaited(acceptIncoming());
+          }
+        }
       case 'answer':
         if (status.value != CallStatus.calling) return;
         final sdp = payload['sdp'] as Map<String, dynamic>?;
@@ -1775,7 +2079,10 @@ class CallService {
         // caller) to re-offer with fresh ICE (v1.4.39). The
         // answerer cannot re-offer itself — role reversal would
         // break the negotiation — so the request comes here.
-        if (status.value == CallStatus.calling && _iAmCaller) {
+        // Only the peer in THIS call may ask (v1.6.0).
+        if (from == peerUsername &&
+            status.value == CallStatus.calling &&
+            _iAmCaller) {
           unawaited(_tryIceRestartOrEnd());
         }
         break;
@@ -1920,12 +2227,14 @@ class CallService {
   /// Connecting timeout (v1.4.39, single place — startCall, accept
   /// and the 'answer' case all used to carry their own copy of
   /// this timer). Never answered: the no-answer path (missed-call
-  /// envelope / 'cancel' when the peer rang via push). Answered
-  /// but still connecting after 30 s: ICE never paired — try one
-  /// ICE restart first, fail only if that also does not connect.
+  /// envelope / 'cancel' when the peer rang via push) after 30 s.
+  /// Answered but still connecting after 45 s (v1.6.0, was the
+  /// same 30 s): ICE never paired — try one ICE restart first,
+  /// fail only if that also does not connect.
   void _armConnectingTimeout() {
     _noAnswerTimer?.cancel();
-    _noAnswerTimer = Timer(_noAnswerTimeout, () {
+    final timeout = _wasAnswered ? _connectingTimeout : _noAnswerTimeout;
+    _noAnswerTimer = Timer(timeout, () {
       if (status.value != CallStatus.calling) return;
       if (!_wasAnswered) {
         // Never answered: the callee gets a missed-call row (the
@@ -1981,14 +2290,59 @@ class CallService {
     }
   }
 
-  /// Caller-side ICE restart (v1.4.39): a fresh offer with
-  /// iceRestart — the callee renegotiates in place (see the
-  /// 'offer' case), it is not a new call.
+  /// Caller-side ICE restart (v1.4.39, REAL restart since v1.6.0):
+  /// a fresh offer with iceRestart — the callee renegotiates in
+  /// place (see the 'offer' case), it is not a new call.
+  ///
+  /// BUG FOUND v1.6.0 — the v1.4.39 restart never restarted ICE.
+  /// It called `createOffer({'iceRestart': true})`, but
+  /// flutter_webrtc 1.7.0's Android side only reads `mandatory`
+  /// / `optional` sub-maps out of the constraints
+  /// (MediaConstraintsUtils.parseMediaConstraints) — a flat
+  /// `iceRestart` key is silently dropped, so the native
+  /// createOffer got EMPTY constraints and produced a plain
+  /// re-offer: same ufrag, same ICE credentials, no new
+  /// gathering, no new TURN allocation. The call then sat on
+  /// "Connecting…" through its one restart and failed exactly
+  /// as before. The fix passes the plugin's own format — the
+  /// legacy `IceRestart` mandatory key, alongside the default
+  /// OfferToReceiveAudio/Video keys — so libwebrtc actually
+  /// generates a new ufrag/pwd and re-gathers. Before the offer
+  /// it also pushes FRESH TURN credentials into the live
+  /// connection with setConfiguration (flutter_webrtc 1.7.0
+  /// exposes it; a failure there is swallowed and the restart
+  /// still goes ahead on the original config) and resets the
+  /// ICE gather counts, so _iceFailureReason describes the new
+  /// gather. The 24 h static-auth credential itself is not
+  /// "stale" inside one call — the fresh setConfiguration is
+  /// about a fresh TURN ALLOCATION, not expiry.
   Future<void> _doIceRestart() async {
     if (_pc == null || status.value != CallStatus.calling) return;
     _iceRestartTried = true;
     try {
-      final offer = await _pc!.createOffer({'iceRestart': true});
+      // Fresh TURN credentials + fresh allocation on the live
+      // connection (v1.6.0). Best-effort: if the plugin rejects
+      // it, the IceRestart offer below still goes ahead.
+      try {
+        await _pc!.setConfiguration({
+          'iceServers': TurnCredentials.iceServers(),
+          'iceTransportPolicy': 'all',
+          'sdpSemantics': 'unified-plan',
+        });
+      } catch (e) {
+        print('Buraq: ICE restart setConfiguration failed: $e');
+      }
+      _iceHostCount = 0;
+      _iceSrflxCount = 0;
+      _iceRelayCount = 0;
+      final offer = await _pc!.createOffer({
+        'mandatory': {
+          'OfferToReceiveAudio': true,
+          'OfferToReceiveVideo': true,
+          'IceRestart': true,
+        },
+        'optional': [],
+      });
       await _pc!.setLocalDescription(offer);
       _sendSignal({
         'kind': 'offer',
@@ -2373,6 +2727,9 @@ class CallService {
       await _pipChannel.invokeMethod<bool>('setPipEnabled', {'enabled': false});
     } catch (_) {}
     _noAnswerTimer?.cancel();
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _elapsedTimer?.cancel();
@@ -2390,6 +2747,12 @@ class CallService {
     _routeManuallySet = false;
     peerRinging.value = false;
     incoming.value = false;
+    // v1.6.0 (item 9): same as [_resetState] — a stale
+    // awaiting-offer / auto-answer flag must never survive the
+    // end of a call into the next one.
+    _awaitingOffer = false;
+    _autoAnswerPeer = '';
+    _autoAnswerUntil = null;
     unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
     unawaited(_stopCallForegroundService());

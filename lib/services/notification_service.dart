@@ -123,6 +123,48 @@ class NotificationService {
   /// Null = no handler wired yet (tap just opens the app).
   void Function(String payload)? onNotificationTap;
 
+  /// Notification ACTION taps (v1.6.0, item 9): the green Answer /
+  /// red Decline buttons on the incoming-call notification.
+  /// main.dart sets this to handleCallNotificationAction.
+  /// `actionId` is 'answer_call' or 'decline_call' (see
+  /// [callActions]); `payload` is the same
+  /// `incoming_call:<username>` string a body tap carries.
+  void Function(String actionId, String payload)? onCallAction;
+
+  /// Answer / Decline actions on the incoming-call notification
+  /// (v1.6.0, item 9 — the clarification: the closed-app call
+  /// MUST have a green RECEIVE/Answer button and a red
+  /// DECLINE/Cancel button, same pair as CallScreen's green
+  /// Receive / red Decline, not a bare notification with only a
+  /// tap). `showsUserInterface: true` on both: tapping an action
+  /// launches the app into the main isolate, where
+  /// [onCallAction] fires with the action id — without it the
+  /// tap would go to the background isolate, which has no
+  /// socket / call state and could do nothing with it.
+  /// Answer does NOT cancel the notification (`cancelNotification:
+  /// false`): the ringing notification stays up while the call
+  /// screen waits for the forwarded offer, and is cancelled by
+  /// accept / decline / timeout through [cancelCall] like every
+  /// other end path. Decline cancels it at once. The colours are
+  /// Colors.green / Colors.red as raw values (this file does not
+  /// import material): green = answer, red = decline.
+  static const callActions = <AndroidNotificationAction>[
+    AndroidNotificationAction(
+      'answer_call',
+      'Answer',
+      titleColor: Color(0xFF4CAF50),
+      showsUserInterface: true,
+      cancelNotification: false,
+    ),
+    AndroidNotificationAction(
+      'decline_call',
+      'Decline',
+      titleColor: Color(0xFFF44336),
+      showsUserInterface: true,
+      cancelNotification: true,
+    ),
+  ];
+
   /// init() only initialises the plugin — it never asks for
   /// permissions. The permission dialogs live in [requestPermissions],
   /// called once after the first frame (fire-and-forget from main),
@@ -140,6 +182,16 @@ class NotificationService {
         onDidReceiveNotificationResponse: (response) {
           final payload = response.payload;
           if (payload != null && payload.isNotEmpty) {
+            // v1.6.0: an action tap (Answer / Decline on the
+            // incoming-call notification) carries its action id —
+            // route it to onCallAction, not to the plain body-tap
+            // handler, or Answer and Decline would be
+            // indistinguishable from a tap on the notification.
+            final actionId = response.actionId;
+            if (actionId != null && actionId.isNotEmpty) {
+              onCallAction?.call(actionId, payload);
+              return;
+            }
             onNotificationTap?.call(payload);
           }
         },
@@ -157,7 +209,18 @@ class NotificationService {
   /// and this post-frame, so the race skipped the permission
   /// dialog entirely on Android 13+ and no notification ever
   /// appeared. Now it waits for init (up to ~2s) first.
-  Future<void> requestPermissions() async {
+  ///
+  /// v1.6.0: [includeFullScreenIntent] is false on every launch
+  /// after the one-time prompt (main.dart): on Android 14+ the
+  /// plugin OPENS the system full-screen-intent settings page
+  /// whenever the permission is not granted, so re-requesting it
+  /// on every cold start used to yank the user to Settings on
+  /// every launch. The one-time dialog in main.dart is the only
+  /// place that asks for it now; later launches only ask for the
+  /// notification permission.
+  Future<void> requestPermissions({
+    bool includeFullScreenIntent = true,
+  }) async {
     if (kIsWeb) return;
     if (!await _ensureReady()) return;
     // Android 13+: ask once.
@@ -168,6 +231,7 @@ class NotificationService {
           >()
           ?.requestNotificationsPermission();
     } catch (_) {}
+    if (!includeFullScreenIntent) return;
     // Android 14+: full-screen intent needs its own permission.
     // If denied, the call still shows as a high-priority heads-up
     // notification instead of full-screen.
@@ -178,6 +242,25 @@ class NotificationService {
           >()
           ?.requestFullScreenIntentPermission();
     } catch (_) {}
+  }
+
+  /// The notification (if any) that launched the app from fully
+  /// closed (v1.6.0, item 9). The plugin's callback does not
+  /// reliably fire for a launch tap, so main.dart drains this
+  /// after init: it carries the same payload as a live tap, PLUS
+  /// the action id when the user tapped Answer / Decline instead
+  /// of the notification body. Null when the app was not launched
+  /// by a notification.
+  Future<NotificationResponse?> getLaunchNotificationResponse() async {
+    if (kIsWeb) return null;
+    if (!await _ensureReady()) return null;
+    try {
+      final details = await _plugin.getNotificationAppLaunchDetails();
+      if (details?.didNotificationLaunchApp != true) return null;
+      return details?.notificationResponse;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Stable id per chat, so a message in one chat never overwrites
@@ -221,8 +304,12 @@ class NotificationService {
         // Ongoing + full-screen: cannot be swiped away, opens the
         // incoming-call UI even from the lock screen / background.
         // Sound still follows the system (no custom sound set).
+        // v1.6.0: green Answer / red Decline actions (callActions)
+        // — the closed-app call has the same pair as CallScreen,
+        // not just a tap.
         ongoing: true,
         fullScreenIntent: true,
+        actions: callActions,
         category: AndroidNotificationCategory.call,
         visibility: NotificationVisibility.public,
       );
