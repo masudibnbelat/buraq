@@ -1,18 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="26" height="16" viewBox="0 0 26 16" fill="none">
-  <!-- Buraq tick: seen (v1.6.15 circle-badge redesign).
-       TWO overlapping badges FILLED solid white, each with
-       the check from the icon the user sent in app blue
-       #0073E7 inside (same badge geometry as
-       tick_double.svg). The thin blue rim on each disc keeps
-       the two circles distinguishable where they overlap —
-       the light-circles + darker-checks look from his
-       screenshot. Colours are explicit in the file:
-       chat_screen.dart renders this SVG WITHOUT a
-       colorFilter (a srcIn filter would flatten the white
-       discs and the blue checks into one colour). Never use
-       a blue fill on the blue bubble (~1.5:1, invisible). -->
+<svg xmlns="http://www.w3.org/2000/svg" width="23" height="16" viewBox="0 0 23 16" fill="none">
+  <!-- Buraq tick: seen (v1.6.18 overlap fix).
+       TWO circle badges FILLED solid white where the
+       second CLIMBS onto the first — same measured
+       geometry as tick_double.svg (centres 7.4 units
+       apart, ~45% overlap; right centre sits almost
+       exactly on the left disc's right edge). Drawn per
+       badge — left badge first, right badge on top — so
+       the right disc covers the tip of the left check:
+       one on top of the other, like his screenshot. The
+       thin blue rim on each disc keeps the two circles
+       distinguishable where they overlap. Colours are
+       explicit in the file: chat_screen.dart renders this
+       SVG WITHOUT a colorFilter (a srcIn filter would
+       flatten the white discs and the blue checks into
+       one colour). Never use a blue fill on the blue
+       bubble (~1.5:1, invisible). -->
   <circle cx="7.5" cy="8" r="6.77" fill="#FFFFFF" stroke="#0073E7" stroke-width="0.8"/>
-  <circle cx="18.5" cy="8" r="6.77" fill="#FFFFFF" stroke="#0073E7" stroke-width="0.8"/>
   <path d="M4.84 8.07 L6.63 9.21 L10.02 5.96" stroke="#0073E7" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-  <path d="M15.84 8.07 L17.63 9.21 L21.02 5.96" stroke="#0073E7" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="14.9" cy="8" r="6.77" fill="#FFFFFF" stroke="#0073E7" stroke-width="0.8"/>
+  <path d="M12.24 8.07 L14.03 9.21 L17.42 5.96" stroke="#0073E7" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 </svg>

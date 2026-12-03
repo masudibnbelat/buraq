@@ -8,6 +8,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 
 import '../config/api_config.dart';
+import '../models/models.dart';
 
 /// Local notifications for messages + incoming calls.
 ///
@@ -218,9 +219,7 @@ class NotificationService {
   /// every launch. The one-time dialog in main.dart is the only
   /// place that asks for it now; later launches only ask for the
   /// notification permission.
-  Future<void> requestPermissions({
-    bool includeFullScreenIntent = true,
-  }) async {
+  Future<void> requestPermissions({bool includeFullScreenIntent = true}) async {
     if (kIsWeb) return;
     if (!await _ensureReady()) return;
     // Android 13+: ask once.
@@ -286,12 +285,12 @@ class NotificationService {
   }
 
   // Notification icons (like WhatsApp/Messenger): the status-bar
-  // small icon is the white 'b' mark on transparency
-  // (res/drawable-*/ic_notification.png — Android renders small
-  // icons from the alpha channel, so a white-on-transparent mark
-  // is correct and a black-on-white square would be wrong), and
-  // the notification row shows the full app icon as the large icon
-  // (res/drawable-xxxhdpi/ic_app_logo.png).
+  // small icon is the white new-logo mark on transparency
+  // (res/drawable-*/ic_notification.png, v1.6.20 — Android renders
+  // small icons from the alpha channel, so a white-on-transparent
+  // mark is correct and a black-on-white square would be wrong),
+  // and the notification row shows the full app icon as the large
+  // icon (res/drawable-xxxhdpi/ic_app_logo.png).
   AndroidNotificationDetails get _messageDetails =>
       const AndroidNotificationDetails(
         _messagesChannelId,
@@ -347,6 +346,78 @@ class NotificationService {
     } catch (_) {}
   }
 
+  /// Push preview, derived app-side (v1.6.20): the server's FCM data
+  /// has no preview for some kinds (a voice message arrived with
+  /// none, so the foreground/background handlers fell back to the
+  /// generic "New message" — and the voice message never got a
+  /// sender-named notification at all). The preview field wins when
+  /// present; otherwise the text, otherwise the same kind label the
+  /// inbox and the reply quote use (previewLabelFor: "🎤 Voice
+  /// message", "📷 Photo", ...). The server is NOT changed.
+  static String pushPreview(Map<String, dynamic> data) {
+    final preview = data['preview'] as String?;
+    if (preview != null && preview.trim().isNotEmpty) return preview;
+    final text = data['text'] as String?;
+    if (text != null && text.trim().isNotEmpty) return text;
+    final kind =
+        data['media_kind'] as String? ??
+        data['kind'] as String? ??
+        data['message_kind'] as String? ??
+        data['mediaKind'] as String?;
+    return previewLabelFor('', kind);
+  }
+
+  /// Push sender name, or null when the push carries none (v1.6.20):
+  /// the old 'buraq' fallback posted a notification titled with the
+  /// APP name, which is exactly the "app nijei sms dilo naki?"
+  /// complaint. Callers skip the local post when this is null (the
+  /// FCM system knock already exists for that push) instead of
+  /// inventing a sender.
+  static String? pushSenderName(Map<String, dynamic> data) {
+    final name =
+        data['from_name'] as String? ??
+        data['from_user'] as String? ??
+        data['from'] as String?;
+    if (name == null || name.trim().isEmpty) return null;
+    return name;
+  }
+
+  /// Cancel stray app-name notifications (v1.6.20): the live server
+  /// sends FCM pushes with a `notification` payload whose body is
+  /// the generic "New message" (title defaults to the app label
+  /// "Buraq"), so the SYSTEM shows a "Buraq / New message"
+  /// notification alongside the app's own sender-named one — and
+  /// for a notification-only push (the voice message) the system
+  /// one is the ONLY notification. The app never posted it, so
+  /// cancelMessage()'s per-chat id never touches it and it sits in
+  /// the shade forever, even after the chat is read and replied to.
+  /// This sweeps the shade for that exact fingerprint (app-name
+  /// title + "New message" body) and cancels those by id+tag — no
+  /// legitimate notification matches it after this version, since
+  /// every local notification is sender-named. Safe to call from
+  /// any isolate: pass the local plugin when the singleton's is
+  /// not initialised (the FCM background handler).
+  static Future<void> cancelStaleGenericNotifications([
+    FlutterLocalNotificationsPlugin? plugin,
+  ]) async {
+    final p = plugin ?? instance._plugin;
+    try {
+      final active = await p.getActiveNotifications();
+      for (final n in active) {
+        final title = n.title ?? '';
+        final body = n.body ?? '';
+        if ((title == 'Buraq' || title == 'buraq') && body == 'New message') {
+          final id = n.id;
+          if (id != null) {
+            try {
+              await p.cancel(id: id, tag: n.tag);
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
   /// Fast background message notification. Shows the sender + a
   /// short preview (never the full E2EE payload — the preview is
   /// what the app already displays in the chat list). Each chat
@@ -371,6 +442,10 @@ class NotificationService {
         notificationDetails: NotificationDetails(android: _messageDetails),
         payload: 'message:$chatId',
       );
+      // v1.6.20: the same push may also have raised the FCM system
+      // "Buraq / New message" notification — clear it now that the
+      // real sender-named one is up, so one message never shows two.
+      unawaited(cancelStaleGenericNotifications());
     } catch (e) {
       print('Buraq: showMessage failed: $e');
     }
@@ -423,6 +498,12 @@ class NotificationService {
         id: chatId == null ? _messageNotificationId : messageIdForChat(chatId),
       );
     } catch (_) {}
+    // v1.6.20: opening/reading the chat must also clear the FCM
+    // system "Buraq / New message" stray for this chat's messages —
+    // the per-chat cancel above never touched it, which is why it
+    // survived a read + reply. The sweep only matches the generic
+    // fingerprint, so other chats' sender-named notifications stay.
+    unawaited(cancelStaleGenericNotifications());
   }
 
   Future<void> cancelAll() async {

@@ -23,6 +23,21 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- FCM (v1.6.20): a push with a `notification` payload is
+             shown by the SYSTEM, not by the app — without these the
+             system notification used the launcher icon (@mipmap/
+             ic_launcher, an opaque white square) as its small icon,
+             which Android tints to a solid white square in the
+             status bar, and the Messages channel was never used.
+             The default icon is now the same white-silhouette new
+             mark as the app's own notifications, and the default
+             channel is the Messages channel (buraq_messages_v2). -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_notification" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="buraq_messages_v2" />
         <!-- Screen Share: MediaProjection must run from a foreground
              service of type mediaProjection (Android 14+ refuses the
              capture without one; Android 12/13 kills it when the app

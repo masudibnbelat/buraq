@@ -84,13 +84,20 @@ class _UserAvatarState extends State<UserAvatar> {
       children: [
         CircleAvatar(
           radius: widget.radius,
-          // No photo: ONE colour only — the app blue (v1.4.5).
-          // Light blue tile + the same blue letter, so every
-          // no-DP avatar looks the same in both themes. A real
-          // photo keeps the passed colour behind it as before.
+          // No photo: theme-tuned fallback (v1.6.17) — the old
+          // primaryContainer was nearly invisible in dark mode
+          // (dark navy on black, per the user's Pinned screenshot)
+          // and a pale wash in light mode. Dark: mid slate blue,
+          // clearly lighter than the black background; light: app
+          // blue, clearly darker than the white background. The
+          // letter is white and bold on both, so the initial
+          // stays readable. A real photo keeps the passed colour
+          // behind it as before.
           backgroundColor: showAnyImage
               ? widget.color
-              : Theme.of(context).colorScheme.primaryContainer,
+              : Theme.of(context).brightness == Brightness.dark
+              ? const Color(0xFF3D5A80)
+              : const Color(0xFF0073E7),
           backgroundImage: showFile
               ? FileImage(widget.imageFile!)
               : showImage
@@ -114,7 +121,7 @@ class _UserAvatarState extends State<UserAvatar> {
               : Text(
                   initial,
                   style: TextStyle(
-                    color: Theme.of(context).colorScheme.primary,
+                    color: Colors.white,
                     fontWeight: FontWeight.bold,
                     fontSize: widget.radius * 0.8,
                   ),
@@ -451,8 +458,7 @@ class _TopToastState extends State<_TopToast>
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Positioned(
-      top: MediaQuery.of(context).padding.top +
-          Responsive.hPct(context, 0.012),
+      top: MediaQuery.of(context).padding.top + Responsive.hPct(context, 0.012),
       left: Responsive.wPct(context, 0.05),
       right: Responsive.wPct(context, 0.05),
       child: SafeArea(

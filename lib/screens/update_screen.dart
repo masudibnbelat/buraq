@@ -15,9 +15,10 @@ import '../widgets/common.dart';
 ///   auto-show from Home, records the version so it does not nag
 ///   again for it) and "Update" (downloads, then becomes
 ///   "Install", green).
-/// * While downloading: a slim progress bar with the %, the
-///   downloaded/total MB and a live MB/s speed readout (v1.6.13),
-///   and a Cancel button. While installing: a spinner +
+/// * While downloading: a round progress ring (v1.6.17) with the
+///   % in the middle, the downloaded/total MB and a live MB/s
+///   speed readout (v1.6.13) underneath, and a Cancel button.
+///   While installing: the same round ring (spinning) +
 ///   "Installing…".
 ///
 /// The dialog opens ONLY when an update is actually available —
@@ -87,7 +88,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
 
   /// Bytes downloaded so far, total APK bytes (0 when unknown)
   /// and live download speed in bytes/sec (v1.6.13) — shown
-  /// under the progress bar so the user can SEE the speed.
+  /// under the progress ring so the user can SEE the speed.
   int _receivedBytes = 0;
   int _totalBytes = 0;
   double _speedBytesPerSec = 0;
@@ -166,8 +167,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     ) {
       if (mounted) {
         setState(() {
-          _progress =
-              total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
+          _progress = total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
           _receivedBytes = received;
           _totalBytes = total;
           _speedBytesPerSec = speed;
@@ -235,13 +235,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           children: [
             if (_checking && latest == null) ...[
               const SizedBox(height: 8),
-              const Center(
-                child: SizedBox(
-                  width: 28,
-                  height: 28,
-                  child: CircularProgressIndicator(strokeWidth: 3),
-                ),
-              ),
+              Center(child: _progressRing(size: 96, strokeWidth: 7)),
               const SizedBox(height: 16),
               const Text(
                 'Checking for updates…',
@@ -251,21 +245,16 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               const SizedBox(height: 20),
               _closeButton(),
             ] else if (latest != null) ...[
-              // Logo tile, centred (v1.6.14): black 'S' mark on
-              // a white tile, so it stays visible in light AND
-              // dark theme.
+              // Bare logo (v1.6.16): no tile, no background —
+              // just the mark. White variant in dark theme,
+              // black mark in light theme.
               Center(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(16),
-                  child: Container(
-                    color: Colors.white,
-                    width: 56,
-                    height: 56,
-                    padding: const EdgeInsets.all(9),
-                    child: SvgPicture.asset(
-                      'assets/app_logo.svg',
-                    ),
-                  ),
+                child: SvgPicture.asset(
+                  Theme.of(context).brightness == Brightness.dark
+                      ? 'assets/app_logo_white.svg'
+                      : 'assets/app_logo.svg',
+                  width: 56,
+                  height: 56,
                 ),
               ),
               const SizedBox(height: 16),
@@ -302,28 +291,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               const SizedBox(height: 20),
               // Action area by download state.
               if (_downloading) ...[
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    value: _progress,
-                    minHeight: 6,
-                    backgroundColor: scheme.surfaceContainerHighest,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  _totalBytes > 0
-                      ? 'Downloading… ${(_progress * 100).round()}%'
-                      : 'Downloading…',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
+                // Round progress ring (v1.6.17): the loading is a
+                // circle, not a straight line — app blue on a
+                // subtle track, round caps, the % in the middle.
+                Center(child: _progressRing(value: _progress, size: 112)),
+                const SizedBox(height: 12),
                 // Live speed readout (v1.6.13): downloaded / total
                 // + MB/s, so the user can see the download is fast.
-                const SizedBox(height: 4),
                 Text(
                   _totalBytes > 0
                       ? '${_mbLabel(_receivedBytes)} / ${_mbLabel(_totalBytes)} · ${_speedLabel()}'
@@ -338,13 +312,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 _cancelButton(),
               ] else if (_downloadedPath != null) ...[
                 if (_installing) ...[
-                  const Center(
-                    child: SizedBox(
-                      width: 28,
-                      height: 28,
-                      child: CircularProgressIndicator(strokeWidth: 3),
-                    ),
-                  ),
+                  Center(child: _progressRing(size: 96, strokeWidth: 7)),
                   const SizedBox(height: 12),
                   Text(
                     'Installing…',
@@ -469,6 +437,51 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       child: TextButton(
         onPressed: () => Navigator.pop(context),
         child: const Text('Close'),
+      ),
+    );
+  }
+
+  /// Round progress ring (v1.6.17): the update loading is a
+  /// circle, not a straight line — app blue (#0073E7) on a subtle
+  /// track, round stroke caps, modern and consistent across the
+  /// checking / downloading / installing states. Determinate
+  /// when [value] is given (the % sits in the middle);
+  /// indeterminate (spinning) when null.
+  Widget _progressRing({
+    double? value,
+    double size = 96,
+    double strokeWidth = 8,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: size,
+      height: size,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          SizedBox(
+            width: size,
+            height: size,
+            child: CircularProgressIndicator(
+              value: value,
+              strokeWidth: strokeWidth,
+              strokeCap: StrokeCap.round,
+              backgroundColor: scheme.surfaceContainerHighest,
+              valueColor: const AlwaysStoppedAnimation<Color>(
+                Color(0xFF0073E7),
+              ),
+            ),
+          ),
+          if (value != null)
+            Text(
+              '${(value * 100).round()}%',
+              style: TextStyle(
+                fontSize: 22,
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+        ],
       ),
     );
   }

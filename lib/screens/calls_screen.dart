@@ -57,6 +57,9 @@ class _CallScreenState extends State<CallScreen>
     with SingleTickerProviderStateMixin {
   final _svc = CallService.instance;
   late final AnimationController _pulse;
+  // Hard 3 s leave fallback (v1.6.19) — see _armEndedLeave.
+  Timer? _endedLeaveTimer;
+  bool _forceLeaving = false;
   String? _peerAvatarUrl;
   bool _peerHasAvatar = false;
 
@@ -95,7 +98,7 @@ class _CallScreenState extends State<CallScreen>
   /// first and never swaps; a tap on a fully-visible mini swaps.
   /// v1.6.13: the old bottom-0 snap is gone — the mini's lowest
   /// spot is now just above the in-call control row (see
-  /// [_controlsHeight]), because the row is flush at the
+  /// [_controlsHeightFor]), because the row is flush at the
   /// safe-area bottom and the two must never overlap.
   bool _swapped = false;
   final _miniDrag = ValueNotifier<_MiniDragState>(
@@ -118,12 +121,29 @@ class _CallScreenState extends State<CallScreen>
   static const _swapDuration = Duration(milliseconds: 300);
   static const _swapReverseDuration = Duration(milliseconds: 180);
 
-  /// In-call control row height (v1.6.13): 12 top padding + 56
-  /// button + 6 gap + ~14 label. The mini's bottom snap sits
-  /// this far above the screen bottom (plus the safe-area inset
-  /// and [_miniControlsGap]) so it never covers the control row
-  /// now that the row is flush at the safe-area bottom.
-  static const _controlsHeight = 88.0;
+  /// Control-row sizing (v1.6.18, the user's rule: USE % FOR
+  /// SIZES): the button diameter is 15% of the screen width and
+  /// the gap between buttons is 5% of the screen width — no
+  /// fixed dp anywhere in the row. The diameter is clamped to
+  /// 48-64 px so narrow phones stay tappable and wide screens
+  /// (tablets) do not get dinner-plate buttons. On a 360 px
+  /// screen that is a 54 px button with an 18 px gap; on a
+  /// 320 px screen a 48 px button with a 16 px gap. The icon
+  /// inside scales with the button (46% of the diameter). The
+  /// label under each button stays 12 pt text.
+  static double _controlButtonSize(double screenWidth) =>
+      (screenWidth * 0.15).clamp(48.0, 64.0);
+  static double _controlButtonGap(double screenWidth) => screenWidth * 0.05;
+  static double _controlIconSize(double buttonSize) => buttonSize * 0.46;
+
+  /// In-call control row height (v1.6.13, % sized v1.6.18): 12
+  /// top padding + button (15% of width) + 6 gap + ~14 label.
+  /// The mini's bottom snap sits this far above the screen
+  /// bottom (plus the safe-area inset and [_miniControlsGap])
+  /// so it never covers the control row now that the row is
+  /// flush at the safe-area bottom.
+  static double _controlsHeightFor(double screenWidth) =>
+      _controlButtonSize(screenWidth) + 33.0;
   static const _miniControlsGap = 8.0;
 
   /// Tap-vs-drag (v1.6.13): a press that travels this far (or
@@ -217,8 +237,18 @@ class _CallScreenState extends State<CallScreen>
       vsync: this,
       duration: const Duration(milliseconds: 1600),
     )..repeat();
+    // v1.6.19: the ended screen must leave by itself within 3 s —
+    // arm the hard fallback when the screen mounts already ended
+    // (or already idle, which shows the same "Call ended" text
+    // with no timer behind it), and keep the fast 900 ms leave
+    // for the ended case.
     if (_svc.status.value == CallStatus.ended) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _leave());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _leave();
+        _armEndedLeave();
+      });
+    } else if (_svc.status.value == CallStatus.idle) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _armEndedLeave());
     }
     // v1.4.15: returning to the call after PiP was dismissed (or
     // the activity was recreated) can leave both videos black even
@@ -273,7 +303,8 @@ class _CallScreenState extends State<CallScreen>
 
   void _onStatus() {
     if (!mounted) return;
-    if (_svc.status.value == CallStatus.ended) {
+    final s = _svc.status.value;
+    if (s == CallStatus.ended) {
       // v1.6.13: drop the swap — a fresh CallScreen starts
       // unswapped anyway (dispose), this covers the 900 ms ended
       // window so no swapped layout can linger into it.
@@ -281,6 +312,16 @@ class _CallScreenState extends State<CallScreen>
       Future.delayed(const Duration(milliseconds: 900), () {
         if (mounted) _leave();
       });
+      // v1.6.19: hard 3 s fallback (see _armEndedLeave) — the
+      // 900 ms maybePop above is fire-and-forget and can silently
+      // pop the wrong route, so this is the guarantee.
+      _armEndedLeave();
+    } else if (s == CallStatus.idle) {
+      // v1.6.19: the idle branch shows the same "Call ended" text
+      // (the 1.5 s service auto-reset can fire before the 900 ms
+      // leave, or a stacked duplicate can be sitting on idle) and
+      // nothing else ever leaves it — arm the same fallback.
+      _armEndedLeave();
     }
   }
 
@@ -295,6 +336,65 @@ class _CallScreenState extends State<CallScreen>
     if (!mounted) return;
     _svc.reset();
     Navigator.of(context).maybePop();
+  }
+
+  /// Hard 3 s leave fallback (v1.6.19) — THE FIX for the stuck
+  /// "Call ended" / "Failed" screen.
+  ///
+  /// Why the old code stuck: [_leave] is one fire-and-forget
+  /// maybePop() with no retry, and maybePop() acts on whatever
+  /// route is on TOP — not on this screen — and returns true even
+  /// when it does not pop (verified in the Flutter SDK source).
+  /// So if a sheet / dialog / second stacked CallScreen was on
+  /// top when the 900 ms timer fired, maybePop() popped THAT
+  /// route, the single leave attempt was spent, and this screen
+  /// stayed. Worse, the idle branch renders the same "Call ended"
+  /// text but had NO leave trigger at all (initState and _onStatus
+  /// only handled `ended`), so any screen reaching idle while
+  /// mounted — the 1.5 s service auto-reset firing first, or a
+  /// stacked duplicate sitting on idle — was stuck forever, with
+  /// only a manual back able to leave it. Duplicate screens are
+  /// possible: the accept-retry path re-fires `incoming` while
+  /// this screen is open (call_service.dart ~1073), and the
+  /// socket-down double-tap window in startCall can push twice.
+  ///
+  /// This timer is armed whenever the ended / idle screen first
+  /// shows (initState when already ended/idle, _onStatus on both
+  /// transitions). The 900 ms [_leave] stays the fast path; this
+  /// is the guarantee: at 3 s the screen leaves FORCIBLY.
+  void _armEndedLeave() {
+    _endedLeaveTimer?.cancel();
+    _endedLeaveTimer = Timer(const Duration(seconds: 3), _forceLeave);
+  }
+
+  /// Forced leave, escalating until this screen is gone:
+  /// maybePop() first, then popUntil the first route (the app
+  /// root is always HomeScreen, i.e. the inbox), then — only if
+  /// this screen somehow IS the first route, which cannot happen
+  /// in this app (home: HomeScreen(...), every CallScreen push
+  /// goes on top of it) — one more popUntil attempt. The 350 ms
+  /// waits are the pop-transition time: `mounted` only turns
+  /// false once the popped route's animation finishes and it is
+  /// disposed, so the check must run after it.
+  Future<void> _forceLeave() async {
+    if (!mounted || _forceLeaving) return;
+    _forceLeaving = true;
+    final navigator = Navigator.of(context);
+    _svc.reset();
+    await navigator.maybePop();
+    await Future.delayed(const Duration(milliseconds: 350));
+    if (!mounted) return;
+    // maybePop() failed or popped something else on top — go
+    // back to the first route (HomeScreen = inbox) for sure.
+    navigator.popUntil((route) => route.isFirst);
+    await Future.delayed(const Duration(milliseconds: 350));
+    if (!mounted) return;
+    // Still here: this screen IS the first route (unreachable in
+    // this app — the root is always HomeScreen, and HomeScreen
+    // cannot be rebuilt from here: its constructor needs the
+    // app's ThemeController + logout callbacks from main.dart).
+    // One last popUntil attempt; nothing more to escalate to.
+    navigator.popUntil((route) => route.isFirst);
   }
 
   /// Back / leaving the call screen (v1.4.12): "App theke ber hole
@@ -351,6 +451,7 @@ class _CallScreenState extends State<CallScreen>
     Color? background,
     Color? iconColor,
     double size = 56,
+    double iconSize = 26,
     bool isActive = false,
     Color? activeBackground,
     double spinTurns = 0,
@@ -361,6 +462,7 @@ class _CallScreenState extends State<CallScreen>
       background: background,
       iconColor: iconColor,
       size: size,
+      iconSize: iconSize,
       isActive: isActive,
       activeBackground: activeBackground,
       spinTurns: spinTurns,
@@ -394,10 +496,12 @@ class _CallScreenState extends State<CallScreen>
   /// Small control button + label for the in-call grid
   /// (Mute / Video / Switch / Speaker ...). [background] tints
   /// the button — the red End button (v1.6.13) uses it.
+  /// [size] is the % -sized button diameter (v1.6.18).
   Widget _controlWithLabel({
     required IconData icon,
     required String label,
     required VoidCallback? onPressed,
+    required double size,
     bool isActive = false,
     double spinTurns = 0,
     Color? background,
@@ -408,7 +512,8 @@ class _CallScreenState extends State<CallScreen>
         _roundButton(
           icon: icon,
           onPressed: onPressed,
-          size: 56,
+          size: size,
+          iconSize: _controlIconSize(size),
           isActive: isActive,
           spinTurns: spinTurns,
           background: background,
@@ -588,14 +693,19 @@ class _CallScreenState extends State<CallScreen>
   /// The in-call controls (v1.6.13): ONE row — Mute | Video |
   /// End (red, centre) | Switch | Audio-output — flush at the
   /// safe-area bottom (the Positioned below no longer adds a
-  /// 24 px bottom pad). The gaps come from a LayoutBuilder so
-  /// they shrink first on a narrow screen; the buttons stay
-  /// 56 dp (never below 48). The audio-output button is the
-  /// "bluetooth" button: its icon already shows the current
-  /// output (bluetooth icon when on BT) and it opens the same
-  /// output sheet as before. v1.6.12 still holds: only the
-  /// video button carries active/passive styling.
+  /// 24 px bottom pad). v1.6.18: sizes are % of screen width
+  /// (button 15%, gap 5% — see [_controlButtonSize]) instead
+  /// of the old fixed 56 dp buttons / LayoutBuilder gaps, so
+  /// the row scales to the phone instead of being tuned for
+  /// one width. The audio-output button is the "bluetooth"
+  /// button: its icon already shows the current output
+  /// (bluetooth icon when on BT) and it opens the same output
+  /// sheet as before. v1.6.12 still holds: only the video
+  /// button carries active/passive styling.
   Widget _buildInCallControls({required bool video}) {
+    final width = MediaQuery.sizeOf(context).width;
+    final buttonSize = _controlButtonSize(width);
+    final gap = _controlButtonGap(width);
     final buttons = <Widget>[
       ValueListenableBuilder<bool>(
         valueListenable: _svc.isMuted,
@@ -605,6 +715,7 @@ class _CallScreenState extends State<CallScreen>
           // v1.6.12: mute keeps the icon/label toggle but stays
           // neutral — ONLY the video button carries an
           // active/passive look.
+          size: buttonSize,
           onPressed: _svc.toggleMute,
         ),
       ),
@@ -612,11 +723,10 @@ class _CallScreenState extends State<CallScreen>
         ValueListenableBuilder<bool>(
           valueListenable: _svc.isVideoOn,
           builder: (_, videoOn, _) => _controlWithLabel(
-            icon: videoOn
-                ? Icons.videocam_rounded
-                : Icons.videocam_off_rounded,
+            icon: videoOn ? Icons.videocam_rounded : Icons.videocam_off_rounded,
             label: videoOn ? 'Video' : 'Video off',
             isActive: !videoOn,
+            size: buttonSize,
             onPressed: _svc.toggleVideo,
           ),
         ),
@@ -626,6 +736,7 @@ class _CallScreenState extends State<CallScreen>
         icon: Icons.call_end_rounded,
         label: 'End',
         background: Colors.red,
+        size: buttonSize,
         onPressed: () => _svc.hangup(),
       ),
       if (video)
@@ -633,6 +744,7 @@ class _CallScreenState extends State<CallScreen>
           icon: Icons.cameraswitch_rounded,
           label: 'Switch',
           spinTurns: _switchTurns,
+          size: buttonSize,
           onPressed: () {
             setState(() => _switchTurns += 0.5);
             unawaited(_svc.switchCamera());
@@ -643,32 +755,17 @@ class _CallScreenState extends State<CallScreen>
         builder: (_, output, _) => _controlWithLabel(
           icon: _audioIcon(output),
           label: _audioLabel(output),
+          size: buttonSize,
           onPressed: _showAudioSheet,
         ),
       ),
     ];
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // Widest the row can be: every column is at least the
-        // 56 dp button; the "Bluetooth" label is the only one
-        // wider than its button (~62 dp, use 64 for margin).
-        final maxRowWidth = (buttons.length - 1) * 56.0 + 64.0;
-        final gap = constraints.hasBoundedWidth
-            ? ((constraints.maxWidth - maxRowWidth) /
-                    (buttons.length - 1))
-                .clamp(4.0, 20.0)
-            : 16.0;
-        final children = <Widget>[];
-        for (var i = 0; i < buttons.length; i++) {
-          if (i > 0) children.add(SizedBox(width: gap));
-          children.add(buttons[i]);
-        }
-        return Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: children,
-        );
-      },
-    );
+    final children = <Widget>[];
+    for (var i = 0; i < buttons.length; i++) {
+      if (i > 0) children.add(SizedBox(width: gap));
+      children.add(buttons[i]);
+    }
+    return Row(mainAxisAlignment: MainAxisAlignment.center, children: children);
   }
 
   Widget _avatar(double radius) {
@@ -767,6 +864,9 @@ class _CallScreenState extends State<CallScreen>
 
   @override
   void dispose() {
+    // v1.6.19: the 3 s ended-leave fallback must never fire after
+    // the screen is gone (the normal 900 ms leave disposes first).
+    _endedLeaveTimer?.cancel();
     CallScreen._openCount--;
     // v1.6.13, task 6: the screen going away disarms PiP at once
     // (isOpen is the surviving count — a second stacked
@@ -1047,67 +1147,25 @@ class _CallScreenState extends State<CallScreen>
                       ),
                     ],
                     const Spacer(),
-                    // Outgoing call: mute / video / switch / audio are
-                    // live while it rings (v1.1.36) — the local stream
-                    // already exists, so these work before answer.
+                    // Outgoing call (v1.6.18): the SAME one row as
+                    // the connected screen — mute | video | End
+                    // (red, centre) | switch | audio — flush at
+                    // bottom 0. The old two-row layout (four
+                    // buttons + a separate End row below) is gone;
+                    // that was the gap in v1.6.13, which only
+                    // arranged the connected screen. Mute / video
+                    // / switch / audio are live while it rings
+                    // (v1.1.36) — the local stream already exists,
+                    // so these work before answer.
                     // Incoming keeps only Receive / Decline: there is
                     // no local stream yet to mute.
-                    if (!accept) ...[
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          ValueListenableBuilder<bool>(
-                            valueListenable: _svc.isMuted,
-                            builder: (_, muted, _) => _roundButton(
-                              icon: muted
-                                  ? Icons.mic_off_rounded
-                                  : Icons.mic_rounded,
-                              // v1.6.12: no active highlight on mute
-                              // — only the video button has one.
-                              size: 48,
-                              onPressed: _svc.toggleMute,
-                            ),
-                          ),
-                          if (_svc.isVideo) ...[
-                            const SizedBox(width: 16),
-                            _roundButton(
-                              icon: videoOn
-                                  ? Icons.videocam_rounded
-                                  : Icons.videocam_off_rounded,
-                              isActive: !videoOn,
-                              size: 48,
-                              onPressed: _svc.toggleVideo,
-                            ),
-                            const SizedBox(width: 16),
-                            _roundButton(
-                              icon: Icons.cameraswitch_rounded,
-                              size: 48,
-                              spinTurns: _switchTurns,
-                              onPressed: () {
-                                setState(() => _switchTurns += 0.5);
-                                unawaited(_svc.switchCamera());
-                              },
-                            ),
-                          ],
-                          const SizedBox(width: 16),
-                          ValueListenableBuilder<AudioOutput>(
-                            valueListenable: _svc.audioOutput,
-                            builder: (_, output, _) => _roundButton(
-                              icon: _audioIcon(output),
-                              size: 48,
-                              onPressed: _showAudioSheet,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 20),
-                    ],
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _svc.accepting,
-                      builder: (_, accepting, _) => Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          if (accept) ...[
+                    if (!accept) _buildInCallControls(video: _svc.isVideo),
+                    if (accept)
+                      ValueListenableBuilder<bool>(
+                        valueListenable: _svc.accepting,
+                        builder: (_, accepting, _) => Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
                             _labelledButton(
                               icon: Icons.call_rounded,
                               label: accepting ? 'Connecting…' : 'Receive',
@@ -1128,18 +1186,15 @@ class _CallScreenState extends State<CallScreen>
                                     },
                             ),
                             const SizedBox(width: 56),
+                            _labelledButton(
+                              icon: Icons.call_end_rounded,
+                              label: 'Decline',
+                              background: Colors.red,
+                              onPressed: () => _svc.declineIncoming(),
+                            ),
                           ],
-                          _labelledButton(
-                            icon: Icons.call_end_rounded,
-                            label: accept ? 'Decline' : 'End',
-                            background: Colors.red,
-                            onPressed: () =>
-                                accept ? _svc.declineIncoming() : _svc.hangup(),
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 36),
                   ],
                 ),
               ),
@@ -1173,7 +1228,7 @@ class _CallScreenState extends State<CallScreen>
     size.height -
         _miniHeight -
         padding.bottom -
-        _controlsHeight -
+        _controlsHeightFor(size.width) -
         _miniControlsGap,
   );
 
@@ -1286,10 +1341,7 @@ class _CallScreenState extends State<CallScreen>
             SizedBox(height: large ? 12 : 6),
             Text(
               'Camera off',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: large ? 16 : 11,
-              ),
+              style: TextStyle(color: Colors.white, fontSize: large ? 16 : 11),
             ),
           ],
         ),
@@ -1673,8 +1725,7 @@ class _CallScreenState extends State<CallScreen>
                 final down = _miniTapDownPos;
                 _miniTapDownPos = null;
                 if (down == null ||
-                    (details.globalPosition - down).distance >=
-                        _miniTapSlop) {
+                    (details.globalPosition - down).distance >= _miniTapSlop) {
                   return;
                 }
                 // v1.6.9: a tucked mini un-tucks FIRST — tap
@@ -1750,6 +1801,7 @@ class _CallControlButton extends StatefulWidget {
     this.background,
     this.iconColor,
     this.size = 56,
+    this.iconSize = 26,
     this.isActive = false,
     this.activeBackground,
     this.spinTurns = 0,
@@ -1760,6 +1812,7 @@ class _CallControlButton extends StatefulWidget {
   final Color? background;
   final Color? iconColor;
   final double size;
+  final double iconSize;
   final bool isActive;
   final Color? activeBackground;
   final double spinTurns;
@@ -1810,7 +1863,7 @@ class _CallControlButtonState extends State<_CallControlButton> {
                   color: widget.isActive
                       ? Colors.black
                       : widget.iconColor ?? Colors.white,
-                  size: 26,
+                  size: widget.iconSize,
                 ),
               ),
             ),

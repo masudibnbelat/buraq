@@ -341,10 +341,7 @@ class StoryComposer {
                       Text(
                         title,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.045),
-                            17.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
                           fontWeight: FontWeight.w600,
                           color: scheme.onSurface,
                         ),
@@ -353,10 +350,7 @@ class StoryComposer {
                       Text(
                         subtitle,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.036),
-                            14.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.036), 14.0),
                           color: scheme.onSurfaceVariant,
                         ),
                       ),
@@ -377,22 +371,197 @@ class StoryComposer {
   }
 
   static Future<StoryVisibility?> _pickVisibility(BuildContext context) {
-    return showDialog<StoryVisibility>(
+    // (v1.6.17) Bottom sheet in the New chat sheet's language —
+    // was a centred SimpleDialog with bare text rows (the plain
+    // grey box in the user's screenshot). Same return contract
+    // (the chosen visibility, null = dismissed): the tap marks
+    // the card selected first, so the blue check is visible,
+    // then closes with the value.
+    StoryVisibility? selected;
+    return showModalBottomSheet<StoryVisibility>(
       context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('Who can see it?'),
-        children: StoryVisibility.values
-            .map(
-              (v) => SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx, v),
-                child: Text(switch (v) {
-                  StoryVisibility.public => 'Public',
-                  StoryVisibility.friends => 'Friends',
-                  StoryVisibility.specific => 'Specific contacts',
-                }),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          void choose(StoryVisibility v) {
+            if (selected != null) return;
+            setSheetState(() => selected = v);
+            Future.delayed(const Duration(milliseconds: 150), () {
+              if (ctx.mounted) Navigator.pop(ctx, v);
+            });
+          }
+
+          final scheme = Theme.of(ctx).colorScheme;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Drag handle.
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: scheme.outlineVariant,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Text(
+                    'Who can see it?',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Choose who can watch this story.',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  SlideFadeIn(
+                    delay: const Duration(milliseconds: 40),
+                    child: _visibilityTile(
+                      ctx,
+                      icon: Icons.public_rounded,
+                      title: 'Public',
+                      subtitle: 'Anyone can see this story',
+                      selected: selected == StoryVisibility.public,
+                      onTap: () => choose(StoryVisibility.public),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SlideFadeIn(
+                    delay: const Duration(milliseconds: 80),
+                    child: _visibilityTile(
+                      ctx,
+                      icon: Icons.people_rounded,
+                      title: 'Friends',
+                      subtitle: 'Only your friends can see it',
+                      selected: selected == StoryVisibility.friends,
+                      onTap: () => choose(StoryVisibility.friends),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SlideFadeIn(
+                    delay: const Duration(milliseconds: 120),
+                    child: _visibilityTile(
+                      ctx,
+                      icon: Icons.how_to_reg_rounded,
+                      title: 'Specific contacts',
+                      subtitle: 'Only the contacts you choose',
+                      selected: selected == StoryVisibility.specific,
+                      onTap: () => choose(StoryVisibility.specific),
+                    ),
+                  ),
+                ],
               ),
-            )
-            .toList(),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// One option card in the visibility sheet — the New chat sheet
+  /// tile with a selected state: filled card + blue circle with a
+  /// white check, so the chosen audience is unmistakable.
+  static Widget _visibilityTile(
+    BuildContext ctx, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(ctx).colorScheme;
+    final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
+    return PressScale(
+      child: Material(
+        color: selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(ctx, 0.04),
+              vertical: Responsive.hPct(ctx, 0.018),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: tileSize,
+                  height: tileSize,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: math.min(Responsive.wPct(ctx, 0.067), 26.0),
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.035)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: math.min(Responsive.wPct(ctx, 0.036), 14.0),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (selected)
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: scheme.primary,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.check_rounded,
+                      size: 18,
+                      color: scheme.onPrimary,
+                    ),
+                  )
+                else
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                    color: scheme.onSurfaceVariant,
+                  ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -403,77 +572,133 @@ class StoryComposer {
   ) async {
     final ctrl = TextEditingController();
     final chosen = <String>[];
-    final result = await showDialog<List<String>>(
+    // (v1.6.17) Bottom sheet in the New chat sheet's language —
+    // was a centred AlertDialog. Same return contract (the chosen
+    // usernames, null = Cancel) and same live existence check;
+    // isScrollControlled + viewInsets padding keep the field and
+    // Done visible above the keyboard.
+    final result = await showModalBottomSheet<List<String>>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Specific contacts'),
-        content: StatefulBuilder(
-          builder: (ctx, setDialogState) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final scheme = Theme.of(ctx).colorScheme;
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                20,
+                12,
+                20,
+                24 + MediaQuery.of(ctx).viewInsets.bottom,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: TextField(
-                      controller: ctrl,
-                      decoration: const InputDecoration(
-                        hintText: 'Username',
-                        prefixText: '@',
+                  // Drag handle.
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: scheme.outlineVariant,
+                        borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.add_rounded),
-                    onPressed: () async {
-                      final u = ctrl.text.trim().toLowerCase();
-                      if (u.isEmpty || chosen.contains(u)) return;
-                      var exists = false;
-                      try {
-                        exists = await ApiClient().userExists(u);
-                      } catch (_) {}
-                      if (!exists) {
-                        if (context.mounted) {
-                          showInfoSnack(context, 'No user named @$u.');
-                        }
-                        return;
-                      }
-                      setDialogState(() {
-                        chosen.add(u);
-                        ctrl.clear();
-                      });
-                    },
+                  const SizedBox(height: 20),
+                  Text(
+                    'Specific contacts',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Only these contacts will see your story.',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: ctrl,
+                          decoration: const InputDecoration(
+                            hintText: 'Username',
+                            prefixText: '@',
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.add_rounded),
+                        onPressed: () async {
+                          final u = ctrl.text.trim().toLowerCase();
+                          if (u.isEmpty || chosen.contains(u)) return;
+                          var exists = false;
+                          try {
+                            exists = await ApiClient().userExists(u);
+                          } catch (_) {}
+                          if (!exists) {
+                            if (context.mounted) {
+                              showInfoSnack(context, 'No user named @$u.');
+                            }
+                            return;
+                          }
+                          setSheetState(() {
+                            chosen.add(u);
+                            ctrl.clear();
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  if (chosen.isNotEmpty)
+                    Wrap(
+                      spacing: 8,
+                      children: chosen
+                          .map(
+                            (u) => Chip(
+                              label: Text('@$u'),
+                              onDeleted: () =>
+                                  setSheetState(() => chosen.remove(u)),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('Cancel'),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: () => Navigator.pop(ctx, chosen),
+                          child: const Text('Done'),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
-              if (chosen.isNotEmpty)
-                Wrap(
-                  spacing: 8,
-                  children: chosen
-                      .map(
-                        (u) => Chip(
-                          label: Text('@$u'),
-                          onDeleted: () =>
-                              setDialogState(() => chosen.remove(u)),
-                        ),
-                      )
-                      .toList(),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, chosen),
-            child: const Text('Done'),
-          ),
-        ],
+            ),
+          );
+        },
       ),
     );
+    ctrl.dispose();
     return result;
   }
 
@@ -563,8 +788,10 @@ class StoryComposer {
     final mediaKind = kind == StoryKind.video ? 'video' : 'image';
     var storyPath = picked.path;
     var bytes = await File(picked.path).readAsBytes();
-    final converted =
-        await MediaConvert.convertMediaFile(File(picked.path), mediaKind);
+    final converted = await MediaConvert.convertMediaFile(
+      File(picked.path),
+      mediaKind,
+    );
     if (converted != null) {
       storyPath = converted.path;
       bytes = await converted.readAsBytes();

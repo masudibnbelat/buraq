@@ -97,8 +97,16 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     if (type == 'message') {
       final chatId = data['chat_id'] as String? ?? '';
       if (chatId.isEmpty) return;
-      final sender = _fcmSenderName(data);
-      final preview = data['preview'] as String? ?? 'New message';
+      // v1.6.20: preview is derived app-side when the push has
+      // none (a voice message arrived with no preview, so the old
+      // code showed the generic "New message"); the sender comes
+      // from pushSenderName — never the app name. When the push
+      // carries no sender at all, no local post is possible, so
+      // skip it and leave the FCM system knock: it clears when
+      // the chat is opened (cancelMessage sweep).
+      final sender = NotificationService.pushSenderName(data);
+      if (sender == null) return;
+      final preview = NotificationService.pushPreview(data);
       await plugin.show(
         id: NotificationService.messageIdForChat(chatId),
         title: sender,
@@ -118,6 +126,11 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
         ),
         payload: 'message:$chatId',
       );
+      // v1.6.20: the same push may also have raised the FCM system
+      // "Buraq / New message" notification — clear it now that the
+      // real sender-named one is up (local plugin instance: the
+      // singleton is not initialised in this isolate).
+      await NotificationService.cancelStaleGenericNotifications(plugin);
     } else if (type == 'call') {
       // PUSH-TO-RING (v1.1.30, server 0.6.0): the offer went to an
       // offline peer, so the server stored the pending call and
@@ -276,8 +289,7 @@ Future<void> main() async {
   unawaited(
     NotificationService.instance.init().then((_) {
       NotificationService.instance.onNotificationTap = handleNotificationTap;
-      NotificationService.instance.onCallAction =
-          handleCallNotificationAction;
+      NotificationService.instance.onCallAction = handleCallNotificationAction;
     }),
   );
 }
@@ -311,8 +323,7 @@ Future<void> _drainInitialMessage() async {
       if (username.isNotEmpty) {
         await PendingIncomingCall.save(
           callerUsername: username,
-          callerName:
-              message.data['from_name'] as String? ?? username,
+          callerName: message.data['from_name'] as String? ?? username,
           isVideo: message.data['is_video'] == 'true',
           callId: message.data['call_id'] as String? ?? '',
         );
@@ -336,8 +347,8 @@ Future<void> _drainInitialMessage() async {
 /// [_drainInitialMessage] is a no-op here.
 Future<void> _drainLaunchNotification() async {
   try {
-    final response =
-        await NotificationService.instance.getLaunchNotificationResponse();
+    final response = await NotificationService.instance
+        .getLaunchNotificationResponse();
     if (response == null) return;
     final payload = response.payload;
     if (payload == null || payload.isEmpty) return;

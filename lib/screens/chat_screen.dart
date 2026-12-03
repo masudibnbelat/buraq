@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -11,6 +12,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/api_client.dart';
@@ -260,6 +262,20 @@ class _ChatScreenState extends State<ChatScreen>
   /// toggle). Timestamps are hidden by default — only the tick row
   /// shows until the user taps.
   final Set<String> _expandedTimestamps = <String>{};
+
+  /// Clickable links (v1.6.20): one cached TapGestureRecognizer per
+  /// URL, so a link tap opens the phone's default browser. The
+  /// recognizers are created lazily in [_linkifiedSpans] and
+  /// disposed with the screen — creating a fresh recognizer per
+  /// build would leak one per rebuild. [_linkTapDownAt] records a
+  /// pointer-down on a link: the bubble's own onTap (timestamp
+  /// toggle / retry / select) must ignore a tap that was really a
+  /// link tap — both recognizers fire on the same tap, so the flag
+  /// (set on pointer-down, before either onTap fires) is what
+  /// separates them. Long-press / double-tap selection is
+  /// untouched: a link press-and-hold still selects the message.
+  final Map<String, TapGestureRecognizer> _linkRecognizers = {};
+  DateTime? _linkTapDownAt;
 
   /// Pagination: only the latest page is held in memory (RAM guard
   /// for very long chats). "Load earlier messages" prepends the
@@ -1448,6 +1464,10 @@ class _ChatScreenState extends State<ChatScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    for (final r in _linkRecognizers.values) {
+      r.dispose();
+    }
+    _linkRecognizers.clear();
     if (ChatService.currentOpenChatId == widget.chat.id) {
       ChatService.currentOpenChatId = null;
     }
@@ -2721,10 +2741,7 @@ class _ChatScreenState extends State<ChatScreen>
                         IconButton(
                           icon: Icon(
                             Icons.close_rounded,
-                            size: math.min(
-                              Responsive.wPct(ctx, 0.06),
-                              24.0,
-                            ),
+                            size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
                             color: scheme.onSurfaceVariant,
                           ),
                           tooltip: 'Cancel',
@@ -2753,17 +2770,13 @@ class _ChatScreenState extends State<ChatScreen>
                           borderRadius: const BorderRadius.all(
                             Radius.circular(20),
                           ),
-                          borderSide: BorderSide(
-                            color: scheme.outlineVariant,
-                          ),
+                          borderSide: BorderSide(color: scheme.outlineVariant),
                         ),
                         enabledBorder: OutlineInputBorder(
                           borderRadius: const BorderRadius.all(
                             Radius.circular(20),
                           ),
-                          borderSide: BorderSide(
-                            color: scheme.outlineVariant,
-                          ),
+                          borderSide: BorderSide(color: scheme.outlineVariant),
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: const BorderRadius.all(
@@ -3025,7 +3038,11 @@ class _ChatScreenState extends State<ChatScreen>
     String displayName(String u) =>
         prefs.getString('${ChatScreen.displayNameKeyPrefix}$u') ?? u;
     final targets = <_ForwardTarget>[
-      const _ForwardTarget(name: 'Note to self', username: '', id: 'note-to-self'),
+      const _ForwardTarget(
+        name: 'Note to self',
+        username: '',
+        id: 'note-to-self',
+      ),
       for (var i = 0; i < usernames.length; i++)
         _ForwardTarget(
           name: displayName(usernames[i]),
@@ -3987,8 +4004,7 @@ class _ChatScreenState extends State<ChatScreen>
                                 child: _bubble(
                                   _messages[mi],
                                   bubbleMine,
-                                  isLastRead:
-                                      _messages[mi].id == lastReadId,
+                                  isLastRead: _messages[mi].id == lastReadId,
                                 ),
                               );
                             },
@@ -4361,10 +4377,7 @@ class _ChatScreenState extends State<ChatScreen>
                         ),
                         child: FilledButton.icon(
                           onPressed: () => _editMessage(m),
-                          icon: Icon(
-                            Icons.edit_rounded,
-                            size: pillIconSize,
-                          ),
+                          icon: Icon(Icons.edit_rounded, size: pillIconSize),
                           label: Text(
                             'Edit',
                             style: TextStyle(fontSize: pillLabelSize),
@@ -4382,10 +4395,7 @@ class _ChatScreenState extends State<ChatScreen>
                       ),
                       child: FilledButton.icon(
                         onPressed: () => _showDeleteOptions(m),
-                        icon: Icon(
-                          Icons.delete_rounded,
-                          size: pillIconSize,
-                        ),
+                        icon: Icon(Icons.delete_rounded, size: pillIconSize),
                         label: Text(
                           'Delete',
                           style: TextStyle(fontSize: pillLabelSize),
@@ -4404,10 +4414,7 @@ class _ChatScreenState extends State<ChatScreen>
                         ),
                         child: FilledButton.icon(
                           onPressed: () => _copyMessage(m),
-                          icon: Icon(
-                            Icons.copy_rounded,
-                            size: pillIconSize,
-                          ),
+                          icon: Icon(Icons.copy_rounded, size: pillIconSize),
                           label: Text(
                             'Copy',
                             style: TextStyle(fontSize: pillLabelSize),
@@ -4959,6 +4966,95 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
+  /// URLs in message text (v1.6.20): http(s) links and bare www.
+  /// links. Trailing punctuation (.,;:!? and unmatched closers)
+  /// belongs to the sentence, not the link.
+  static final _urlRegex = RegExp(
+    r'(https?://[^\s<>]+|www\.[^\s<>]+)',
+    caseSensitive: false,
+  );
+
+  /// Open a link in the phone's DEFAULT browser (v1.6.20):
+  /// externalApplication, never an in-app webview. Nothing is
+  /// fetched or previewed — the tap just hands the URL to the OS.
+  Future<void> _openLink(String rawUrl) async {
+    var url = rawUrl.trim();
+    if (!url.toLowerCase().startsWith('http')) url = 'https://$url';
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+        if (mounted) showInfoSnack(context, 'Could not open this link.');
+      }
+    } catch (_) {
+      if (mounted) showInfoSnack(context, 'Could not open this link.');
+    }
+  }
+
+  /// Split message text into spans, with URLs as tappable links
+  /// (v1.6.20). The link colour is the app blue #0073E7 on incoming
+  /// bubbles; on my own (blue) bubbles a blue link would be
+  /// invisible, so links there stay white + underlined. The base
+  /// style is the caller's — same size/height as the old plain Text.
+  List<TextSpan> _linkifiedSpans(String text, TextStyle base, Color linkColor) {
+    final spans = <TextSpan>[];
+    var pos = 0;
+    for (final match in _urlRegex.allMatches(text)) {
+      var url = match.group(0)!;
+      // Strip trailing punctuation / unmatched closers from the URL.
+      var stripped = 0;
+      while (url.isNotEmpty && '.,;:!?'.contains(url[url.length - 1])) {
+        url = url.substring(0, url.length - 1);
+        stripped++;
+      }
+      while (url.endsWith(')') || url.endsWith(']')) {
+        final open = url.endsWith(')') ? '(' : '[';
+        if (!url.contains(open)) {
+          url = url.substring(0, url.length - 1);
+          stripped++;
+        } else {
+          break;
+        }
+      }
+      if (url.isEmpty) continue;
+      final start = match.start;
+      if (start > pos) {
+        spans.add(TextSpan(text: text.substring(pos, start), style: base));
+      }
+      spans.add(
+        TextSpan(
+          text: url,
+          style: base.copyWith(
+            color: linkColor,
+            decoration: TextDecoration.underline,
+          ),
+          recognizer: _linkRecognizers.putIfAbsent(url, () {
+            final r = TapGestureRecognizer();
+            r.onTapDown = (_) => _linkTapDownAt = DateTime.now();
+            r.onTapCancel = () => _linkTapDownAt = null;
+            r.onTap = () {
+              _linkTapDownAt = DateTime.now();
+              unawaited(_openLink(url));
+            };
+            return r;
+          }),
+        ),
+      );
+      pos = start + url.length;
+      // The stripped punctuation stays as plain text after the link.
+      if (stripped > 0) {
+        spans.add(
+          TextSpan(text: text.substring(pos, pos + stripped), style: base),
+        );
+        pos += stripped;
+      }
+    }
+    if (pos < text.length) {
+      spans.add(TextSpan(text: text.substring(pos), style: base));
+    }
+    return spans;
+  }
+
   Widget _bubble(ChatMessage m, Color bubbleMine, {bool isLastRead = false}) {
     if (m.kind == MessageKind.system) {
       // Missed calls render RED (v1.1.24) — red text + missed-call
@@ -5126,6 +5222,18 @@ class _ChatScreenState extends State<ChatScreen>
                     // left the phone, so tapping it retries the send
                     // instead of showing the timestamp.
                     onTap: () {
+                      // v1.6.20: a tap on a link opens the browser —
+                      // it must not also toggle the timestamp, retry
+                      // the send, or select the message. The link
+                      // recognizer sets _linkTapDownAt on
+                      // pointer-down, before either onTap fires.
+                      if (_linkTapDownAt != null &&
+                          DateTime.now()
+                                  .difference(_linkTapDownAt!)
+                                  .inMilliseconds <
+                              500) {
+                        return;
+                      }
                       if (_selected != null) {
                         _selectMessage(m);
                         return;
@@ -5447,21 +5555,33 @@ class _ChatScreenState extends State<ChatScreen>
                                 padding: EdgeInsets.only(
                                   top: (m.kind == MessageKind.text) ? 0 : 6,
                                 ),
-                                child: Text(
-                                  // Group nicknames (v1.4.12): the stored
-                                  // text keeps "@username: …", the bubble
-                                  // shows the nickname where one is set.
-                                  // Big emoji (v1.4.27): the bare emoji
-                                  // text only — no "@sender: " prefix.
-                                  isBigEmoji
-                                      ? _emojiOnlySource(m)
-                                      : _groupDisplayText(m),
-                                  style: TextStyle(
-                                    color: fg,
-                                    fontSize: isBigEmoji
-                                        ? _bigEmojiFontSize(emojiCount)
-                                        : 15,
-                                    height: isBigEmoji ? 1.15 : null,
+                                child: Text.rich(
+                                  TextSpan(
+                                    children: _linkifiedSpans(
+                                      // Group nicknames (v1.4.12): the
+                                      // stored text keeps "@username: …",
+                                      // the bubble shows the nickname
+                                      // where one is set. Big emoji
+                                      // (v1.4.27): the bare emoji text
+                                      // only — no "@sender: " prefix.
+                                      isBigEmoji
+                                          ? _emojiOnlySource(m)
+                                          : _groupDisplayText(m),
+                                      TextStyle(
+                                        color: fg,
+                                        fontSize: isBigEmoji
+                                            ? _bigEmojiFontSize(emojiCount)
+                                            : 15,
+                                        height: isBigEmoji ? 1.15 : null,
+                                      ),
+                                      // v1.6.20: app blue on incoming
+                                      // bubbles; white on my own blue
+                                      // bubbles (a blue link on blue
+                                      // would be invisible).
+                                      m.isMine
+                                          ? Colors.white
+                                          : const Color(0xFF0073E7),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -5516,7 +5636,7 @@ class _ChatScreenState extends State<ChatScreen>
                                   TimeFormat.clockLabel(m.time),
                                   style: TextStyle(
                                     fontSize: 11,
-                                    color: fg.withOpacity(0.7),
+                                    color: fg.withValues(alpha: 0.7),
                                   ),
                                 ),
                                 if (m.isMine) ...[
@@ -5586,9 +5706,15 @@ class _ChatScreenState extends State<ChatScreen>
                             // Ticks are REAL only (see MessageStatus): pending =
                             // clock, sent = single tick (server ack), delivered =
                             // double tick, read = two SOLID/filled ticks (v1.4.43).
-                            // The clock time itself is hidden until the bubble is tapped.
+                            // v1.6.18: time + tick are ALWAYS visible at the
+                            // bottom-RIGHT (same as the voice footer above) —
+                            // the old min-size row stranded the tick at the
+                            // bottom-LEFT under the text, which the user
+                            // rejected. The full timestamp still expands
+                            // below on tap.
                             Row(
-                              mainAxisSize: MainAxisSize.min,
+                              mainAxisSize: MainAxisSize.max,
+                              mainAxisAlignment: MainAxisAlignment.end,
                               children: [
                                 if (m.edited)
                                   Text(
@@ -5598,6 +5724,14 @@ class _ChatScreenState extends State<ChatScreen>
                                       color: fg.withOpacity(0.7),
                                     ),
                                   ),
+                                if (m.edited) const SizedBox(width: 4),
+                                Text(
+                                  TimeFormat.clockLabel(m.time),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: fg.withValues(alpha: 0.7),
+                                  ),
+                                ),
                                 if (m.isMine) ...[
                                   const SizedBox(width: 4),
                                   _tickIcon(m),
@@ -5606,18 +5740,25 @@ class _ChatScreenState extends State<ChatScreen>
                             ),
                           // Full timestamp, shown only after a tap, with a
                           // subtle expand animation. Tap again to hide.
+                          // v1.6.18: right-aligned like the footer above.
                           AnimatedSize(
                             duration: const Duration(milliseconds: 200),
                             alignment: Alignment.topCenter,
                             child: showTimestamp
                                 ? Padding(
                                     padding: const EdgeInsets.only(top: 4),
-                                    child: Text(
-                                      _fullTimestamp(m.time),
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: fg.withOpacity(0.7),
-                                      ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.max,
+                                      mainAxisAlignment: MainAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          _fullTimestamp(m.time),
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: fg.withValues(alpha: 0.7),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   )
                                 : const SizedBox.shrink(),
@@ -5741,11 +5882,7 @@ class _ChatScreenState extends State<ChatScreen>
     const greyTick = Color(0x8CFFFFFF);
     switch (m.status) {
       case MessageStatus.pending:
-        return const Icon(
-          Icons.schedule_rounded,
-          size: 14,
-          color: greyTick,
-        );
+        return const Icon(Icons.schedule_rounded, size: 14, color: greyTick);
       case MessageStatus.sent:
         return const _TickSvg(
           asset: 'assets/ticks/tick_single.svg',
@@ -5760,9 +5897,7 @@ class _ChatScreenState extends State<ChatScreen>
         // No colour: the filled SVG carries its own colours
         // (white discs, blue checks) — a srcIn filter would
         // flatten both into one colour.
-        return const _TickSvg(
-          asset: 'assets/ticks/tick_double_filled.svg',
-        );
+        return const _TickSvg(asset: 'assets/ticks/tick_double_filled.svg');
     }
   }
 
@@ -5844,8 +5979,9 @@ class _TickSvg extends StatelessWidget {
     return SvgPicture.asset(
       asset,
       height: 16,
-      colorFilter:
-          color == null ? null : ColorFilter.mode(color, BlendMode.srcIn),
+      colorFilter: color == null
+          ? null
+          : ColorFilter.mode(color, BlendMode.srcIn),
     );
   }
 }
@@ -6139,10 +6275,10 @@ class _ForwardSheetState extends State<_ForwardSheet> {
     final m = widget.message;
     final hasThumb =
         (m.kind == MessageKind.image ||
-                m.kind == MessageKind.video ||
-                m.kind == MessageKind.drawing) &&
-            m.filePath != null &&
-            File(m.filePath!).existsSync();
+            m.kind == MessageKind.video ||
+            m.kind == MessageKind.drawing) &&
+        m.filePath != null &&
+        File(m.filePath!).existsSync();
     if (hasThumb) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(12),
@@ -6170,16 +6306,17 @@ class _ForwardSheetState extends State<_ForwardSheet> {
         color: scheme.primaryContainer,
         borderRadius: BorderRadius.circular(12),
       ),
-      child: Icon(
-        icon,
-        size: size * 0.55,
-        color: scheme.onPrimaryContainer,
-      ),
+      child: Icon(icon, size: size * 0.55, color: scheme.onPrimaryContainer),
     );
   }
 
-  Widget _targetRow(_ForwardTarget t, double avatarRadius, double nameSize,
-      double subSize, double sendSize) {
+  Widget _targetRow(
+    _ForwardTarget t,
+    double avatarRadius,
+    double nameSize,
+    double subSize,
+    double sendSize,
+  ) {
     final scheme = Theme.of(context).colorScheme;
     return PressScale(
       child: Material(
@@ -6231,11 +6368,7 @@ class _ForwardSheetState extends State<_ForwardSheet> {
                     ],
                   ),
                 ),
-                Icon(
-                  Icons.send_rounded,
-                  size: sendSize,
-                  color: scheme.primary,
-                ),
+                Icon(Icons.send_rounded, size: sendSize, color: scheme.primary),
               ],
             ),
           ),
@@ -6402,10 +6535,7 @@ class _ForwardSheetState extends State<_ForwardSheet> {
                   ),
                   focusedBorder: OutlineInputBorder(
                     borderRadius: const BorderRadius.all(Radius.circular(24)),
-                    borderSide: BorderSide(
-                      color: scheme.primary,
-                      width: 1.5,
-                    ),
+                    borderSide: BorderSide(color: scheme.primary, width: 1.5),
                   ),
                   isDense: true,
                   contentPadding: EdgeInsets.symmetric(

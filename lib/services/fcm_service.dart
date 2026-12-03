@@ -93,13 +93,16 @@ class FcmService {
         // Without this a push that raced the socket left a stale
         // banner sitting over the open chat.
         if (ChatService.currentOpenChatId == chatId) return;
+        // v1.6.20: preview derived app-side when the push has none
+        // (a voice message arrived with none); sender never falls
+        // back to the app name — a push with no sender gets no
+        // local post (the socket path notifies with the real name
+        // when the message itself arrives).
+        final senderName = NotificationService.pushSenderName(data);
+        if (senderName == null) return;
         await NotificationService.instance.showMessage(
-          senderName:
-              data['from_name'] as String? ??
-              data['from_user'] as String? ??
-              data['from'] as String? ??
-              'buraq',
-          preview: data['preview'] as String? ?? 'New message',
+          senderName: senderName,
+          preview: NotificationService.pushPreview(data),
           chatId: chatId,
         );
       } else if (type == 'call') {
@@ -149,12 +152,13 @@ class FcmService {
             CallService.instance.isRingingIncomingFrom(from)) {
           return;
         }
+        // v1.6.20: same app-name rule as 'message' — a missed-call
+        // banner is titled with the caller, never 'buraq'. A push
+        // with no caller at all gets no local post.
+        final missedSender = NotificationService.pushSenderName(data);
+        if (missedSender == null) return;
         await NotificationService.instance.showMessage(
-          senderName:
-              data['from_name'] as String? ??
-              data['from_user'] as String? ??
-              data['from'] as String? ??
-              'buraq',
+          senderName: missedSender,
           preview:
               'Missed ${data['is_video'] == 'true' ? 'video' : 'voice'} call',
           chatId: chatId,

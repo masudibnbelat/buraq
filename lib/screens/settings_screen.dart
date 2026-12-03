@@ -1682,20 +1682,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: Row(
                       children: [
-                        // New logo (v1.6.14): black 'S' mark on a
-                        // white circle, clipped to a circle; 48px.
-                        // The white tile keeps the black mark
-                        // visible in light AND dark theme.
-                        ClipOval(
-                          child: Container(
-                            color: Colors.white,
-                            width: 48,
-                            height: 48,
-                            padding: const EdgeInsets.all(8),
-                            child: SvgPicture.asset(
-                              'assets/app_logo.svg',
-                            ),
-                          ),
+                        // Bare logo (v1.6.16): no white circle,
+                        // no background — just the mark. White
+                        // variant in dark theme, black in light.
+                        SvgPicture.asset(
+                          Theme.of(context).brightness == Brightness.dark
+                              ? 'assets/app_logo_white.svg'
+                              : 'assets/app_logo.svg',
+                          width: 48,
+                          height: 48,
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.035)),
                         Expanded(
