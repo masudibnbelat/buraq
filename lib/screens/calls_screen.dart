@@ -1,13 +1,16 @@
 // Location: lib/screens/calls_screen.dart
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../services/api_client.dart';
 import '../services/call_service.dart';
 import '../services/local_db.dart';
 import '../widgets/common.dart';
+import '../widgets/responsive.dart';
 
 /// Real 1-1 WebRTC call screen. Everything lives in CallService —
 /// this widget only renders its state. Opened from a chat's call
@@ -54,6 +57,42 @@ class _CallScreenState extends State<CallScreen>
   /// Double-tap camera-switch feedback (v1.4.12): a brief
   /// "Camera switched" chip in the middle of the video.
   bool _cameraFlash = false;
+
+  /// Status-bar style (v1.6.3, bug 2): the call screen is dark
+  /// (#1B1B1B / camera video) but the status-bar icons followed
+  /// the light app theme (dark icons) — invisible on black,
+  /// unreadable over bright video. White icons for the whole
+  /// call; [_restoreDark] remembers the theme so dispose can
+  /// give the icons back (light theme → dark icons, dark theme
+  /// → light icons).
+  bool _statusBarStyleApplied = false;
+  bool _restoreDark = false;
+
+  static const _callStatusBarStyle = SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    statusBarBrightness: Brightness.dark,
+  );
+
+  static SystemUiOverlayStyle _themeStatusBarStyle(bool isDark) =>
+      SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness:
+            isDark ? Brightness.light : Brightness.dark,
+        statusBarBrightness:
+            isDark ? Brightness.dark : Brightness.light,
+      );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_statusBarStyleApplied) {
+      _statusBarStyleApplied = true;
+      _restoreDark =
+          Theme.of(context).brightness == Brightness.dark;
+      SystemChrome.setSystemUIOverlayStyle(_callStatusBarStyle);
+    }
+  }
 
   @override
   void initState() {
@@ -580,6 +619,10 @@ class _CallScreenState extends State<CallScreen>
     _svc.renderersReadyNotifier.removeListener(_onMediaReady);
     _svc.peerRinging.removeListener(_onMediaReady);
     _svc.preAnswerPreviewNotifier.removeListener(_onMediaReady);
+    // v1.6.3, bug 2: give the status bar back to the theme.
+    SystemChrome.setSystemUIOverlayStyle(
+      _themeStatusBarStyle(_restoreDark),
+    );
     super.dispose();
   }
 
@@ -953,6 +996,33 @@ class _CallScreenState extends State<CallScreen>
                       ),
                     ),
                   ],
+                ),
+              ),
+            ),
+          ),
+        // v1.6.3, bug 2: top gradient scrim behind the status
+        // bar — white icons stay readable over any camera frame,
+        // however bright. Video only; the audio layout is already
+        // black so light icons are enough there. % height (12%
+        // of screen height, capped at 96). IgnorePointer so the
+        // tap-to-hide-controls detector below still gets taps.
+        if (video)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: math.min(Responsive.hPct(context, 0.12), 96.0),
+            child: IgnorePointer(
+              child: Container(
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Color.fromRGBO(0, 0, 0, 0.55),
+                      Colors.transparent,
+                    ],
+                  ),
                 ),
               ),
             ),

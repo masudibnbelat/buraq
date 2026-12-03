@@ -39,6 +39,18 @@ class ApiException implements Exception {
     return false;
   }
 
+  /// True when the server rejected an avatar for its FORMAT
+  /// (v1.6.5): server 0.6.14 400s "avatar must be image/jpeg or
+  /// image/png" for a WebP upload, while 0.6.15 accepts WebP.
+  /// The exact old-server string is matched (not just "avatar")
+  /// so a different 400 — e.g. "avatar too large" — never
+  /// triggers the JPEG retry. The caller uses this to fall back
+  /// to JPEG automatically.
+  bool get isAvatarFormatRejected {
+    return kind == ApiErrorKind.serverError &&
+        message.contains('avatar must be image/jpeg or image/png');
+  }
+
   @override
   String toString() => message;
 }
@@ -206,7 +218,12 @@ class ApiClient {
     return data['username'] as String? ?? name;
   }
 
-  /// Avatar upload: raw JPEG/PNG bytes, max 512 KB (server limit).
+  /// Avatar upload: bytes + their content type, max 512 KB
+  /// (server limit). The client resizes to 512 px and encodes
+  /// WebP first (see MediaConvert.convertAvatarForUpload);
+  /// server 0.6.15 accepts image/webp, and an old 0.6.14 server
+  /// 400s it — the caller catches that (ApiException.
+  /// isAvatarFormatRejected) and retries as JPEG.
   Future<void> uploadAvatar(
     String token,
     List<int> bytes,

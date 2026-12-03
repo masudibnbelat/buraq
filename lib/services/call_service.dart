@@ -1018,6 +1018,14 @@ class CallService {
   }
 
   void _resetState() {
+    // v1.6.3, bug 1: snapshot PiP BEFORE clearing the flag — the
+    // window is exited at the end of this method (see below).
+    // PiP cannot be active on the decline path (pipEnabled is
+    // only set for calling/connected), but the auto-reset timer
+    // can land here after a PiP call, so the exit is wired here
+    // too. status is idle by then, so the `pipDismissed` signal
+    // that finish() triggers no-ops in onPipDismissed().
+    final wasInPip = isInPip.value;
     unawaited(_clearPersistedCallSession());
     isInPip.value = false;
     try {
@@ -1063,6 +1071,11 @@ class CallService {
     endReason = '';
     _pendingOffer = null;
     incoming.value = false;
+    // v1.6.3, bug 1: LAST statement — status is already idle, so
+    // the `pipDismissed` from finish() cannot resurrect anything.
+    // Unanswered incoming calls never started the foreground
+    // service, so native callLive is already false here.
+    if (wasInPip) unawaited(_exitPipIfNeeded());
   }
 
   /// Caller-side missed call, sent as a normal 'missed-call'
@@ -2374,6 +2387,26 @@ class CallService {
     } catch (_) {}
   }
 
+  /// Exit an ACTIVE PiP window (v1.6.3, bug 1): setPipEnabled(false)
+  /// only stops FUTURE entry — a window already open stayed on
+  /// screen after the call ended, showing the chat / home behind
+  /// it. Native `exitPip` finishes the activity only when it is
+  /// in PiP; the cached engine keeps Dart alive, so the user just
+  /// stays on their home screen. Only called from _cleanup /
+  /// _resetState when the call was actually in PiP, and in
+  /// _cleanup only AFTER the foreground service is stopped
+  /// (native callLive=false), so onDestroy must not restart the
+  /// service. The `pipDismissed` signal that finish() triggers is
+  /// harmless here: _cleanup's callers set status to ended/idle
+  /// synchronously right after _cleanup returns, and _resetState
+  /// already set idle — so onPipDismissed() no-ops (it only acts
+  /// while calling/connected). Never ends a live call.
+  Future<void> _exitPipIfNeeded() async {
+    try {
+      await _pipChannel.invokeMethod<bool>('exitPip');
+    } catch (_) {}
+  }
+
   /// PiP window closed / dismissed (v1.4.15) — MainActivity sends
   /// this when the PiP window goes away AND the activity is
   /// finishing, and again from onDestroy as a backup. It is NEVER
@@ -2721,6 +2754,9 @@ class CallService {
     // service after this (v1.4.13). _cleanup runs on every end
     // path (hangup / remote hangup / error), so this is the one
     // place the persisted session is cleared.
+    // v1.6.3, bug 1: snapshot PiP BEFORE clearing the flag — the
+    // window is exited at the end of this method (see below).
+    final wasInPip = isInPip.value;
     unawaited(_clearPersistedCallSession());
     isInPip.value = false;
     try {
@@ -2755,7 +2791,11 @@ class CallService {
     _autoAnswerUntil = null;
     unawaited(_stopRing());
     unawaited(NotificationService.instance.cancelCall());
-    unawaited(_stopCallForegroundService());
+    // v1.6.3, bug 1: AWAITED, not fire-and-forget — the native
+    // handler sets callLive=false when this lands, and the PiP
+    // exit below finishes the activity; onDestroy must see
+    // callLive=false or it restarts the foreground service.
+    await _stopCallForegroundService();
     try {
       await _pc?.close();
     } catch (_) {}
@@ -2775,6 +2815,15 @@ class CallService {
     _lastHeadsetDeviceId = null;
     _routeBeforeHeadset = null;
     elapsed.value = Duration.zero;
+    // v1.6.3, bug 1: LAST statement, on purpose. If the call was
+    // in PiP, close the window now — the service is already
+    // stopped above and the caller (hangup / remote hangup /
+    // _endLocally / rejoin failure) sets status to ended/idle
+    // synchronously right after this await returns, so the
+    // `pipDismissed` signal that finish() triggers can only be
+    // delivered after status is no longer calling/connected and
+    // onPipDismissed() no-ops instead of resurrecting the call.
+    if (wasInPip) await _exitPipIfNeeded();
   }
 }
 

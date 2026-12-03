@@ -11,6 +11,7 @@ import 'package:video_player/video_player.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/friend_requests.dart';
+import '../services/media_convert.dart';
 import '../services/story_service.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
@@ -429,12 +430,24 @@ class StoryComposer {
         ? await ImagePicker().pickVideo(source: source)
         : await ImagePicker().pickImage(source: source);
     if (picked == null || !context.mounted) return;
-    final bytes = await File(picked.path).readAsBytes();
+    // v1.6.4: convert BEFORE upload — photo -> WebP, video ->
+    // MP4 (H.264 + AAC) — and keep the converted file for the
+    // local-only fallback too, so an offline story is small as
+    // well. Conversion never blocks the post: on failure the
+    // original file is used.
+    final mediaKind = kind == StoryKind.video ? 'video' : 'image';
+    var storyPath = picked.path;
+    var bytes = await File(picked.path).readAsBytes();
+    final converted =
+        await MediaConvert.convertMediaFile(File(picked.path), mediaKind);
+    if (converted != null) {
+      storyPath = converted.path;
+      bytes = await converted.readAsBytes();
+    }
     // Server first: chunked upload, then the story claims it.
     final token = _token;
     if (token != null) {
       try {
-        final mediaKind = kind == StoryKind.video ? 'video' : 'image';
         final uploaded = await ApiClient().uploadMedia(
           token: token,
           kind: mediaKind,
@@ -457,10 +470,10 @@ class StoryComposer {
       final dir = await getApplicationDocumentsDirectory();
       final storiesDir = Directory('${dir.path}/stories');
       await storiesDir.create(recursive: true);
-      final ext = picked.path.split('.').last;
+      final ext = storyPath.split('.').last;
       final path =
           '${storiesDir.path}/story_${DateTime.now().millisecondsSinceEpoch}.$ext';
-      await File(picked.path).copy(path);
+      await File(storyPath).copy(path);
       final entry = StoryEntry(
         id: 's${DateTime.now().millisecondsSinceEpoch}',
         filePath: path,

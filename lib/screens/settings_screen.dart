@@ -11,6 +11,7 @@ import '../services/app_lock_service.dart';
 import '../services/app_updater.dart';
 import '../services/auth_service.dart';
 import '../services/chat_service.dart';
+import '../services/media_convert.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
@@ -224,8 +225,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// Change the profile photo: pick, then upload to the server.
-  /// Permanent — everyone sees it. Max 512 KB (server limit).
+  /// Change the profile photo: pick, resize to 512 px + JPEG,
+  /// then upload to the server. Permanent — everyone sees it.
+  /// Max 512 KB (server limit). WebP first since v1.6.5
+  /// (server 0.6.15 accepts WebP avatars); an old server
+  /// (0.6.14) 400s the WebP, and then the upload is retried
+  /// automatically as JPEG — so the photo uploads against BOTH
+  /// server versions and the user never sees a failure just
+  /// because the server is not deployed yet. Any decodable
+  /// photo works now — no more "Use a JPG or PNG photo"
+  /// rejection.
   Future<void> _changeAvatar() async {
     final token = AuthService.instance.token;
     if (token == null || _me.isEmpty) return;
@@ -258,23 +267,58 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     if (picked == null || !mounted) return;
     final bytes = await picked.readAsBytes();
-    if (bytes.length > 512 * 1024) {
-      showInfoSnack(context, 'Photo is too large (max 512 KB).');
+    // v1.6.5: resize to 512 px + WebP (quality 85, stepped down
+    // until it fits the server's 512 KB limit) before uploading
+    // — the old code uploaded the raw picked bytes and only
+    // rejected them afterwards when they were too big.
+    final converted = await MediaConvert.convertAvatarForUpload(bytes);
+    if (converted == null) {
+      showInfoSnack(context, 'Could not read that photo. Try another one.');
       return;
     }
-    final lower = picked.path.toLowerCase();
-    final contentType = lower.endsWith('.png')
-        ? 'image/png'
-        : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
-        ? 'image/jpeg'
-        : '';
-    if (contentType.isEmpty) {
-      showInfoSnack(context, 'Use a JPG or PNG photo.');
+    if (converted.bytes.length > 512 * 1024) {
+      showInfoSnack(context, 'Photo is too large (max 512 KB).');
       return;
     }
     setState(() => _uploadingAvatar = true);
     try {
-      await ApiClient().uploadAvatar(token, bytes, contentType);
+      // WebP first (server 0.6.15). An old server (0.6.14) 400s
+      // "avatar must be image/jpeg or image/png" — retry once
+      // as JPEG instead of showing the user a failure. Any other
+      // error (401 account-gone, network, too large) is NOT a
+      // format rejection and goes to the outer catch as before.
+      var formatUsed = 'WebP';
+      try {
+        await ApiClient().uploadAvatar(
+          token,
+          converted.bytes,
+          converted.contentType,
+        );
+      } on ApiException catch (e) {
+        if (!e.isAvatarFormatRejected) rethrow;
+        debugPrint(
+          'Buraq: avatar WebP rejected by server, retrying as JPEG',
+        );
+        final jpeg = await MediaConvert.convertAvatarForUpload(
+          bytes,
+          webp: false,
+        );
+        if (jpeg == null) {
+          if (!mounted) return;
+          showInfoSnack(
+            context,
+            'Could not read that photo. Try another one.',
+          );
+          return;
+        }
+        formatUsed = 'JPEG';
+        await ApiClient().uploadAvatar(
+          token,
+          jpeg.bytes,
+          jpeg.contentType,
+        );
+      }
+      debugPrint('Buraq: avatar uploaded as $formatUsed');
       if (!mounted) return;
       // ApiClient bumps its avatar version on a successful upload,
       // so avatarUrl() changes and the new photo loads everywhere
@@ -818,18 +862,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) showInfoSnack(context, 'Bio updated.');
   }
 
-  /// Edit field (v1.6.1): theme-aware grey filled pill, same as
-  /// the Forward / Edit-message sheets — light #F6F6F6, dark
-  /// #2B2B2B, no border, radius 20. Shared by About, Display
-  /// name and Change username. Mirrors the Profile screen's
-  /// _askEdit exactly in behaviour (hint + maxLength counter).
+  /// Edit field (v1.6.1, border fixed v1.6.2): theme-aware grey
+  /// filled pill, same as the Forward / Edit-message sheets —
+  /// light #F6F6F6, dark #2B2B2B, radius 20. Shared by About,
+  /// Display name and Change username. v1.6.2: the box MUST have
+  /// a visible 1px outline — the borderless #F6F6F6 fill on a
+  /// white sheet was invisible, the user could not see where the
+  /// input box was at all. Focused = primary border.
   InputDecoration _editDecoration(BuildContext context, String hint) {
     final scheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     const radius = BorderRadius.all(Radius.circular(20));
-    const noBorder = OutlineInputBorder(
+    final enabledBorder = OutlineInputBorder(
       borderRadius: radius,
-      borderSide: BorderSide.none,
+      borderSide: BorderSide(color: scheme.outlineVariant),
+    );
+    final focusedBorder = OutlineInputBorder(
+      borderRadius: radius,
+      borderSide: BorderSide(color: scheme.primary, width: 1.5),
     );
     return InputDecoration(
       hintText: hint,
@@ -838,9 +888,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
       filled: true,
       fillColor: isDark ? const Color(0xFF2B2B2B) : const Color(0xFFF6F6F6),
-      border: noBorder,
-      enabledBorder: noBorder,
-      focusedBorder: noBorder,
+      border: enabledBorder,
+      enabledBorder: enabledBorder,
+      focusedBorder: focusedBorder,
       contentPadding: EdgeInsets.symmetric(
         horizontal: Responsive.wPct(context, 0.04),
         vertical: Responsive.hPct(context, 0.018),

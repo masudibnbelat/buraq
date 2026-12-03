@@ -2994,9 +2994,15 @@ class _ChatListPageState extends State<ChatListPage>
     final hintSize = math.min(Responsive.wPct(context, 0.045), 17.0);
     final searchIconSize = math.min(Responsive.wPct(context, 0.055), 24.0);
     const radius = BorderRadius.all(Radius.circular(24));
-    final noBorder = OutlineInputBorder(
+    // v1.6.2: visible 1px outline — the borderless #F6F6F6 fill
+    // on a white background was invisible.
+    final enabledBorder = OutlineInputBorder(
       borderRadius: radius,
-      borderSide: BorderSide.none,
+      borderSide: BorderSide(color: scheme.outlineVariant),
+    );
+    final focusedBorder = OutlineInputBorder(
+      borderRadius: radius,
+      borderSide: BorderSide(color: scheme.primary, width: 1.5),
     );
     return ValueListenableBuilder<TextEditingValue>(
       valueListenable: _searchCtrl,
@@ -3031,9 +3037,9 @@ class _ChatListPageState extends State<ChatListPage>
             fillColor: isDark
                 ? const Color(0xFF2B2B2B)
                 : const Color(0xFFF6F6F6),
-            border: noBorder,
-            enabledBorder: noBorder,
-            focusedBorder: noBorder,
+            border: enabledBorder,
+            enabledBorder: enabledBorder,
+            focusedBorder: focusedBorder,
             isDense: true,
             contentPadding: EdgeInsets.symmetric(
               horizontal: 16,

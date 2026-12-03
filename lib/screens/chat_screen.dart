@@ -24,6 +24,7 @@ import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/local_db.dart';
 import '../services/media_compress.dart';
+import '../services/media_convert.dart';
 import '../services/media_downloader.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
@@ -2043,7 +2044,7 @@ class _ChatScreenState extends State<ChatScreen>
     }
     final token = AuthService.instance.token;
     if (token == null) return;
-    final file = File(m.filePath!);
+    var file = File(m.filePath!);
     if (!await file.exists()) {
       if (mounted) {
         showInfoSnack(context, 'That file is no longer on this phone.');
@@ -2053,6 +2054,21 @@ class _ChatScreenState extends State<ChatScreen>
     final mediaKind =
         m.mediaKind ??
         (m.kind == MessageKind.drawing ? 'drawing' : m.kind.name);
+    // v1.6.4: the first send converts in _sendMedia, but a
+    // message that failed before that (or was saved uncompressed)
+    // must not upload the big original on retry — convert here
+    // too. GIF / voice / document pass through untouched (the
+    // converter returns null for them), and a file that is
+    // already WebP / MP4 is left alone when it would not shrink.
+    final converted = await MediaConvert.convertMediaFile(file, mediaKind);
+    if (converted != null) {
+      file = converted;
+      m.filePath = converted.path;
+      m.fileName = converted.path.split('/').last;
+      m.fileSizeBytes = await converted.length();
+      if (mounted) setState(() {});
+      _persist();
+    }
     try {
       final bytes = await file.readAsBytes();
       // The corner ring fills with real progress here too.
@@ -2661,23 +2677,32 @@ class _ChatScreenState extends State<ChatScreen>
                         fillColor: isDark
                             ? const Color(0xFF2B2B2B)
                             : const Color(0xFFF6F6F6),
-                        border: const OutlineInputBorder(
-                          borderRadius: BorderRadius.all(
+                        // v1.6.2: visible 1px outline — the borderless
+                        // #F6F6F6 fill on a white sheet was invisible.
+                        border: OutlineInputBorder(
+                          borderRadius: const BorderRadius.all(
                             Radius.circular(20),
                           ),
-                          borderSide: BorderSide.none,
+                          borderSide: BorderSide(
+                            color: scheme.outlineVariant,
+                          ),
                         ),
-                        enabledBorder: const OutlineInputBorder(
-                          borderRadius: BorderRadius.all(
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: const BorderRadius.all(
                             Radius.circular(20),
                           ),
-                          borderSide: BorderSide.none,
+                          borderSide: BorderSide(
+                            color: scheme.outlineVariant,
+                          ),
                         ),
-                        focusedBorder: const OutlineInputBorder(
-                          borderRadius: BorderRadius.all(
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: const BorderRadius.all(
                             Radius.circular(20),
                           ),
-                          borderSide: BorderSide.none,
+                          borderSide: BorderSide(
+                            color: scheme.primary,
+                            width: 1.5,
+                          ),
                         ),
                         contentPadding: EdgeInsets.symmetric(
                           horizontal: Responsive.wPct(ctx, 0.04),
@@ -2997,7 +3022,23 @@ class _ChatScreenState extends State<ChatScreen>
         final token = AuthService.instance.token;
         if (token != null) {
           try {
-            final bytes = await File(m.filePath!).readAsBytes();
+            // v1.6.4: a forwarded file with no mediaId is a local
+            // original — convert it to WebP / MP4 before uploading,
+            // like a fresh send. Files that already uploaded reuse
+            // their mediaId above and are never re-converted.
+            // GIF / voice / document pass through untouched.
+            var sendFile = File(m.filePath!);
+            final converted = await MediaConvert.convertMediaFile(
+              sendFile,
+              mediaKind ?? m.kind.name,
+            );
+            if (converted != null) {
+              sendFile = converted;
+              fwd.filePath = converted.path;
+              fwd.fileName = converted.path.split('/').last;
+              fwd.fileSizeBytes = await converted.length();
+            }
+            final bytes = await sendFile.readAsBytes();
             mediaId = (await ApiClient().uploadMedia(
               token: token,
               kind: mediaKind!,
@@ -6271,17 +6312,22 @@ class _ForwardSheetState extends State<_ForwardSheet> {
                   fillColor: isDark
                       ? const Color(0xFF2B2B2B)
                       : const Color(0xFFF6F6F6),
-                  border: const OutlineInputBorder(
-                    borderRadius: BorderRadius.all(Radius.circular(24)),
-                    borderSide: BorderSide.none,
+                  // v1.6.2: visible 1px outline — the borderless
+                  // #F6F6F6 fill on a white sheet was invisible.
+                  border: OutlineInputBorder(
+                    borderRadius: const BorderRadius.all(Radius.circular(24)),
+                    borderSide: BorderSide(color: scheme.outlineVariant),
                   ),
-                  enabledBorder: const OutlineInputBorder(
-                    borderRadius: BorderRadius.all(Radius.circular(24)),
-                    borderSide: BorderSide.none,
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: const BorderRadius.all(Radius.circular(24)),
+                    borderSide: BorderSide(color: scheme.outlineVariant),
                   ),
-                  focusedBorder: const OutlineInputBorder(
-                    borderRadius: BorderRadius.all(Radius.circular(24)),
-                    borderSide: BorderSide.none,
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: const BorderRadius.all(Radius.circular(24)),
+                    borderSide: BorderSide(
+                      color: scheme.primary,
+                      width: 1.5,
+                    ),
                   ),
                   isDense: true,
                   contentPadding: EdgeInsets.symmetric(
@@ -6343,9 +6389,10 @@ class _ForwardSheetState extends State<_ForwardSheet> {
 /// sheet itself slides up (and back down on dismiss) via
 /// showModalBottomSheet; the two rows stagger in with SlideFadeIn,
 /// each a modern card with a tinted rounded icon tile, % sizes.
-/// Delete for everyone is red when enabled; when disabled it is
-/// greyed out, not tappable, with its explanation — behaviour
-/// unchanged, only the look.
+/// Delete for everyone is a FULL red card (white text + white
+/// icon) when enabled; when disabled it is greyed out, not
+/// tappable, with its explanation — behaviour unchanged, only
+/// the look.
 class _DeleteOptionsSheet extends StatelessWidget {
   const _DeleteOptionsSheet({required this.canDeleteBoth});
 
@@ -6361,6 +6408,11 @@ class _DeleteOptionsSheet extends StatelessWidget {
     required bool enabled,
     required bool dangerTitle,
     required VoidCallback? onTap,
+    // v1.6.2: full red card — the old red icon on a red tile was
+    // invisible (red on red, user could not see the delete icon).
+    // When true and enabled, the WHOLE card is red with white
+    // text and a white icon; when disabled it stays greyed out.
+    bool fullDanger = false,
   }) {
     final scheme = Theme.of(context).colorScheme;
     // v1.6.1: % sizes — on a 360px phone: tile ~48, icon 24,
@@ -6369,8 +6421,9 @@ class _DeleteOptionsSheet extends StatelessWidget {
     final iconSize = math.min(Responsive.wPct(context, 0.067), 26.0);
     final titleSize = math.min(Responsive.wPct(context, 0.045), 17.0);
     final subSize = math.min(Responsive.wPct(context, 0.036), 14.0);
+    final isFullDanger = fullDanger && enabled;
     final card = Material(
-      color: scheme.surfaceContainerHigh,
+      color: isFullDanger ? scheme.error : scheme.surfaceContainerHigh,
       borderRadius: BorderRadius.circular(20),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -6386,10 +6439,16 @@ class _DeleteOptionsSheet extends StatelessWidget {
                 width: tileSize,
                 height: tileSize,
                 decoration: BoxDecoration(
-                  color: tileColor,
+                  color: isFullDanger
+                      ? Colors.white.withOpacity(0.22)
+                      : tileColor,
                   borderRadius: BorderRadius.circular(16),
                 ),
-                child: Icon(icon, color: iconColor, size: iconSize),
+                child: Icon(
+                  icon,
+                  color: isFullDanger ? Colors.white : iconColor,
+                  size: iconSize,
+                ),
               ),
               SizedBox(width: Responsive.wPct(context, 0.035)),
               Expanded(
@@ -6401,9 +6460,11 @@ class _DeleteOptionsSheet extends StatelessWidget {
                       style: TextStyle(
                         fontWeight: FontWeight.w600,
                         fontSize: titleSize,
-                        color: dangerTitle && enabled
-                            ? scheme.error
-                            : scheme.onSurface,
+                        color: isFullDanger
+                            ? Colors.white
+                            : (dangerTitle && enabled
+                                  ? scheme.error
+                                  : scheme.onSurface),
                       ),
                     ),
                     const SizedBox(height: 2),
@@ -6411,7 +6472,9 @@ class _DeleteOptionsSheet extends StatelessWidget {
                       subtitle,
                       style: TextStyle(
                         fontSize: subSize,
-                        color: scheme.onSurfaceVariant,
+                        color: isFullDanger
+                            ? Colors.white.withOpacity(0.85)
+                            : scheme.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -6482,6 +6545,8 @@ class _DeleteOptionsSheet extends StatelessWidget {
                     : 'Only your own 1-1 messages can be deleted for everyone.',
                 enabled: canDeleteBoth,
                 dangerTitle: true,
+                // v1.6.2: whole card red, white text + white icon.
+                fullDanger: true,
                 onTap: canDeleteBoth
                     ? () => Navigator.pop(context, 'everyone')
                     : null,

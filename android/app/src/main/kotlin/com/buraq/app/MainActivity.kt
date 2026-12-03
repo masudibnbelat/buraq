@@ -173,11 +173,38 @@ class MainActivity : FlutterActivity() {
             "burak/pip",
         ).apply {
             setMethodCallHandler { call, result ->
-                if (call.method == "setPipEnabled") {
-                    pipEnabled = call.argument<Boolean>("enabled") ?: false
-                    result.success(true)
-                } else {
-                    result.notImplemented()
+                when (call.method) {
+                    "setPipEnabled" -> {
+                        pipEnabled = call.argument<Boolean>("enabled") ?: false
+                        result.success(true)
+                    }
+                    // v1.6.3, bug 1: exit an ACTIVE PiP window after
+                    // the call ends. setPipEnabled(false) only
+                    // stops FUTURE entry — the window itself stayed
+                    // on screen after the call, showing the chat /
+                    // home behind it. finish() closes the window;
+                    // the cached engine keeps Dart alive, so the
+                    // user simply stays on their home screen
+                    // (WhatsApp behaviour) — the app is NOT brought
+                    // to the front. Only finishes when actually in
+                    // PiP; otherwise a no-op answering false.
+                    // Dart only calls this after the call service
+                    // is stopped, so callLive is false and
+                    // onDestroy must not restart the foreground
+                    // service. Never finishes when not in PiP.
+                    "exitPip" -> {
+                        if (isInPictureInPictureMode) {
+                            pipEnabled = false
+                            try {
+                                finish()
+                            } catch (_: Exception) {
+                            }
+                            result.success(true)
+                        } else {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
                 }
             }
         }
