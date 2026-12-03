@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none">
+  <!-- Buraq tick: sent (Signal-style single check, outline only).
+       Thin round stroke; colour comes from `currentColor` via
+       SvgPicture's colorFilter in chat_screen.dart. -->
+  <path d="M2 6.2 L4.8 9.4 L10 2.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

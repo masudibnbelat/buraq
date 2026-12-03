@@ -20,8 +20,8 @@ enum GroupCallStatus { idle, incoming, calling, connected, ended }
 /// LIMITS (honest): mesh, so every member sends one stream per
 /// other member — capped at 4 other members (5 people in the call).
 /// A bigger group still starts, but only the first 4 members are
-/// invited. Video is capped 640x480 @ 24 fps / ~600 kbps per sender
-/// (same as 1-1 calls). If nobody joins in 30 s the call ends.
+/// invited. Video is capped 640x480 @ 30 fps / ~850 kbps per sender
+/// (same as 1-1 calls, v1.6.11). If nobody joins in 30 s the call ends.
 class GroupCallService {
   GroupCallService._() {
     // The broadcast stream holds the subscription (never
@@ -111,7 +111,7 @@ class GroupCallService {
               'facingMode': 'user',
               'width': {'ideal': 640},
               'height': {'ideal': 480},
-              'frameRate': {'ideal': 24},
+              'frameRate': {'ideal': 30},
             }
           : false,
     });
@@ -178,12 +178,15 @@ class GroupCallService {
       for (final track in _localStream!.getTracks()) {
         final sender = await pc.addTrack(track, _localStream!);
         if (track.kind == 'video') {
+          // Same sender cap as 1-1 calls (v1.6.11): ~850 kbps,
+          // 30 fps, MAINTAIN_FRAMERATE. Best-effort — a failure
+          // here must never break the call.
           try {
             final params = sender.parameters;
             final encodings = params.encodings;
             if (encodings != null && encodings.isNotEmpty) {
-              encodings.first.maxBitrate = 600000;
-              encodings.first.maxFramerate = 24;
+              encodings.first.maxBitrate = 850000;
+              encodings.first.maxFramerate = 30;
               params.degradationPreference =
                   RTCDegradationPreference.MAINTAIN_FRAMERATE;
               await sender.setParameters(params);
@@ -191,6 +194,23 @@ class GroupCallService {
           } catch (_) {}
         }
       }
+      // CODEC PREFERENCE (v1.6.11, same as 1-1 calls): H264 first
+      // (hardware encode on most Android phones), VP8/VP9 as
+      // fallback — libwebrtc silently drops codecs it does not
+      // support. Runs here before this peer's createOffer.
+      // Best-effort — a failure here must never break the call.
+      try {
+        final transceivers = await pc.getTransceivers();
+        for (final t in transceivers) {
+          if (t.sender.track?.kind == 'video') {
+            await t.setCodecPreferences([
+              RTCRtpCodecCapability(mimeType: 'video/H264', clockRate: 90000),
+              RTCRtpCodecCapability(mimeType: 'video/VP8', clockRate: 90000),
+              RTCRtpCodecCapability(mimeType: 'video/VP9', clockRate: 90000),
+            ]);
+          }
+        }
+      } catch (_) {}
     }
     return p;
   }

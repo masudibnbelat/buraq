@@ -4302,7 +4302,8 @@ class _ChatScreenState extends State<ChatScreen>
     final canEdit = m.isMine && m.kind == MessageKind.text;
     // v1.6.1: % sizes + pill shape, matching the new sheets — on
     // a 360px phone: icon 20, label 14, vertical padding ~13.
-    // Colours/roles unchanged: Edit + Copy green, Delete red.
+    // Colours/roles unchanged: Edit + Copy green, Delete dark red
+    // (v1.6.13 — was scheme.error bright red 0xFFD32F2F).
     final pillIconSize = math.min(Responsive.wPct(context, 0.055), 22.0);
     final pillLabelSize = math.min(Responsive.wPct(context, 0.038), 14.0);
     final pillPadding = EdgeInsets.symmetric(
@@ -4313,7 +4314,9 @@ class _ChatScreenState extends State<ChatScreen>
       borderRadius: BorderRadius.circular(20),
     );
     final deleteStyle = FilledButton.styleFrom(
-      backgroundColor: scheme.error,
+      // v1.6.13: dark red bg (was scheme.error bright red 0xFFD32F2F);
+      // white icon + label (scheme.onError) stays readable on it.
+      backgroundColor: const Color(0xFFB71C1C),
       foregroundColor: scheme.onError,
       padding: pillPadding,
       shape: pillShape,
@@ -5707,20 +5710,29 @@ class _ChatScreenState extends State<ChatScreen>
         '${TimeFormat.clockLabel(t)}';
   }
 
-  /// The tick for one of my messages (v1.6.6 redesign, WhatsApp-style).
-  /// The three states are unmistakable at a glance — different COUNT,
-  /// different WEIGHT and different COLOUR:
-  ///   sent      = 1 thin GREY tick,
-  ///   delivered = 2 thin GREY ticks,
-  ///   read      = 2 FILLED ticks in pale sky-blue, slightly larger.
-  /// Blue is the seen colour, but the app blue #0073E7 painted ON the
-  /// blue own-bubble is ~1.5:1 and invisible (v1.4.43 measured it),
-  /// so the seen ticks use a pale sky-blue fill (#BFE0FF) that still
-  /// reads as blue against the bubble in both themes. Grey is a fixed
-  /// white 55% — never the bubble foreground — so sent and delivered
-  /// look the same in light and dark mode. Driven ONLY by
-  /// [MessageStatus] — server ack / delivered / read frames. Never a
-  /// timer, never a guess.
+  /// The tick for one of my messages (v1.6.6 redesign, v1.6.9
+  /// SVG rebuild, Signal-style). The three states are
+  /// unmistakable at a glance — different COUNT and different
+  /// WEIGHT + COLOUR:
+  ///   sent      = 1 check, thin outline, grey,
+  ///   delivered = 2 checks, thin outline, grey,
+  ///   read      = 2 checks, BOLD + WHITE (Signal's filled
+  ///   checks on the blue bubble).
+  /// The old version painted the checks with CustomPaint: the
+  /// second check was shifted only 5 units over an 8.5-wide
+  /// check (60% overlap) and the read state used a 3x stroke,
+  /// so at 12-16 px the pair merged into one blob and read
+  /// looked like delivered. The SVG pair in assets/ticks/ has
+  /// a real gap between the two checks and never overlaps.
+  /// White is the seen colour: the app blue #0073E7 painted ON
+  /// the blue own-bubble is ~1.5:1 and invisible (v1.4.43
+  /// measured it), and the 1.6.6 pale sky-blue #BFE0FF still
+  /// read as "just another grey-blue" next to delivered — white
+  /// filled checks cannot be mistaken for grey outlines. Grey
+  /// is a fixed white 55% — never the bubble foreground — so
+  /// sent and delivered look the same in light and dark mode.
+  /// Driven ONLY by [MessageStatus] — server ack / delivered /
+  /// read frames. Never a timer, never a guess.
   Widget _tickIcon(ChatMessage m) {
     // White 55% reads as grey on the blue bubble.
     const greyTick = Color(0x8CFFFFFF);
@@ -5732,25 +5744,19 @@ class _ChatScreenState extends State<ChatScreen>
           color: greyTick,
         );
       case MessageStatus.sent:
-        return const _CheckTicks(
-          count: 1,
-          filled: false,
+        return const _TickSvg(
+          asset: 'assets/ticks/tick_single.svg',
           color: greyTick,
         );
       case MessageStatus.delivered:
-        return const _CheckTicks(
-          count: 2,
-          filled: false,
+        return const _TickSvg(
+          asset: 'assets/ticks/tick_double.svg',
           color: greyTick,
         );
       case MessageStatus.read:
-        return const _CheckTicks(
-          count: 2,
-          filled: true,
-          // Pale sky-blue: the seen colour that stays visible on the
-          // blue bubble (see the note above — full #0073E7 vanishes).
-          color: Color(0xFFBFE0FF),
-          size: 16,
+        return const _TickSvg(
+          asset: 'assets/ticks/tick_double_filled.svg',
+          color: Colors.white,
         );
     }
   }
@@ -5813,71 +5819,26 @@ class _ChatScreenState extends State<ChatScreen>
   }
 }
 
-/// WhatsApp-style ticks, drawn (v1.4.43, resized v1.6.6): Material
-/// has no "filled" done_all, so the read state's solid checks are
-/// painted — one check per [count], the second shifted right like
-/// WhatsApp's overlapping pair. Thin stroke = sent/delivered, thick
-/// round stroke = filled/read. The check path is drawn on a 12px
-/// grid and scaled to [size], so the read ticks can be bigger
-/// without a second path.
-class _CheckTicks extends StatelessWidget {
-  const _CheckTicks({
-    required this.count,
-    required this.filled,
-    required this.color,
-    this.size = 12,
-  });
-  final int count;
-  final bool filled;
+/// One Signal-style tick icon, drawn from an SVG asset (v1.6.9,
+/// replacing the old CustomPaint _CheckTicks — its overlapping
+/// pair merged into one blob at 12-16 px). The SVG paths use
+/// `currentColor`; the colour comes from here via [colorFilter],
+/// so sent/delivered stay grey and read is solid white. Fixed
+/// 16 px height for all three states, so the tick never jumps
+/// size when a message is read.
+class _TickSvg extends StatelessWidget {
+  const _TickSvg({required this.asset, required this.color});
+  final String asset;
   final Color color;
-
-  /// Tick height in logical pixels (12 = the old size; the read
-  /// state passes 16 so it is visibly bigger at a glance).
-  final double size;
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      size: Size(count == 1 ? size * 10 / 12 : size * 15 / 12, size),
-      painter: _CheckTicksPainter(count: count, filled: filled, color: color),
+    return SvgPicture.asset(
+      asset,
+      height: 16,
+      colorFilter: ColorFilter.mode(color, BlendMode.srcIn),
     );
   }
-}
-
-class _CheckTicksPainter extends CustomPainter {
-  _CheckTicksPainter({
-    required this.count,
-    required this.filled,
-    required this.color,
-  });
-  final int count;
-  final bool filled;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final s = size.height / 12.0;
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = (filled ? 3.0 : 1.5) * s
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-    for (var i = 0; i < count; i++) {
-      final dx = i * 5.0 * s;
-      canvas.drawPath(
-        Path()
-          ..moveTo(dx + 0.5 * s, 6.5 * s)
-          ..lineTo(dx + 3.5 * s, 9.5 * s)
-          ..lineTo(dx + 9.0 * s, 2.0 * s),
-        paint,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(_CheckTicksPainter old) =>
-      old.count != count || old.filled != filled || old.color != color;
 }
 
 /// Inline video preview (real file, video_player). It shows the
@@ -6497,8 +6458,8 @@ class _ForwardSheetState extends State<_ForwardSheet> {
 /// sheet itself slides up (and back down on dismiss) via
 /// showModalBottomSheet; the two rows stagger in with SlideFadeIn,
 /// each a modern card with a tinted rounded icon tile, % sizes.
-/// Delete for everyone is a FULL red card (white text + white
-/// icon) when enabled; when disabled it is greyed out, not
+/// Delete for everyone is a FULL dark red card (white text + white
+/// icon, v1.6.13 — was bright red scheme.error 0xFFD32F2F) when enabled; when disabled it is greyed out, not
 /// tappable, with its explanation — behaviour unchanged, only
 /// the look.
 class _DeleteOptionsSheet extends StatelessWidget {
@@ -6518,7 +6479,8 @@ class _DeleteOptionsSheet extends StatelessWidget {
     required VoidCallback? onTap,
     // v1.6.2: full red card — the old red icon on a red tile was
     // invisible (red on red, user could not see the delete icon).
-    // When true and enabled, the WHOLE card is red with white
+    // When true and enabled, the WHOLE card is dark red (v1.6.13,
+    // 0xFFB71C1C — was scheme.error bright red 0xFFD32F2F) with white
     // text and a white icon; when disabled it stays greyed out.
     bool fullDanger = false,
   }) {
@@ -6531,7 +6493,10 @@ class _DeleteOptionsSheet extends StatelessWidget {
     final subSize = math.min(Responsive.wPct(context, 0.036), 14.0);
     final isFullDanger = fullDanger && enabled;
     final card = Material(
-      color: isFullDanger ? scheme.error : scheme.surfaceContainerHigh,
+      // v1.6.13: dark red 0xFFB71C1C (was scheme.error 0xFFD32F2F).
+      color: isFullDanger
+          ? const Color(0xFFB71C1C)
+          : scheme.surfaceContainerHigh,
       borderRadius: BorderRadius.circular(20),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -6653,7 +6618,8 @@ class _DeleteOptionsSheet extends StatelessWidget {
                     : 'Only your own 1-1 messages can be deleted for everyone.',
                 enabled: canDeleteBoth,
                 dangerTitle: true,
-                // v1.6.2: whole card red, white text + white icon.
+                // v1.6.2: whole card red, white text + white icon
+                // (v1.6.13: dark red 0xFFB71C1C).
                 fullDanger: true,
                 onTap: canDeleteBoth
                     ? () => Navigator.pop(context, 'everyone')

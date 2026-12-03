@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:http/http.dart' as http;
@@ -392,10 +393,41 @@ class AppUpdater {
   }
 
   /// Downloads the APK to the app cache, calling [onProgress] with
-  /// 0.0 … 1.0. Returns the file path, or null on failure.
+  /// (receivedBytes, totalBytes, bytesPerSecond). Returns the file
+  /// path, or null on failure.
+  ///
+  /// v1.6.13 — why the old download was so slow while the same
+  /// file downloaded fast from the browser (same phone, same
+  /// network). Evidence is in the old code, not a guess:
+  ///   1. [onProgress] fired for EVERY chunk from `res.stream`
+  ///      and the Update screen did a full setState dialog
+  ///      rebuild per call. Dart's HttpClient yields chunks as
+  ///      small as one TCP segment (~1.4–16 KB on mobile data),
+  ///      so a ~20 MB APK meant thousands of rebuilds — and the
+  ///      `await for` loop cannot pull the next chunk while the
+  ///      UI thread is rebuilding, so the socket stalled between
+  ///      chunks. The browser does no per-chunk UI work.
+  ///   2. One sequential stream = one TCP congestion window on a
+  ///      lossy mobile link; the browser parallelises large
+  ///      downloads. Now 4 concurrent Range segments (only when
+  ///      the server advertises Accept-Ranges) — same file, same
+  ///      CDN, 4 connections.
+  ///   3. The download URL (github.com/.../releases/download/...)
+  ///      302-redirects to objects.githubusercontent.com; the
+  ///      final CDN host is now resolved once up front instead
+  ///      of per request.
+  ///   4. Writes are batched to 256 KB blocks instead of one
+  ///      sink.add per network chunk.
+  /// Progress is throttled to ~4/sec (+ once at the end) and
+  /// carries a live bytes/sec speed for the screen's readout.
+  /// The file is verified complete (byte count == expected size)
+  /// before the path is returned; a short file returns null so
+  /// the user retries instead of installing a truncated APK.
+  /// Installer flow unchanged.
   Future<String?> downloadApk(
     UpdateInfo info,
-    void Function(double progress) onProgress,
+    void Function(int receivedBytes, int totalBytes, double bytesPerSecond)
+        onProgress,
   ) async {
     final client = http.Client();
     try {
@@ -403,27 +435,256 @@ class AppUpdater {
       final path = '${dir.path}/$_apkName';
       final file = File(path);
       if (await file.exists()) await file.delete();
-      final req = http.Request('GET', Uri.parse(info.downloadUrl));
-      final res = await client.send(req).timeout(const Duration(minutes: 10));
-      if (res.statusCode != 200) return null;
-      final total = res.contentLength ?? info.sizeBytes;
+
+      // Resolve the redirect chain once (github.com download URL
+      // 302s to objects.githubusercontent.com) and learn the real
+      // size + whether Range requests are supported.
+      final probe = await _probeUrl(client, info.downloadUrl);
+      final total =
+          probe.contentLength > 0 ? probe.contentLength : info.sizeBytes;
+
+      // Shared progress state: throttled to ~4 reports/sec so the
+      // screen rebuilds a few times a second, not per chunk.
+      final startedAt = DateTime.now();
       var received = 0;
-      final sink = file.openWrite();
-      await for (final chunk in res.stream) {
-        received += chunk.length;
-        sink.add(chunk);
-        if (total > 0) {
-          onProgress((received / total).clamp(0.0, 1.0));
-        }
+      var lastReportAt = startedAt;
+      var lastReportedBytes = 0;
+      var speedEma = 0.0;
+      void report({bool finalReport = false}) {
+        final now = DateTime.now();
+        final elapsedMs = now.difference(lastReportAt).inMilliseconds;
+        if (!finalReport && elapsedMs < 250) return;
+        final deltaBytes = received - lastReportedBytes;
+        final instant =
+            elapsedMs > 0 ? deltaBytes / (elapsedMs / 1000) : 0.0;
+        speedEma =
+            speedEma == 0 ? instant : speedEma * 0.6 + instant * 0.4;
+        lastReportAt = now;
+        lastReportedBytes = received;
+        final elapsedSec =
+            now.difference(startedAt).inMilliseconds / 1000;
+        final speed = finalReport
+            ? (elapsedSec > 0 ? received / elapsedSec : speedEma)
+            : speedEma;
+        // total 0 mid-download = size unknown: the screen shows
+        // MB downloaded + speed without a %. On completion the
+        // total is reported as received so progress reads 100%.
+        onProgress(
+          received,
+          total > 0 ? total : (finalReport ? received : 0),
+          speed,
+        );
       }
-      await sink.close();
-      onProgress(1);
+
+      void onBytes(int n) {
+        received += n;
+        report();
+      }
+
+      // 4-way parallel segments when the server supports ranges
+      // and the file is big enough to be worth splitting. Any
+      // failure falls through to the single-stream download.
+      var ok = false;
+      if (probe.acceptsRanges && total >= 8 * 1024 * 1024) {
+        ok = await _downloadInSegments(
+          client,
+          probe.url,
+          total,
+          path,
+          onBytes,
+        );
+      }
+      if (!ok) {
+        // Fresh single-stream attempt (same as the old path, but
+        // with batched writes + throttled progress + direct CDN
+        // URL + size verification).
+        received = 0;
+        lastReportedBytes = 0;
+        lastReportAt = DateTime.now();
+        speedEma = 0.0;
+        if (await file.exists()) await file.delete();
+        ok = await _downloadSingle(client, probe.url, total, file, onBytes);
+      }
+      if (!ok) return null;
+      // Verify: never hand the installer a truncated file.
+      if (total > 0 && await file.length() != total) {
+        try {
+          await file.delete();
+        } catch (_) {}
+        return null;
+      }
+      report(finalReport: true);
       return path;
     } catch (_) {
       return null;
     } finally {
       client.close();
     }
+  }
+
+  /// Result of probing a download URL: the final URL after
+  /// following redirects, its content length (-1 when unknown)
+  /// and whether it accepts Range requests.
+  static const _probeTimeout = Duration(seconds: 15);
+
+  Future<_UrlProbe> _probeUrl(http.Client client, String url) async {
+    var current = Uri.parse(url);
+    var contentLength = -1;
+    var acceptsRanges = false;
+    for (var hop = 0; hop < 6; hop++) {
+      try {
+        final req = http.Request('HEAD', current);
+        req.followRedirects = false;
+        req.headers['User-Agent'] = 'buraq-app';
+        final res = await client.send(req).timeout(_probeTimeout);
+        await res.stream.drain();
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          final location = res.headers['location'];
+          if (location == null || location.isEmpty) break;
+          current = current.resolveUri(Uri.parse(location));
+          continue;
+        }
+        if (res.statusCode == 200) {
+          contentLength = res.contentLength ?? -1;
+          acceptsRanges =
+              (res.headers['accept-ranges'] ?? '').contains('bytes');
+        }
+        break;
+      } catch (_) {
+        break;
+      }
+    }
+    return _UrlProbe(current, contentLength, acceptsRanges);
+  }
+
+  /// Downloads [total] bytes from [url] in 4 concurrent Range
+  /// segments into part files, then joins them into [targetPath]
+  /// in order. Returns true only when every segment delivered
+  /// exactly its byte count and the joined file is [total] bytes.
+  /// Any failure returns false — the caller retries with the
+  /// single-stream download, so a server without Range support
+  /// (or a flaky segment) still updates, just slower.
+  Future<bool> _downloadInSegments(
+    http.Client client,
+    Uri url,
+    int total,
+    String targetPath,
+    void Function(int bytes) onBytes,
+  ) async {
+    const segments = 4;
+    final partPaths = <String>[];
+    try {
+      final segSize = total ~/ segments;
+      final jobs = <Future<bool>>[];
+      for (var i = 0; i < segments; i++) {
+        final start = i * segSize;
+        final end = i == segments - 1 ? total - 1 : (i + 1) * segSize - 1;
+        final partPath = '$targetPath.part$i';
+        partPaths.add(partPath);
+        jobs.add(_downloadSegment(client, url, start, end, partPath, onBytes));
+      }
+      final results = await Future.wait(jobs);
+      if (results.any((ok) => !ok)) return false;
+      final out = File(targetPath).openWrite();
+      try {
+        for (final partPath in partPaths) {
+          await out.addStream(File(partPath).openRead());
+        }
+      } finally {
+        await out.close();
+      }
+      return await File(targetPath).length() == total;
+    } catch (_) {
+      return false;
+    } finally {
+      for (final partPath in partPaths) {
+        try {
+          await File(partPath).delete();
+        } catch (_) {}
+      }
+    }
+  }
+
+  /// One Range segment: GET [url] with `Range: bytes=start-end`,
+  /// expecting 206, writing to [partPath] in 256 KB batches.
+  /// Returns true only when exactly (end - start + 1) bytes
+  /// arrived and were written.
+  Future<bool> _downloadSegment(
+    http.Client client,
+    Uri url,
+    int start,
+    int end,
+    String partPath,
+    void Function(int bytes) onBytes,
+  ) async {
+    final file = File(partPath);
+    if (await file.exists()) await file.delete();
+    final req = http.Request('GET', url);
+    req.headers['User-Agent'] = 'buraq-app';
+    req.headers['Range'] = 'bytes=$start-$end';
+    final res = await client.send(req).timeout(const Duration(minutes: 10));
+    if (res.statusCode != 206) {
+      await res.stream.drain();
+      return false;
+    }
+    final expected = end - start + 1;
+    var written = 0;
+    final sink = file.openWrite();
+    final buffer = BytesBuilder();
+    try {
+      await for (final chunk in res.stream) {
+        buffer.add(chunk);
+        written += chunk.length;
+        onBytes(chunk.length);
+        if (buffer.length >= 256 * 1024) {
+          sink.add(buffer.takeBytes());
+        }
+      }
+      if (buffer.isNotEmpty) sink.add(buffer.takeBytes());
+    } finally {
+      await sink.close();
+    }
+    return written == expected && await file.length() == expected;
+  }
+
+  /// Single sequential download (the old path, kept as the
+  /// fallback when ranges are unsupported or a segment fails):
+  /// GET [url], batched 256 KB writes, throttled progress via
+  /// [onBytes]. Returns true only when the expected byte count
+  /// arrived (or the size was unknown, in which case the caller
+  /// still verifies the final file size when it knows it).
+  Future<bool> _downloadSingle(
+    http.Client client,
+    Uri url,
+    int total,
+    File file,
+    void Function(int bytes) onBytes,
+  ) async {
+    final req = http.Request('GET', url);
+    req.headers['User-Agent'] = 'buraq-app';
+    final res = await client.send(req).timeout(const Duration(minutes: 10));
+    if (res.statusCode != 200) {
+      await res.stream.drain();
+      return false;
+    }
+    final expected = res.contentLength ?? total;
+    var received = 0;
+    final sink = file.openWrite();
+    final buffer = BytesBuilder();
+    try {
+      await for (final chunk in res.stream) {
+        buffer.add(chunk);
+        received += chunk.length;
+        onBytes(chunk.length);
+        if (buffer.length >= 256 * 1024) {
+          sink.add(buffer.takeBytes());
+        }
+      }
+      if (buffer.isNotEmpty) sink.add(buffer.takeBytes());
+    } finally {
+      await sink.close();
+    }
+    return expected <= 0 || received == expected;
   }
 
   /// Opens the downloaded APK in the system installer. Returns true
@@ -502,4 +763,14 @@ class AppUpdater {
     }
     return false;
   }
+}
+
+/// Result of probing a download URL (v1.6.13): the final URL
+/// after following redirects, its content length (-1 when
+/// unknown) and whether it accepts Range requests.
+class _UrlProbe {
+  const _UrlProbe(this.url, this.contentLength, this.acceptsRanges);
+  final Uri url;
+  final int contentLength;
+  final bool acceptsRanges;
 }

@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/models.dart';
 import 'auth_service.dart';
@@ -108,6 +110,37 @@ class CallService {
 
   final ValueNotifier<CallStatus> status = ValueNotifier(CallStatus.idle);
 
+  // SCREEN WAKELOCK (v1.6.10): the screen timed out and went dark
+  // mid-call (audio AND video) because nothing ever held a
+  // wakelock — no package, no FLAG_KEEP_SCREEN_ON anywhere. The
+  // wakelock is tied to the ACTIVE CALL, not to one widget: it is
+  // enabled on every entry into a live call (outgoing, incoming
+  // offer, adopted pending call, rejoin) and disabled in _cleanup
+  // and _resetState, which run on EVERY end path — so it can never
+  // leak past a call and the phone's normal timeout returns after
+  // hangup. No proximity-sensor auto-off: the user wants the
+  // screen ON during audio calls too. The guard flag makes
+  // enable/disable idempotent and safe to call twice; every call
+  // is best-effort (a missing platform channel must never break
+  // the call itself).
+  bool _wakelockOn = false;
+
+  Future<void> _enableWakelock() async {
+    if (_wakelockOn) return;
+    _wakelockOn = true;
+    try {
+      await WakelockPlus.enable();
+    } catch (_) {}
+  }
+
+  Future<void> _disableWakelock() async {
+    if (!_wakelockOn) return;
+    _wakelockOn = false;
+    try {
+      await WakelockPlus.disable();
+    } catch (_) {}
+  }
+
   /// True when an offer arrived while idle. Home shows the call
   /// screen for it; cleared once the screen is shown or the call is
   /// declined.
@@ -148,6 +181,31 @@ class CallService {
   final ValueNotifier<bool> isInPip = ValueNotifier(false);
 
   static const _pipChannel = MethodChannel('burak/pip');
+
+  /// Whether a CallScreen is currently mounted (v1.6.13, task 6).
+  /// Set by CallScreen in initState/dispose — the screen is the
+  /// authority for PiP, not the call state alone. A live video
+  /// call can outlive its screen (leaving the screen never hangs
+  /// up, the lock screen can drop the route, PiP dismiss tears
+  /// the activity down, a notification can push another screen
+  /// on top), and while no screen is mounted the user is on chat
+  /// / home / settings — Home from there must just background
+  /// the app, never shrink it into a PiP window. [_syncPipEnabled]
+  /// reads this, so every call-state sync (start / answer /
+  /// connect / resume / rejoin) can only arm PiP while the call
+  /// screen is actually up. Audio calls never arm it (see there).
+  bool _callScreenOpen = false;
+
+  /// CallScreen mounted / unmounted (v1.6.13, task 6). Re-syncs
+  /// PiP at once: mounting re-arms it for a live video call
+  /// (e.g. returning via the Home banner), unmounting disarms it
+  /// so a stale true flag can never survive the screen going
+  /// away. Safe to call with no call live — the sync just sends
+  /// false. Never throws; never touches the call itself.
+  void setCallScreenOpen(bool open) {
+    _callScreenOpen = open;
+    unawaited(_syncPipEnabled());
+  }
 
   /// Persisted active call (v1.4.13, swipe-away survival): the
   /// peer / call id / kind / who called, written on start, answer
@@ -414,6 +472,126 @@ class CallService {
   /// restart must not interrupt the recovering pair.
   bool _iceDisconnected = false;
 
+  /// Network handover (v1.6.9): Wi-Fi → mobile data (or the reverse)
+  /// mid-call used to drop the call instead of continuing it.
+  /// Root cause: there was NO connectivity listener in this service
+  /// at all, and the ICE restart was single-use per call — so a
+  /// switch after any earlier restart, or a switch the ICE layer
+  /// noticed too late, had no recovery left. And the restart
+  /// machinery only ran while `calling`: a CONNECTED call whose ICE
+  /// died just hung on frozen video, because _tryIceRestartOrEnd
+  /// and both ICE-state handlers returned early for `connected`.
+  /// [_connectivitySub] watches the network for the whole live
+  /// call (started in _setupPeerConnection, so outgoing, accept
+  /// and rejoin all get it; cancelled in _cleanup/_resetState —
+  /// never leaked past the call). [_lastConnectivity] is the
+  /// baseline the first event is compared against, so subscribing
+  /// never fires a spurious restart for the network the call
+  /// already runs on. [_handoverTimer] is the 45 s recovery
+  /// window for a CONNECTED call (the _armConnectingTimeout
+  /// window only acts while `calling`): it ends a call whose ICE
+  /// never recovers after a handover restart, and is cancelled
+  /// the moment ICE reports connected again.
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  List<ConnectivityResult> _lastConnectivity = const [];
+  Timer? _handoverTimer;
+
+  /// MEDIA HEALTH POLL — ADAPTIVE QUALITY + WATCHDOG (v1.6.13,
+  /// tasks 2 + 7). ONE 5 s timer, shared by both tasks — never
+  /// two timers. Runs only while status == connected, started
+  /// from the onConnectionState `connected` handler, stopped in
+  /// _cleanup / _resetState on every end path.
+  ///
+  /// TASK 2 (adaptive quality + warning): each tick reads
+  /// `_pc.getStats()` (flutter_webrtc 1.7.0:
+  /// `Future<List<StatsReport>> getStats([MediaStreamTrack?])`;
+  /// each report has `type` + `values` — the native side puts
+  /// the standard WebRTC stat names in `values`, e.g.
+  /// candidate-pair `currentRoundTripTime` (seconds),
+  /// inbound-rtp `bytesReceived` / `framesReceived` /
+  /// `packetsLost` / `packetsReceived`). Network health for the
+  /// tick is weak when ANY of these holds — RTT > 400 ms,
+  /// packet loss > 5% over the poll interval, or (video call,
+  /// peer actually sending video) inbound video < 80 kbps.
+  /// The pill latches on the FIRST weak tick and clears after
+  /// 2 consecutive good ticks (10 s); the video sender steps
+  /// DOWN only after 2 consecutive weak ticks (10 s sustained
+  /// weak: 300 kbps / 15 fps) and steps back UP after 3
+  /// consecutive good ticks (15 s good: 850 kbps / 30 fps, the
+  /// 1.6.11 ceiling — never above it). MAINTAIN_FRAMERATE is
+  /// kept on every step, audio is never touched, and voice
+  /// calls get the pill but no sender change (no video sender).
+  ///
+  /// TASK 7 (watchdog): the same tick tracks inbound media —
+  /// audio + video `bytesReceived` and video `framesReceived`.
+  /// If NONE of them grows for 2 consecutive ticks (~10 s)
+  /// while status is still `connected`, the media is dead even
+  /// though ICE never reported a failure (that is the 5–8 min
+  /// freeze: no stats were ever read, so nothing could notice).
+  /// The watchdog then resets the ICE-restart flags and fires
+  /// the 1.6.6/1.6.9 restart path (fresh TURN allocation via
+  /// _doIceRestart) — at most ONE watchdog restart per call.
+  /// If media is still dead 45 s after that restart (the
+  /// _connectingTimeout recovery window), the call ENDS with
+  /// 'Connection lost' — a frozen call with a running timer
+  /// never hangs forever. The handover timer armed by the
+  /// restart also ends with that reason while a watchdog
+  /// recovery is pending (see _armHandoverTimeout).
+  ///
+  /// FALSE-POSITIVE GUARD: a muted peer still sends Opus
+  /// silence frames (no DTX in this stack) and a camera-off
+  /// peer still sends audio, so "no inbound growth at all"
+  /// means the peer's media really stopped — not that they
+  /// muted. The video-bitrate weak rule only applies while
+  /// video frames are actually arriving, for the same reason.
+  ///
+  /// SOCKET KEEPALIVE (7c): NOT a second ping timer — ChatService
+  /// already pings every 15 s and force-reconnects after 45 s of
+  /// silence (v1.1.30, _startPing), and _sendSignalWithRetry
+  /// already reconnects + retries once. The poll only nudges
+  /// `reconnectIfNeeded()` when the socket is down mid-call, so
+  /// a restart offer can actually be exchanged.
+  ///
+  /// TURN REFRESH (7, checked): there is NO allocation-refresh
+  /// API in flutter_webrtc 1.7.0 / libwebrtc-as-shipped — the
+  /// native stack refreshes TURN allocations itself and exposes
+  /// no refresh failure to Dart, so there is nothing to fix
+  /// there. The watchdog + fresh-allocation restart above is
+  /// the mitigation when a refresh (or the NAT mapping under
+  /// it) silently dies mid-call, which is what the 5–8 min
+  /// timing points at.
+  Timer? _mediaHealthTimer;
+  bool _mediaHealthPollRunning = false;
+  RTCRtpSender? _videoSender;
+  final ValueNotifier<bool> weakConnection = ValueNotifier(false);
+  static const _healthPollInterval = Duration(seconds: 5);
+  static const _weakRttMs = 400.0;
+  static const _weakLossFraction = 0.05;
+  static const _weakVideoKbps = 80.0;
+  static const _videoBitrateFull = 850000;
+  static const _videoFramerateFull = 30;
+  static const _videoBitrateLow = 300000;
+  static const _videoFramerateLow = 15;
+  static const _stepDownAfterWeakPolls = 2;
+  static const _stepUpAfterGoodPolls = 3;
+  static const _mediaDeadAfterStallPolls = 2;
+  static const _watchdogMaxRestarts = 1;
+  int _weakPolls = 0;
+  int _goodPolls = 0;
+  bool _videoSteppedDown = false;
+  int _prevAudioBytes = -1;
+  int _prevVideoBytes = -1;
+  int _prevVideoFrames = -1;
+  int _prevAudioLost = -1;
+  int _prevAudioRecv = -1;
+  int _prevVideoLost = -1;
+  int _prevVideoRecv = -1;
+  DateTime? _prevPollAt;
+  int _stallPolls = 0;
+  int _watchdogRestarts = 0;
+  DateTime? _watchdogRestartAt;
+  DateTime? _watchdogRecoveryDeadline;
+
   /// True once the user picked an audio route by hand in this
   /// call (audio sheet / speaker toggle, v1.4.11): the
   /// connect-time default below must not undo their choice.
@@ -667,6 +845,8 @@ class CallService {
     peerRinging.value = false;
     _mediaError = '';
     status.value = CallStatus.calling;
+    // v1.6.10: screen stays on for the whole call, audio + video.
+    unawaited(_enableWakelock());
     unawaited(_persistCallSession());
     unawaited(_syncPipEnabled());
     try {
@@ -735,15 +915,15 @@ class CallService {
     _callId = 'in_${callerUsername}_${receivedAt.millisecondsSinceEpoch}';
     _incomingSince = receivedAt;
     status.value = CallStatus.incoming;
+    // v1.6.10: screen stays on while it rings, so the user can
+    // see and answer it instead of the screen going dark.
+    unawaited(_enableWakelock());
     incoming.value = true;
     unawaited(_playRing('ringtone.wav'));
     // Tell the caller the phone is ringing (v1.1.34): their
     // screen switches from "Calling…" to "Ringing…" while the
     // offer is still on its way to this phone.
-    _sendSignal({
-      'kind': 'ringing',
-      'from': _myUsername,
-    });
+    _sendSignal({'kind': 'ringing', 'from': _myUsername});
     // The notification may not be up yet on this path (a tap on
     // the FCM system notification, not on the local one): re-show
     // it so the ringing call has its Answer / Decline actions.
@@ -946,7 +1126,8 @@ class CallService {
     final callId = _callId;
     final iAmCaller = _iAmCaller;
     final video = isVideo;
-    final wasLive = status.value == CallStatus.calling ||
+    final wasLive =
+        status.value == CallStatus.calling ||
         status.value == CallStatus.connected;
     // Hanging up while still ringing, never answered: the callee
     // gets a missed-call row (same as no-answer / decline).
@@ -1047,6 +1228,10 @@ class CallService {
   }
 
   void _resetState() {
+    // v1.6.10: the screen wakelock dies with the call — decline /
+    // timeout / auto-reset must never leave it on, or the phone
+    // would stay awake forever after the call ends.
+    unawaited(_disableWakelock());
     // v1.6.3, bug 1: snapshot PiP BEFORE clearing the flag — the
     // window is exited at the end of this method (see below).
     // PiP cannot be active on the decline path (pipEnabled is
@@ -1065,6 +1250,14 @@ class CallService {
     _iceDisconnectedTimer?.cancel();
     _iceDisconnectedTimer = null;
     _iceDisconnected = false;
+    // v1.6.9: the network watch and any handover window die
+    // with the call — never leak past it.
+    unawaited(_connectivitySub?.cancel());
+    _connectivitySub = null;
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    // v1.6.13: the media-health poll (tasks 2 + 7) dies here too.
+    _stopMediaHealthPoll();
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _wasAnswered = false;
@@ -1439,7 +1632,8 @@ class CallService {
   ///   the call-type default when there is none to remember.
   /// - No live call: only the availability flags are refreshed.
   Future<void> _onAudioDevicesChanged() async {
-    final live = status.value == CallStatus.calling ||
+    final live =
+        status.value == CallStatus.calling ||
         status.value == CallStatus.incoming ||
         status.value == CallStatus.connected;
     final headset = await _connectedHeadsetDeviceId();
@@ -1619,18 +1813,20 @@ class CallService {
     try {
       _localStream = await navigator.mediaDevices.getUserMedia({
         'audio': true,
-        // VIDEO CAP (v1.1.18): uncapped video is why calls stuttered
-        // and lagged on mobile data — the camera sent full resolution
-        // at full frame rate. 640x480 @ 24 fps + a ~600 kbps sender
-        // cap (below) cuts bandwidth ~3-4x, so the same network stays
-        // smooth. The `ideal` maps are parsed by the plugin's native
+        // VIDEO CAP (v1.1.18, raised v1.6.11): uncapped video is why
+        // calls stuttered and lagged on mobile data — the camera sent
+        // full resolution at full frame rate. 640x480 @ 30 fps + a
+        // ~850 kbps sender cap (below) keeps bandwidth ~3x under
+        // uncapped, while 30 fps (was 24) matches what
+        // WhatsApp/Messenger send — 24 fps itself made motion look
+        // choppy. The `ideal` maps are parsed by the plugin's native
         // getUserMedia (GetUserMediaImpl.java). Audio is untouched.
         'video': isVideo
             ? {
                 'facingMode': 'user',
                 'width': {'ideal': 640},
                 'height': {'ideal': 480},
-                'frameRate': {'ideal': 24},
+                'frameRate': {'ideal': 30},
               }
             : false,
       });
@@ -1737,6 +1933,10 @@ class CallService {
         _iceDisconnectedTimer?.cancel();
         _iceDisconnectedTimer = null;
         _iceDisconnected = false;
+        // v1.6.9: ICE is live again — a handover recovery window
+        // (if one was armed) is over; the call stays up.
+        _handoverTimer?.cancel();
+        _handoverTimer = null;
         // Connected — the ringback stops now.
         unawaited(_stopRing());
         if (status.value == CallStatus.calling ||
@@ -1748,6 +1948,9 @@ class CallService {
           unawaited(_persistCallSession());
           unawaited(_syncPipEnabled());
           _startElapsedTimer();
+          // v1.6.13: adaptive quality + media watchdog (one 5 s
+          // poll, tasks 2 + 7) — starts only once connected.
+          _startMediaHealthPoll();
           // Default route (v1.4.11): voice -> earpiece, video ->
           // speaker — unless the user picked one by hand already.
           if (!_routeManuallySet) {
@@ -1776,25 +1979,32 @@ class CallService {
     // to recover on its own, then spends the restart — but only
     // if ICE is STILL disconnected when the timer fires
     // (_iceDisconnected), so a recovering pair is never
-    // interrupted. After `connected` neither path can fire:
-    // _tryIceRestartOrEnd requires status `calling`.
+    // interrupted. v1.6.9: both paths also run for CONNECTED
+    // calls now — before, a call that lost its network after
+    // connecting had no recovery here either, and just hung.
     _pc!.onIceConnectionState = (state) {
       print('Buraq: ICE connection state: $state');
       if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
         _iceDisconnected = false;
         _iceDisconnectedTimer?.cancel();
         _iceDisconnectedTimer = null;
-        if (status.value == CallStatus.calling) {
+        if (status.value == CallStatus.calling ||
+            status.value == CallStatus.connected) {
           unawaited(_tryIceRestartOrEnd());
         }
         return;
       }
       if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
-        if (status.value != CallStatus.calling) return;
+        if (status.value != CallStatus.calling &&
+            status.value != CallStatus.connected) {
+          return;
+        }
         _iceDisconnected = true;
         _iceDisconnectedTimer?.cancel();
         _iceDisconnectedTimer = Timer(const Duration(seconds: 10), () {
-          if (status.value == CallStatus.calling && _iceDisconnected) {
+          if ((status.value == CallStatus.calling ||
+                  status.value == CallStatus.connected) &&
+              _iceDisconnected) {
             unawaited(_tryIceRestartOrEnd());
           }
         });
@@ -1805,6 +2015,9 @@ class CallService {
       _iceDisconnected = false;
       _iceDisconnectedTimer?.cancel();
       _iceDisconnectedTimer = null;
+      // v1.6.9: ICE is live again — cancel a handover window too.
+      _handoverTimer?.cancel();
+      _handoverTimer = null;
     };
     // The local stream already exists here: _ensureLocalMedia
     // acquired it above (or the pre-answer preview did), so the
@@ -1812,16 +2025,22 @@ class CallService {
     for (final track in _localStream!.getTracks()) {
       final sender = await _pc!.addTrack(track, _localStream!);
       if (track.kind == 'video') {
-        // Bitrate cap on the video sender: max ~600 kbps, 24 fps,
-        // prefer keeping the frame rate over the resolution when
-        // the network squeezes (smooth motion beats sharp stills).
-        // Best-effort — a failure here must never break the call.
+        // v1.6.13: keep the video sender for the adaptive-quality
+        // step-down / step-up (see _applyVideoSenderCap).
+        _videoSender = sender;
+        // Bitrate cap on the video sender: max ~850 kbps, 30 fps
+        // (v1.6.11, was ~600 kbps / 24 fps — 640x480 @ 30 fps needs
+        // ~750-1000 kbps to hold its frame rate, so 850 sits in the
+        // middle and stays under 1 Mbps). Prefer keeping the frame
+        // rate over the resolution when the network squeezes (smooth
+        // motion beats sharp stills). Best-effort — a failure here
+        // must never break the call.
         try {
           final params = sender.parameters;
           final encodings = params.encodings;
           if (encodings != null && encodings.isNotEmpty) {
-            encodings.first.maxBitrate = 600000;
-            encodings.first.maxFramerate = 24;
+            encodings.first.maxBitrate = 850000;
+            encodings.first.maxFramerate = 30;
             params.degradationPreference =
                 RTCDegradationPreference.MAINTAIN_FRAMERATE;
             await sender.setParameters(params);
@@ -1829,6 +2048,27 @@ class CallService {
         } catch (_) {}
       }
     }
+    // CODEC PREFERENCE (v1.6.11): prefer H264 first — hardware
+    // encode on most Android phones (incl. the realme 7 Pro's
+    // Snapdragon 720G), so the CPU stays free and frames stop
+    // dropping; VP8/VP9 stay listed after it as fallback. The
+    // plugin has no getCapabilities, so the three codecs are listed
+    // manually — libwebrtc silently drops any it does not support.
+    // Must run before createOffer/createAnswer, so it lives here in
+    // _setupPeerConnection (all offers/answers are created after
+    // this). Best-effort — a failure here must never break the call.
+    try {
+      final transceivers = await _pc!.getTransceivers();
+      for (final t in transceivers) {
+        if (t.sender.track?.kind == 'video') {
+          await t.setCodecPreferences([
+            RTCRtpCodecCapability(mimeType: 'video/H264', clockRate: 90000),
+            RTCRtpCodecCapability(mimeType: 'video/VP8', clockRate: 90000),
+            RTCRtpCodecCapability(mimeType: 'video/VP9', clockRate: 90000),
+          ]);
+        }
+      }
+    } catch (_) {}
     isMuted.value = false;
     isVideoOn.value = true;
     // Default route at setup (v1.4.21): the old code forced the
@@ -1848,6 +2088,10 @@ class CallService {
         } catch (_) {}
       }
     }
+    // v1.6.9: watch the network for the whole live call (outgoing,
+    // accept and rejoin all come through here) — a Wi-Fi ↔ mobile
+    // data switch mid-call triggers a fresh ICE restart below.
+    unawaited(_startConnectivityWatch());
   }
 
   Future<void> _onSignal(Map<String, dynamic> frame) async {
@@ -1867,8 +2111,8 @@ class CallService {
     final from = (payload['from'] as String?)?.isNotEmpty == true
         ? payload['from'] as String
         : (frame['from_username'] as String?)?.isNotEmpty == true
-            ? frame['from_username'] as String
-            : frame['from'] as String? ?? '';
+        ? frame['from_username'] as String
+        : frame['from'] as String? ?? '';
     switch (kind) {
       case 'offer':
         // ICE-RESTART re-offer (v1.4.39): the caller re-offers
@@ -1917,7 +2161,14 @@ class CallService {
                 'sdp': reAnswer.toMap(),
                 'from': _myUsername,
               });
-              _armConnectingTimeout();
+              // v1.6.9: a re-offer answered while CONNECTED gets
+              // the 45 s handover window, not the calling-only
+              // connecting timeout (a no-op once connected).
+              if (status.value == CallStatus.connected) {
+                _armHandoverTimeout();
+              } else {
+                _armConnectingTimeout();
+              }
             } catch (_) {}
           }
           return;
@@ -1938,8 +2189,9 @@ class CallService {
         // so the caller hears "declined" instead of ringing for
         // 30 s, and write the missed row only when the tap path
         // did not already write one.
-        final queuedDecline =
-            await PendingIncomingCall.loadQueuedDeclineFor(from);
+        final queuedDecline = await PendingIncomingCall.loadQueuedDeclineFor(
+          from,
+        );
         if (queuedDecline != null) {
           await PendingIncomingCall.clearQueuedDecline();
           await PendingIncomingCall.clearIfCaller(from);
@@ -1972,7 +2224,8 @@ class CallService {
         // offer this ringing call exists for: fall through and
         // fill it in below. Without this exception the forwarded
         // offer of every woken-up call was auto-declined here.
-        final wasAwaitingOffer = status.value == CallStatus.incoming &&
+        final wasAwaitingOffer =
+            status.value == CallStatus.incoming &&
             _awaitingOffer &&
             _pendingOffer == null &&
             peerUsername == from;
@@ -1996,6 +2249,8 @@ class CallService {
         _callId = 'in_${from}_${DateTime.now().millisecondsSinceEpoch}';
         _incomingSince = DateTime.now();
         status.value = CallStatus.incoming;
+        // v1.6.10: screen stays on while it rings.
+        unawaited(_enableWakelock());
         incoming.value = true;
         // In-app ringtone, looped until accept/decline/timeout/
         // hangup (stopped in _cleanup/_resetState on every path).
@@ -2139,9 +2394,24 @@ class CallService {
         // answerer cannot re-offer itself — role reversal would
         // break the negotiation — so the request comes here.
         // Only the peer in THIS call may ask (v1.6.0).
+        //
+        // v1.6.9: this also runs for CONNECTED calls now (the
+        // other side switching networks mid-call is exactly
+        // when this arrives), and the local restart flags are
+        // reset first — a restart spent earlier in the call
+        // must not turn their request into an instant hangup.
+        // The 2 s double-fire debounce in _tryIceRestartOrEnd
+        // still throttles a peer that asks twice at once.
         if (from == peerUsername &&
-            status.value == CallStatus.calling &&
+            (status.value == CallStatus.calling ||
+                status.value == CallStatus.connected) &&
             _iAmCaller) {
+          _iceRestartTried = false;
+          _iceRestartRequested = false;
+          _iceRestartAttemptedAt = null;
+          _iceDisconnectedTimer?.cancel();
+          _iceDisconnectedTimer = null;
+          _iceDisconnected = false;
           unawaited(
             _tryIceRestartOrEnd(
               peerHadRelay: payload['hadRelay'] as bool? ?? false,
@@ -2337,14 +2607,433 @@ class CallService {
     return 'Call failed — check connection';
   }
 
+  /// Start watching the network for the live call (v1.6.9).
+  /// The current network is snapshotted FIRST, so the first
+  /// event the stream emits for the network the call already
+  /// runs on is recognised as "no change" and never fires a
+  /// spurious restart at call start. If the call ends while the
+  /// snapshot is in flight, no listener is left behind.
+  Future<void> _startConnectivityWatch() async {
+    await _connectivitySub?.cancel();
+    _connectivitySub = null;
+    try {
+      _lastConnectivity = await Connectivity().checkConnectivity();
+    } catch (_) {
+      _lastConnectivity = const [];
+    }
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected &&
+        status.value != CallStatus.incoming) {
+      return;
+    }
+    _connectivitySub = Connectivity().onConnectivityChanged.listen(
+      _onConnectivityChanged,
+    );
+  }
+
+  static bool _sameConnectivity(
+    List<ConnectivityResult> a,
+    List<ConnectivityResult> b,
+  ) => a.length == b.length && a.every(b.contains);
+
+  /// A connectivity event while a call is live (v1.6.9).
+  void _onConnectivityChanged(List<ConnectivityResult> results) {
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected) {
+      return;
+    }
+    if (_pc == null) return;
+    if (_sameConnectivity(results, _lastConnectivity)) return;
+    _lastConnectivity = results;
+    final online = results.any((r) => r != ConnectivityResult.none);
+    if (!online) {
+      // Network gone entirely (airplane mode / all radios off):
+      // no new TURN allocation is possible yet, so there is
+      // nothing to restart onto. ICE will go disconnected; when
+      // a usable network returns this fires again and the
+      // handover below runs then.
+      print('Buraq: connectivity lost — waiting for a network');
+      return;
+    }
+    print('Buraq: network handover to $results — fresh ICE restart');
+    _onNetworkHandover();
+  }
+
+  /// The network changed under a live call (v1.6.9): the local IP
+  /// changed, so the old TURN allocation and the old candidate
+  /// pairs are dead — only a fresh gather on the new network can
+  /// re-pair. The one restart spent (or requested) on the OLD
+  /// network must not block recovery on the new one, so the flags
+  /// are reset for a FRESH restart — and the stale disconnected
+  /// grace timer is cancelled so it cannot end the call inside
+  /// the fresh 45 s window. The 1.6.6 2 s debounce is kept: a
+  /// handover arriving within 2 s of the last attempt is the
+  /// same failure the in-flight restart already covers (the OS
+  /// often fires twice for one switch), so it is ignored instead
+  /// of spending a second restart mid-flight.
+  void _onNetworkHandover() {
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected) {
+      return;
+    }
+    if (_pc == null) return;
+    final lastAttempt = _iceRestartAttemptedAt;
+    if (lastAttempt != null &&
+        DateTime.now().difference(lastAttempt) < const Duration(seconds: 2)) {
+      return;
+    }
+    _iceRestartTried = false;
+    _iceRestartRequested = false;
+    _iceRestartAttemptedAt = null;
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
+    unawaited(_tryIceRestartOrEnd());
+  }
+
+  /// Recovery window for a CONNECTED call whose ICE died (v1.6.9):
+  /// 45 s — the same window the pre-answer restart gets from
+  /// _armConnectingTimeout, which only acts while `calling`.
+  /// Cancelled the moment ICE reports connected again (see the
+  /// onConnectionState / onIceConnectionState handlers) and on
+  /// every end path (_cleanup / _resetState). If the window
+  /// expires with the call still connected-but-dead, the call
+  /// ends with the plain ICE reason instead of hanging on frozen
+  /// video forever.
+  ///
+  /// v1.6.13: while a watchdog recovery is pending
+  /// ([_watchdogRecoveryDeadline] set), the reason is known —
+  /// media died while ICE stayed "connected" — so the ended
+  /// screen says 'Connection lost' instead of the generic ICE
+  /// reason. The deadline is cleared the moment inbound media
+  /// flows again (see _pollMediaHealth).
+  void _armHandoverTimeout() {
+    _handoverTimer?.cancel();
+    _handoverTimer = Timer(_connectingTimeout, () {
+      if (status.value != CallStatus.connected) return;
+      _endLocally(
+        _watchdogRecoveryDeadline != null
+            ? 'Connection lost'
+            : _iceFailureReason(),
+      );
+    });
+  }
+
+  // -- media health poll: adaptive quality + watchdog (v1.6.13) --
+
+  void _startMediaHealthPoll() {
+    _stopMediaHealthPoll();
+    _mediaHealthTimer = Timer.periodic(_healthPollInterval, (_) {
+      unawaited(_onMediaHealthTick());
+    });
+  }
+
+  void _stopMediaHealthPoll() {
+    _mediaHealthTimer?.cancel();
+    _mediaHealthTimer = null;
+    _mediaHealthPollRunning = false;
+    weakConnection.value = false;
+    _weakPolls = 0;
+    _goodPolls = 0;
+    _videoSteppedDown = false;
+    _prevAudioBytes = -1;
+    _prevVideoBytes = -1;
+    _prevVideoFrames = -1;
+    _prevAudioLost = -1;
+    _prevAudioRecv = -1;
+    _prevVideoLost = -1;
+    _prevVideoRecv = -1;
+    _prevPollAt = null;
+    _stallPolls = 0;
+    _watchdogRestarts = 0;
+    _watchdogRestartAt = null;
+    _watchdogRecoveryDeadline = null;
+    _videoSender = null;
+  }
+
+  Future<void> _onMediaHealthTick() async {
+    if (status.value != CallStatus.connected || _pc == null) return;
+    if (_mediaHealthPollRunning) return;
+    _mediaHealthPollRunning = true;
+    try {
+      await _pollMediaHealth();
+    } catch (_) {
+      // One failed poll must never break the call — the next
+      // tick (5 s later) retries.
+    } finally {
+      _mediaHealthPollRunning = false;
+    }
+  }
+
+  static int? _statInt(dynamic v) =>
+      v is num ? v.toInt() : (v is String ? int.tryParse(v) : null);
+
+  static double? _statDouble(dynamic v) =>
+      v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
+
+  static bool _statTrue(dynamic v) => v == true || v == 'true' || v == 1;
+
+  /// One health tick: read getStats, judge network health
+  /// (task 2) and inbound-media liveness (task 7). All parsing
+  /// is defensive — a missing report type or a non-numeric value
+  /// just skips that check for this tick, it never throws.
+  Future<void> _pollMediaHealth() async {
+    final pc = _pc;
+    if (pc == null || status.value != CallStatus.connected) return;
+    // (7c) socket keepalive nudge: the 15 s ping / 45 s-silence
+    // reconnect already lives in ChatService — if the socket
+    // dropped mid-call, ask for a reconnect so a restart offer
+    // can actually be exchanged. Best-effort, never blocking.
+    if (!ChatService.instance.isConnected) {
+      ChatService.instance.reconnectIfNeeded();
+    }
+    final List<StatsReport> reports;
+    try {
+      reports = await pc.getStats();
+    } catch (_) {
+      return;
+    }
+    if (status.value != CallStatus.connected || _pc != pc) return;
+    final now = DateTime.now();
+
+    double? rttSeconds;
+    int? audioBytes;
+    int? videoBytes;
+    int? videoFrames;
+    var lostDelta = 0;
+    var recvDelta = 0;
+    var haveLossDelta = false;
+    for (final report in reports) {
+      final values = report.values;
+      switch (report.type) {
+        case 'candidate-pair':
+          if (_statTrue(values['nominated'])) {
+            rttSeconds ??= _statDouble(values['currentRoundTripTime']);
+          }
+        case 'remote-inbound-rtp':
+          // Fallback RTT when no nominated pair reports one.
+          rttSeconds ??= _statDouble(values['roundTripTime']);
+        case 'inbound-rtp':
+          final kind = values['kind'] as String?;
+          final bytes = _statInt(values['bytesReceived']);
+          final lost = _statInt(values['packetsLost']);
+          final recv = _statInt(values['packetsReceived']);
+          if (kind == 'audio') {
+            audioBytes = bytes;
+            if (lost != null &&
+                recv != null &&
+                _prevAudioLost >= 0 &&
+                _prevAudioRecv >= 0) {
+              lostDelta += (lost - _prevAudioLost).clamp(0, 1 << 30);
+              recvDelta += (recv - _prevAudioRecv).clamp(0, 1 << 30);
+              haveLossDelta = true;
+            }
+            if (lost != null) _prevAudioLost = lost;
+            if (recv != null) _prevAudioRecv = recv;
+          } else if (kind == 'video') {
+            videoBytes = bytes;
+            videoFrames = _statInt(values['framesReceived']);
+            if (lost != null &&
+                recv != null &&
+                _prevVideoLost >= 0 &&
+                _prevVideoRecv >= 0) {
+              lostDelta += (lost - _prevVideoLost).clamp(0, 1 << 30);
+              recvDelta += (recv - _prevVideoRecv).clamp(0, 1 << 30);
+              haveLossDelta = true;
+            }
+            if (lost != null) _prevVideoLost = lost;
+            if (recv != null) _prevVideoRecv = recv;
+          }
+      }
+    }
+
+    // Interval deltas need a previous poll; the first tick only
+    // establishes the baseline (no weak / dead verdict yet).
+    final prevAt = _prevPollAt;
+    final intervalSeconds = prevAt == null
+        ? 0.0
+        : now.difference(prevAt).inMilliseconds / 1000.0;
+    final haveBaseline =
+        _prevAudioBytes >= 0 || _prevVideoBytes >= 0 || _prevVideoFrames >= 0;
+
+    double? lossFraction;
+    if (haveLossDelta && recvDelta + lostDelta > 0) {
+      lossFraction = lostDelta / (lostDelta + recvDelta);
+    }
+    double? videoKbps;
+    var videoFramesGrew = false;
+    if (videoBytes != null &&
+        _prevVideoBytes >= 0 &&
+        videoFrames != null &&
+        _prevVideoFrames >= 0 &&
+        intervalSeconds > 0) {
+      videoFramesGrew = videoFrames > _prevVideoFrames;
+      if (videoFramesGrew) {
+        videoKbps =
+            (videoBytes - _prevVideoBytes).clamp(0, 1 << 62) *
+                8 /
+                intervalSeconds /
+                1000;
+      }
+    }
+
+    // Snapshot the previous totals BEFORE overwriting them —
+    // the watchdog growth check below compares against these.
+    final prevAudioBytes = _prevAudioBytes;
+    final prevVideoBytes = _prevVideoBytes;
+    final prevVideoFrames = _prevVideoFrames;
+    final inboundGrew =
+        (audioBytes != null &&
+            prevAudioBytes >= 0 &&
+            audioBytes > prevAudioBytes) ||
+        (videoBytes != null &&
+            prevVideoBytes >= 0 &&
+            videoBytes > prevVideoBytes) ||
+        (videoFrames != null &&
+            prevVideoFrames >= 0 &&
+            videoFrames > prevVideoFrames);
+
+    // Remember this tick as the next tick's baseline.
+    if (audioBytes != null) _prevAudioBytes = audioBytes;
+    if (videoBytes != null) _prevVideoBytes = videoBytes;
+    if (videoFrames != null) _prevVideoFrames = videoFrames;
+    _prevPollAt = now;
+
+    // --- Task 7: media watchdog (before the weak verdict — a
+    // dead call must restart / end, not just step down). ---
+    if (!haveBaseline) {
+      _stallPolls = 0;
+    } else if (inboundGrew) {
+      _stallPolls = 0;
+      // Media flows again — a pending watchdog recovery is over.
+      _watchdogRecoveryDeadline = null;
+    } else {
+      _stallPolls++;
+      if (_stallPolls >= _mediaDeadAfterStallPolls) {
+        final sinceRestart = _watchdogRestartAt == null
+            ? null
+            : now.difference(_watchdogRestartAt!);
+        if (sinceRestart != null && sinceRestart < _connectingTimeout) {
+          // The watchdog restart is still inside its 45 s
+          // recovery window — wait for it, do not pile on.
+        } else if (_watchdogRestarts < _watchdogMaxRestarts) {
+          _watchdogRestarts++;
+          _watchdogRestartAt = now;
+          _watchdogRecoveryDeadline = now.add(_connectingTimeout);
+          print(
+            'Buraq: media watchdog — no inbound media for ~10s, '
+            'ICE restart #$_watchdogRestarts',
+          );
+          _iceRestartTried = false;
+          _iceRestartRequested = false;
+          _iceRestartAttemptedAt = null;
+          _iceDisconnectedTimer?.cancel();
+          _iceDisconnectedTimer = null;
+          _iceDisconnected = false;
+          // Fresh 10 s stall window for the restart — the old
+          // stall count must not re-trigger at the next tick.
+          _stallPolls = 0;
+          unawaited(_tryIceRestartOrEnd());
+          return;
+        } else {
+          // One watchdog restart spent, 45 s gone, media still
+          // dead: end plainly — never a frozen call with a
+          // running timer.
+          print('Buraq: media watchdog — still dead after restart, ending');
+          unawaited(_endLocally('Connection lost'));
+          return;
+        }
+      }
+    }
+
+    // --- Task 2: weak-network verdict + adaptive sender. ---
+    // A tick with no usable signal at all is neutral — it neither
+    // weakens nor heals the verdict.
+    final weakNow =
+        (rttSeconds != null && rttSeconds * 1000 > _weakRttMs) ||
+        (lossFraction != null && lossFraction > _weakLossFraction) ||
+        (videoKbps != null && videoKbps < _weakVideoKbps);
+    final haveSignal =
+        rttSeconds != null || lossFraction != null || videoKbps != null;
+    if (!haveSignal) return;
+    if (weakNow) {
+      _weakPolls++;
+      _goodPolls = 0;
+    } else {
+      _goodPolls++;
+      _weakPolls = 0;
+    }
+    if (weakNow && !weakConnection.value) {
+      weakConnection.value = true;
+    } else if (!weakNow &&
+        _goodPolls >= 2 &&
+        weakConnection.value) {
+      weakConnection.value = false;
+    }
+    if (_weakPolls >= _stepDownAfterWeakPolls && !_videoSteppedDown) {
+      _videoSteppedDown = true;
+      unawaited(
+        _applyVideoSenderCap(_videoBitrateLow, _videoFramerateLow),
+      );
+    } else if (_videoSteppedDown && _goodPolls >= _stepUpAfterGoodPolls) {
+      _videoSteppedDown = false;
+      unawaited(
+        _applyVideoSenderCap(_videoBitrateFull, _videoFramerateFull),
+      );
+    }
+  }
+
+  /// Step the video sender's cap up/down (task 2). Audio is
+  /// never touched. Best-effort — a failure here must never
+  /// break the call. MAINTAIN_FRAMERATE is kept on every step
+  /// (the 1.6.11 preference).
+  Future<void> _applyVideoSenderCap(int maxBitrate, int maxFramerate) async {
+    if (_pc == null || status.value != CallStatus.connected) return;
+    var sender = _videoSender;
+    if (sender == null) {
+      try {
+        final senders = await _pc!.getSenders();
+        for (final s in senders) {
+          if (s.track?.kind == 'video') {
+            sender = s;
+            _videoSender = s;
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+    if (sender == null) return;
+    try {
+      final params = sender.parameters;
+      final encodings = params.encodings;
+      if (encodings == null || encodings.isEmpty) return;
+      encodings.first.maxBitrate = maxBitrate;
+      encodings.first.maxFramerate = maxFramerate;
+      params.degradationPreference =
+          RTCDegradationPreference.MAINTAIN_FRAMERATE;
+      await sender.setParameters(params);
+      print('Buraq: video sender cap -> $maxBitrate bps / $maxFramerate fps');
+    } catch (_) {}
+  }
+
   /// ICE failure / connecting timeout after accept (v1.4.39): the
   /// old code ended the call at once, so "Connecting…" became
   /// "Call failed" with no retry. One restart per call instead:
   /// the caller re-offers with fresh ICE (new ufrag, new TURN
   /// allocation); the callee asks the caller to do it. After the
   /// one restart, a further failure is real and ends the call.
+  ///
+  /// v1.6.9: this also runs for CONNECTED calls now — before,
+  /// the `calling`-only gate meant a call that lost its network
+  /// after connecting had no recovery at all and just hung.
+  /// A network handover resets the flags first (see
+  /// _onNetworkHandover), so a switch always has a fresh
+  /// restart available even if one was spent earlier.
   Future<void> _tryIceRestartOrEnd({bool peerHadRelay = false}) async {
-    if (status.value != CallStatus.calling) return;
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected) {
+      return;
+    }
     // v1.6.6 DOUBLE-FIRE (see _iceRestartAttemptedAt): the
     // failure that spends the one restart arrives twice
     // (onIceConnectionState `failed` + onConnectionState
@@ -2390,8 +3079,14 @@ class CallService {
         'hadRelay': _iceRelayCount > 0,
       });
       // Give the caller's restart one more window; if nothing
-      // connects by then, this is a real failure.
-      _armConnectingTimeout();
+      // connects by then, this is a real failure. Connected
+      // calls get the 45 s handover window — _armConnectingTimeout
+      // only acts while `calling`.
+      if (status.value == CallStatus.connected) {
+        _armHandoverTimeout();
+      } else {
+        _armConnectingTimeout();
+      }
     }
   }
 
@@ -2422,7 +3117,11 @@ class CallService {
   /// "stale" inside one call — the fresh setConfiguration is
   /// about a fresh TURN ALLOCATION, not expiry.
   Future<void> _doIceRestart({bool relayOnly = false}) async {
-    if (_pc == null || status.value != CallStatus.calling) return;
+    if (_pc == null ||
+        (status.value != CallStatus.calling &&
+            status.value != CallStatus.connected)) {
+      return;
+    }
     _iceRestartTried = true;
     try {
       // Fresh TURN credentials + fresh allocation on the live
@@ -2467,10 +3166,36 @@ class CallService {
         'from': _myUsername,
         'isVideo': isVideo,
       });
-      _armConnectingTimeout();
+      // Connected calls get the 45 s handover window —
+      // _armConnectingTimeout only acts while `calling`.
+      if (status.value == CallStatus.connected) {
+        _armHandoverTimeout();
+      } else {
+        _armConnectingTimeout();
+      }
     } catch (_) {
       _endLocally(_iceFailureReason());
     }
+  }
+
+  /// Enter PiP on demand (v1.6.12): the top-left back button /
+  /// Android back during an active video call. Syncs pipEnabled
+  /// first (a stale false would make native refuse), then asks
+  /// native `enterPip` to shrink the activity at once. Video-only
+  /// by construction: pipEnabled is only true for a live video
+  /// call with its screen open (see _syncPipEnabled). Best-effort
+  /// — a failure never ends or disturbs the call; the user just
+  /// stays on the full call screen.
+  Future<void> enterPip() async {
+    if (!isVideo) return;
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.connected) {
+      return;
+    }
+    await _syncPipEnabled();
+    try {
+      await _pipChannel.invokeMethod<bool>('enterPip');
+    } catch (_) {}
   }
 
   /// Picture-in-picture eligibility (v1.4.13): only a VIDEO call
@@ -2478,8 +3203,23 @@ class CallService {
   /// audio call just keeps going on audio + the ongoing-call
   /// notification + the Home banner. MainActivity reads this flag
   /// in onUserLeaveHint and enters PiP when the user presses Home.
+  ///
+  /// v1.6.13, task 6: AND only while its CallScreen is mounted
+  /// ([_callScreenOpen], set by CallScreen initState/dispose).
+  /// The old call-state-only gate is why the WHOLE app PiP'd:
+  /// a live video call outlives its screen, so the flag stayed
+  /// true while the user was on chat / home / settings — and
+  /// onAppResumed re-armed it on every resume — and Home then
+  /// shrank whatever screen was showing. Now every sync funnels
+  /// through here and can only arm PiP while the call screen is
+  /// actually up; leaving the screen disarms it at once, so a
+  /// stale true flag can never survive a call end or a screen
+  /// going away. A new screen mounting (Home banner tap) re-arms
+  /// it via [setCallScreenOpen].
   Future<void> _syncPipEnabled() async {
-    final enable = isVideo &&
+    final enable =
+        _callScreenOpen &&
+        isVideo &&
         (status.value == CallStatus.calling ||
             status.value == CallStatus.connected);
     try {
@@ -2598,11 +3338,14 @@ class CallService {
   /// The app came back to the foreground with a live call (v1.4.15).
   /// Called from main.dart on resume. Re-binds the videos (they can
   /// come back black after a view recreation), makes sure my camera
-  /// is still sending, re-arms PiP for the next Home press (the new
-  /// MainActivity instance starts with pipEnabled == false and
-  /// nothing else re-enables it), and re-anchors the foreground
-  /// service + persisted session. Never starts a new call, never
-  /// rings the peer again.
+  /// is still sending, re-arms PiP for the next Home press WHEN THE
+  /// CALL SCREEN IS OPEN (v1.6.13, task 6: _syncPipEnabled stays
+  /// false while the user is on chat / home / settings, so the
+  /// resume re-arm can no longer PiP the whole app — the new
+  /// MainActivity instance starts with pipEnabled == false and a
+  /// remounted CallScreen is what re-enables it), and re-anchors
+  /// the foreground service + persisted session. Never starts a
+  /// new call, never rings the peer again.
   Future<void> onAppResumed() async {
     if (status.value != CallStatus.calling &&
         status.value != CallStatus.connected) {
@@ -2703,6 +3446,8 @@ class CallService {
     _routeManuallySet = false;
     peerRinging.value = false;
     status.value = CallStatus.calling;
+    // v1.6.10: screen stays on for the rejoined call too.
+    unawaited(_enableWakelock());
     try {
       await _setupPeerConnection();
       final offer = await _pc!.createOffer();
@@ -2856,6 +3601,9 @@ class CallService {
     // service after this (v1.4.13). _cleanup runs on every end
     // path (hangup / remote hangup / error), so this is the one
     // place the persisted session is cleared.
+    // v1.6.10: the screen wakelock dies with the call — the
+    // phone's normal screen timeout returns after hangup.
+    unawaited(_disableWakelock());
     // v1.6.3, bug 1: snapshot PiP BEFORE clearing the flag — the
     // window is exited at the end of this method (see below).
     final wasInPip = isInPip.value;
@@ -2868,6 +3616,14 @@ class CallService {
     _iceDisconnectedTimer?.cancel();
     _iceDisconnectedTimer = null;
     _iceDisconnected = false;
+    // v1.6.9: the network watch and any handover window die
+    // with the call — never leak past it.
+    unawaited(_connectivitySub?.cancel());
+    _connectivitySub = null;
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    // v1.6.13: the media-health poll (tasks 2 + 7) dies here too.
+    _stopMediaHealthPoll();
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _elapsedTimer?.cancel();

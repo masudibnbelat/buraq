@@ -35,6 +35,19 @@ class MainActivity : FlutterActivity() {
     // the call in a small floating window; tapping it returns to
     // the full CallScreen. PiP entry/exit is reported back to Dart
     // so CallScreen can render its video-only layout.
+    //
+    // v1.6.13, task 6: Dart arms this ONLY while a CallScreen is
+    // mounted (CallService._callScreenOpen) — a live video call
+    // outlives its screen, so the old call-state-only gate left
+    // this true while the user was on chat / home / settings and
+    // Home shrank the WHOLE app into a PiP window. And Android
+    // 12+ auto-enter (setAutoEnterEnabled(true) in the params
+    // below) STICKS once set: the system then auto-enters PiP on
+    // Home even after this flag goes false, because auto-enter
+    // bypasses onUserLeaveHint. So every disarm below also clears
+    // auto-enter (clearAutoEnterPip) — without that, one video
+    // call's PiP would make EVERY later Home press PiP the app,
+    // call or no call.
     private var pipEnabled = false
     private var pipChannel: MethodChannel? = null
 
@@ -108,6 +121,29 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // v1.6.13, task 6: clear Android 12+ auto-enter. The params
+    // passed to enterPictureInPictureMode stick on the activity:
+    // once a video call set autoEnter=true, the system keeps
+    // auto-entering PiP on every Home press — even after Dart
+    // sets pipEnabled=false (call ended, call screen gone) —
+    // because auto-enter bypasses onUserLeaveHint's gate. That
+    // is the second half of "the whole app PiPs on Home": the
+    // first PiP'd call poisoned every later Home press, with no
+    // call at all. Called on every disarm (setPipEnabled(false)
+    // and exitPip). S+ only — auto-enter does not exist below it.
+    // Best-effort: never throws.
+    private fun clearAutoEnterPip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        try {
+            setPictureInPictureParams(
+                PictureInPictureParams.Builder()
+                    .setAutoEnterEnabled(false)
+                    .build(),
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: Configuration,
@@ -165,9 +201,13 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Picture-in-picture (channel "burak/pip", v1.4.13).
-        // CallService sets pipEnabled only for a live VIDEO call;
-        // MainActivity enters PiP on Home and reports entry/exit
-        // back so CallScreen can switch to its video-only layout.
+        // CallService sets pipEnabled only for a live VIDEO call
+        // WITH ITS CALL SCREEN OPEN (v1.6.13, task 6 — the screen
+        // mounts/unmounts arm/disarm it); MainActivity enters PiP
+        // on Home and reports entry/exit back so CallScreen can
+        // switch to its video-only layout. A disarm also clears
+        // Android 12+ auto-enter, or Home would keep auto-PiP'ing
+        // the whole app after the call (see clearAutoEnterPip).
         pipChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "burak/pip",
@@ -176,7 +216,43 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "setPipEnabled" -> {
                         pipEnabled = call.argument<Boolean>("enabled") ?: false
+                        // v1.6.13, task 6: a disarm must also clear
+                        // Android 12+ auto-enter (see
+                        // clearAutoEnterPip) or the next Home press
+                        // auto-PiPs the whole app with no call.
+                        if (!pipEnabled) clearAutoEnterPip()
                         result.success(true)
+                    }
+                    // v1.6.12: enter PiP ON DEMAND — the top-left
+                    // back button / Android back during a video
+                    // call. Same 9:16 params as onUserLeaveHint.
+                    // Refuses when PiP is already on, or when
+                    // pipEnabled is off (no live video call —
+                    // Dart syncs it first, so this is only a
+                    // stale-flag guard). Never ends the call.
+                    "enterPip" -> {
+                        if (isInPictureInPictureMode || !pipEnabled) {
+                            result.success(false)
+                        } else {
+                            try {
+                                val params =
+                                    PictureInPictureParams.Builder()
+                                        .setAspectRatio(Rational(9, 16))
+                                        .apply {
+                                            if (Build.VERSION.SDK_INT >=
+                                                Build.VERSION_CODES.S
+                                            ) {
+                                                setAutoEnterEnabled(true)
+                                            }
+                                        }
+                                        .build()
+                                result.success(
+                                    enterPictureInPictureMode(params),
+                                )
+                            } catch (_: Exception) {
+                                result.success(false)
+                            }
+                        }
                     }
                     // v1.6.3, bug 1: exit an ACTIVE PiP window after
                     // the call ends. setPipEnabled(false) only
@@ -195,6 +271,11 @@ class MainActivity : FlutterActivity() {
                     "exitPip" -> {
                         if (isInPictureInPictureMode) {
                             pipEnabled = false
+                            // v1.6.13, task 6: same auto-enter
+                            // clear as setPipEnabled(false) — the
+                            // window is closing, so no later Home
+                            // press may auto-PiP the app.
+                            clearAutoEnterPip()
                             try {
                                 finish()
                             } catch (_: Exception) {

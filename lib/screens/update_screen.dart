@@ -15,8 +15,10 @@ import '../widgets/common.dart';
 ///   auto-show from Home, records the version so it does not nag
 ///   again for it) and "Update" (downloads, then becomes
 ///   "Install", green).
-/// * While downloading: a slim progress bar with the % and a
-///   Cancel button. While installing: a spinner + "Installing…".
+/// * While downloading: a slim progress bar with the %, the
+///   downloaded/total MB and a live MB/s speed readout (v1.6.13),
+///   and a Cancel button. While installing: a spinner +
+///   "Installing…".
 ///
 /// The dialog opens ONLY when an update is actually available —
 /// never when up to date (the Settings card just shows "Latest
@@ -82,6 +84,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   bool _checking = false;
   bool _downloading = false;
   double _progress = 0;
+
+  /// Bytes downloaded so far, total APK bytes (0 when unknown)
+  /// and live download speed in bytes/sec (v1.6.13) — shown
+  /// under the progress bar so the user can SEE the speed.
+  int _receivedBytes = 0;
+  int _totalBytes = 0;
+  double _speedBytesPerSec = 0;
   String? _downloadedPath;
   bool _installing = false;
   String? _error;
@@ -145,10 +154,25 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     setState(() {
       _downloading = true;
       _progress = 0;
+      _receivedBytes = 0;
+      _totalBytes = 0;
+      _speedBytesPerSec = 0;
       _error = null;
     });
-    final path = await AppUpdater.instance.downloadApk(info, (p) {
-      if (mounted) setState(() => _progress = p);
+    final path = await AppUpdater.instance.downloadApk(info, (
+      received,
+      total,
+      speed,
+    ) {
+      if (mounted) {
+        setState(() {
+          _progress =
+              total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
+          _receivedBytes = received;
+          _totalBytes = total;
+          _speedBytesPerSec = speed;
+        });
+      }
     });
     if (!mounted) return;
     setState(() => _downloading = false);
@@ -185,6 +209,16 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     return ' · ${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
+  String _mbLabel(int bytes) =>
+      '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+
+  String _speedLabel() {
+    final s = _speedBytesPerSec;
+    if (s < 1024) return '${s.toStringAsFixed(0)} B/s';
+    if (s < 1024 * 1024) return '${(s / 1024).toStringAsFixed(0)} KB/s';
+    return '${(s / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -217,14 +251,20 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               const SizedBox(height: 20),
               _closeButton(),
             ] else if (latest != null) ...[
-              // Logo tile, centred.
+              // Logo tile, centred (v1.6.14): black 'S' mark on
+              // a white tile, so it stays visible in light AND
+              // dark theme.
               Center(
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(16),
-                  child: SvgPicture.asset(
-                    'assets/app_logo.svg',
+                  child: Container(
+                    color: Colors.white,
                     width: 56,
                     height: 56,
+                    padding: const EdgeInsets.all(9),
+                    child: SvgPicture.asset(
+                      'assets/app_logo.svg',
+                    ),
                   ),
                 ),
               ),
@@ -272,7 +312,22 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  'Downloading… ${(_progress * 100).round()}%',
+                  _totalBytes > 0
+                      ? 'Downloading… ${(_progress * 100).round()}%'
+                      : 'Downloading…',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                // Live speed readout (v1.6.13): downloaded / total
+                // + MB/s, so the user can see the download is fast.
+                const SizedBox(height: 4),
+                Text(
+                  _totalBytes > 0
+                      ? '${_mbLabel(_receivedBytes)} / ${_mbLabel(_totalBytes)} · ${_speedLabel()}'
+                      : '${_mbLabel(_receivedBytes)} · ${_speedLabel()}',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 13,

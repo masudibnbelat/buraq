@@ -226,10 +226,14 @@ class _AuthScreenState extends State<AuthScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SizedBox(height: Responsive.hPct(context, 0.02)),
-        // Blue 'b' logo (v1.4.5): traced SVG, transparent.
+        // New logo (v1.6.14): traced SVG of the user's black
+        // 'S' mark, transparent. White variant on dark theme
+        // so it never vanishes.
         Center(
           child: SvgPicture.asset(
-            'assets/app_logo.svg',
+            Theme.of(context).brightness == Brightness.dark
+                ? 'assets/app_logo_white.svg'
+                : 'assets/app_logo.svg',
             width: 72,
             height: 72,
           ),

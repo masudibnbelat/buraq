@@ -1823,7 +1823,9 @@ class _ChatListPageState extends State<ChatListPage>
           ),
           FilledButton(
             style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
+              // v1.6.13: dark red bg (was scheme.error bright red
+              // 0xFFD32F2F); white label stays readable on it.
+              backgroundColor: const Color(0xFFB71C1C),
             ),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Delete'),

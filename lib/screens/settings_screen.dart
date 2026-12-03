@@ -251,6 +251,88 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  /// One big tile for the avatar picker sheet — the New chat
+  /// sheet tile (home_screen _newSheetTile): tinted rounded icon
+  /// tile, title + subtitle, chevron. % sizes with the same caps.
+  Widget _avatarSheetTile(
+    BuildContext ctx, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(ctx).colorScheme;
+    final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
+    return PressScale(
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(ctx, 0.04),
+              vertical: Responsive.hPct(ctx, 0.018),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: tileSize,
+                  height: tileSize,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: math.min(Responsive.wPct(ctx, 0.067), 26.0),
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.035)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.045),
+                            17.0,
+                          ),
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.036),
+                            14.0,
+                          ),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                  color: scheme.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   /// Change the profile photo: pick, resize to 512 px + WebP,
   /// then upload to the server. Permanent — everyone sees it.
   /// Max 512 KB (server limit). WebP first since v1.6.5
@@ -273,23 +355,73 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _changeAvatar() async {
     final token = AuthService.instance.token;
     if (token == null || _me.isEmpty) return;
+    // (v1.6.8) Big cards in the New chat sheet's language — was
+    // plain ListTiles with small icons. Same return contract
+    // (ImageSource, null on dismiss); the gallery/camera paths
+    // below are untouched.
     final source = await showModalBottomSheet<ImageSource>(
       context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo_rounded),
-              title: const Text('Choose from gallery'),
-              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-            ),
-            ListTile(
-              leading: const Icon(Icons.camera_alt_rounded),
-              title: const Text('Take a photo'),
-              onTap: () => Navigator.pop(ctx, ImageSource.camera),
-            ),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Theme.of(ctx).colorScheme.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                'Change photo',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: Theme.of(ctx).colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Pick a new profile photo.',
+                style: TextStyle(
+                  fontSize: 14,
+                  color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 40),
+                child: _avatarSheetTile(
+                  ctx,
+                  icon: Icons.photo_rounded,
+                  title: 'Choose from gallery',
+                  subtitle: 'Pick from your photos',
+                  onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 80),
+                child: _avatarSheetTile(
+                  ctx,
+                  icon: Icons.camera_alt_rounded,
+                  title: 'Take a photo',
+                  subtitle: 'Use the camera',
+                  onTap: () => Navigator.pop(ctx, ImageSource.camera),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -710,12 +842,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           return SafeArea(
             child: Padding(
+              // (v1.6.8) Reference metrics from the New chat sheet:
+              // fixed 20/12/20/24 padding and a 40x4 drag handle.
               padding: EdgeInsets.fromLTRB(
-                Responsive.wPct(ctx, 0.05),
-                Responsive.hPct(ctx, 0.012),
-                Responsive.wPct(ctx, 0.05),
-                MediaQuery.of(ctx).viewInsets.bottom +
-                    Responsive.hPct(ctx, 0.025),
+                20,
+                12,
+                20,
+                MediaQuery.of(ctx).viewInsets.bottom + 24,
               ),
               child: SlideFadeIn(
                 delay: const Duration(milliseconds: 40),
@@ -725,26 +858,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   Center(
                     child: Container(
-                      width: math.min(Responsive.wPct(ctx, 0.11), 40.0),
-                      height: math.max(
-                        Responsive.hPct(ctx, 0.006),
-                        4.0,
-                      ),
+                      width: 40,
+                      height: 4,
                       decoration: BoxDecoration(
                         color: scheme.outlineVariant,
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),
-                  SizedBox(height: Responsive.hPct(ctx, 0.018)),
-                  Text(
-                    'Change username',
-                    style: TextStyle(
-                      fontSize: math.min(Responsive.wPct(ctx, 0.05), 20.0),
-                      fontWeight: FontWeight.bold,
-                    ),
+                  const SizedBox(height: 20),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Change username',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          Icons.close_rounded,
+                          size: math.min(
+                            Responsive.wPct(ctx, 0.06),
+                            24.0,
+                          ),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        tooltip: 'Close',
+                        onPressed: () => Navigator.pop(sheetCtx),
+                      ),
+                    ],
                   ),
-                  SizedBox(height: Responsive.hPct(ctx, 0.018)),
+                  const SizedBox(height: 12),
                   TextField(
                     controller: ctrl,
                     autofocus: true,
@@ -1533,15 +1682,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     child: Row(
                       children: [
-                        // Blue-circle 'b' SVG (v1.4.8, size v1.4.10):
-                        // the logo is a blue square, clipped to a
-                        // circle; 48px — 56 was too big (too much
-                        // empty space in the card).
+                        // New logo (v1.6.14): black 'S' mark on a
+                        // white circle, clipped to a circle; 48px.
+                        // The white tile keeps the black mark
+                        // visible in light AND dark theme.
                         ClipOval(
-                          child: SvgPicture.asset(
-                            'assets/app_logo.svg',
+                          child: Container(
+                            color: Colors.white,
                             width: 48,
                             height: 48,
+                            padding: const EdgeInsets.all(8),
+                            child: SvgPicture.asset(
+                              'assets/app_logo.svg',
+                            ),
                           ),
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.035)),
@@ -1741,37 +1894,31 @@ class _EditSheetShell extends StatelessWidget {
       child: SafeArea(
         top: false,
         child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            Responsive.wPct(context, 0.05),
-            Responsive.hPct(context, 0.012),
-            Responsive.wPct(context, 0.05),
-            Responsive.hPct(context, 0.025),
-          ),
+          // (v1.6.8) Reference metrics from the New chat sheet:
+          // fixed 20/12/20/24 padding and a 40x4 drag handle.
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
           child: SlideFadeIn(
             delay: const Duration(milliseconds: 40),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  width: math.min(Responsive.wPct(context, 0.11), 40.0),
-                  height: math.max(Responsive.hPct(context, 0.006), 4.0),
+                  width: 40,
+                  height: 4,
                   decoration: BoxDecoration(
                     color: scheme.outlineVariant,
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
-                SizedBox(height: Responsive.hPct(context, 0.018)),
+                const SizedBox(height: 20),
                 Row(
                   children: [
                     Expanded(
                       child: Text(
                         title,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(context, 0.05),
-                            20.0,
-                          ),
-                          fontWeight: FontWeight.bold,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
                           color: scheme.onSurface,
                         ),
                       ),
@@ -1787,7 +1934,7 @@ class _EditSheetShell extends StatelessWidget {
                     ),
                   ],
                 ),
-                SizedBox(height: Responsive.hPct(context, 0.012)),
+                const SizedBox(height: 12),
                 child,
               ],
             ),

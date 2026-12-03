@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../services/api_client.dart';
 import '../services/call_service.dart';
@@ -25,6 +26,18 @@ import '../widgets/responsive.dart';
 /// buttons; and — the user asked for it plainly — an OUTGOING video
 /// call shows MY OWN CAMERA FULL SCREEN until the other side
 /// answers, then remote full-screen + self as PiP.
+/// Drag state for the mini self-view (v1.6.13): its top-left
+/// corner ([pos], null = default top-right) and whether the
+/// finger is down ([dragging], which kills the snap animation
+/// while dragging so the view follows the finger exactly).
+/// Held in a ValueNotifier so dragging rebuilds ONLY the mini
+/// subtree instead of the whole call screen.
+class _MiniDragState {
+  const _MiniDragState(this.pos, this.dragging);
+  final Offset? pos;
+  final bool dragging;
+}
+
 class CallScreen extends StatefulWidget {
   const CallScreen({super.key});
 
@@ -60,21 +73,62 @@ class _CallScreenState extends State<CallScreen>
 
   /// Draggable mini self-view + tap-to-swap (v1.6.6).
   /// [_swapped] puts my camera full-screen and the peer in the
-  /// mini. [_miniPos] is the mini's top-left corner (null =
-  /// default top-right); [_miniDragging] kills the snap
-  /// animation while the finger is down so the view follows it
-  /// exactly, with no jump on grab ([_miniGrabOffset] is the
-  /// finger's offset inside the mini when the drag started).
-  /// [_miniDragDistance] tells a tap apart from a drag.
+  /// mini. [_miniDrag] holds the mini's top-left corner (null =
+  /// default top-right) and whether the finger is down; it is a
+  /// ValueNotifier so dragging rebuilds ONLY the mini subtree
+  /// (v1.6.13 — the old code called setState on the whole call
+  /// screen, full video + top bar + controls, on every pointer
+  /// move). [_miniGrabOffset] is the finger's offset inside the
+  /// mini when the drag started, so the view follows it with no
+  /// jump on grab. [_miniTapDownPos] tells a tap apart from a
+  /// drag (v1.6.13): the finger's position on press, compared
+  /// with the release position in onTapUp — the old
+  /// _miniDragDistance guard was dead code (it only grew in
+  /// onPanUpdate, which never runs when the tap wins the
+  /// gesture arena, so it was always 0 where it was checked).
+  ///
+  /// v1.6.9 bounds + tuck: the mini may go flush to either side
+  /// (x 0 / width - miniWidth). Pushing it past a side edge
+  /// parks it [_miniTuckFraction] off-screen: only ~10% stays
+  /// visible as a peek strip, and that is the last point — it
+  /// never goes further out. A tap on a tucked mini un-tucks it
+  /// first and never swaps; a tap on a fully-visible mini swaps.
+  /// v1.6.13: the old bottom-0 snap is gone — the mini's lowest
+  /// spot is now just above the in-call control row (see
+  /// [_controlsHeight]), because the row is flush at the
+  /// safe-area bottom and the two must never overlap.
   bool _swapped = false;
-  Offset? _miniPos;
-  bool _miniDragging = false;
+  final _miniDrag = ValueNotifier<_MiniDragState>(
+    const _MiniDragState(null, false),
+  );
   Offset _miniGrabOffset = Offset.zero;
-  double _miniDragDistance = 0;
+  Offset? _miniTapDownPos;
 
   static const _miniWidth = 108.0;
   static const _miniHeight = 144.0;
-  static const _miniMargin = 12.0;
+
+  /// Tuck fraction (v1.6.9): 90% of the mini off-screen when
+  /// parked past a side edge — ~11 px stays visible.
+  static const _miniTuckFraction = 0.9;
+
+  /// Swap animation (v1.6.13): combined fade + scale, 300 ms
+  /// easeInOut in, 180 ms easeOut out so the outgoing view
+  /// clears fast and the two videos overlap as briefly as
+  /// possible.
+  static const _swapDuration = Duration(milliseconds: 300);
+  static const _swapReverseDuration = Duration(milliseconds: 180);
+
+  /// In-call control row height (v1.6.13): 12 top padding + 56
+  /// button + 6 gap + ~14 label. The mini's bottom snap sits
+  /// this far above the screen bottom (plus the safe-area inset
+  /// and [_miniControlsGap]) so it never covers the control row
+  /// now that the row is flush at the safe-area bottom.
+  static const _controlsHeight = 88.0;
+  static const _miniControlsGap = 8.0;
+
+  /// Tap-vs-drag (v1.6.13): a press that travels this far (or
+  /// more) between down and up is a drag, not a tap — no swap.
+  static const _miniTapSlop = 12.0;
 
   /// Status-bar style (v1.6.3, bug 2 — REAL fix v1.6.6): the
   /// call screen is dark (#1B1B1B / camera video) but the
@@ -125,12 +179,32 @@ class _CallScreenState extends State<CallScreen>
   void initState() {
     super.initState();
     CallScreen._openCount++;
+    // v1.6.13, task 6: this screen is the PiP authority — mounting
+    // arms PiP for a live video call (the call may already be
+    // running, e.g. returning via the Home banner), and dispose
+    // below disarms it. Call state alone used to arm it, so Home
+    // from chat / home / settings with a live call behind them
+    // shrank the WHOLE app into a PiP window. Audio calls never
+    // arm it (see CallService._syncPipEnabled).
+    _svc.setCallScreenOpen(true);
+    // v1.6.10: safety net — the screen stays on while the call
+    // screen is open. CallService already enables the wakelock on
+    // every call entry; this covers any path that opens the screen
+    // without one. Deliberately NO disable in dispose: the service
+    // owns the disable (in _cleanup/_resetState on every end
+    // path), so a dispose / PiP / activity recreation can never
+    // switch the screen off while the call is still live.
+    unawaited(WakelockPlus.enable());
     _svc.status.addListener(_onStatus);
     // Rebuild when the renderers become ready or the peer starts
     // ringing (v1.1.34): both are state the status builder would
     // otherwise never see change.
     _svc.renderersReadyNotifier.addListener(_onMediaReady);
     _svc.peerRinging.addListener(_onMediaReady);
+    // Weak-connection pill (v1.6.13, task 2): rebuild the moment
+    // the network-health verdict flips, so the pill appears /
+    // disappears without waiting for another state change.
+    _svc.weakConnection.addListener(_onMediaReady);
     // Pre-answer self preview (v1.1.35): rebuild the moment the
     // receiver's camera goes live, so the full-screen self view
     // appears while the call still rings.
@@ -200,6 +274,10 @@ class _CallScreenState extends State<CallScreen>
   void _onStatus() {
     if (!mounted) return;
     if (_svc.status.value == CallStatus.ended) {
+      // v1.6.13: drop the swap — a fresh CallScreen starts
+      // unswapped anyway (dispose), this covers the 900 ms ended
+      // window so no swapped layout can linger into it.
+      _swapped = false;
       Future.delayed(const Duration(milliseconds: 900), () {
         if (mounted) _leave();
       });
@@ -262,9 +340,11 @@ class _CallScreenState extends State<CallScreen>
   /// shrinks it to 88% and springs back, the background colour
   /// cross-fades when the state flips (muted / camera off), and the
   /// icon itself cross-fades + scales instead of snapping.
-  /// [isActive] = the "off / on" state (muted, camera off) — shown
-  /// as a solid white button with a black icon so it reads at a
-  /// glance. [spinTurns] rotates the icon (camera switch).
+  /// [isActive] = the "off" state — shown as a solid white button
+  /// with a black icon so it reads at a glance. v1.6.12: ONLY the
+  /// video button uses it (camera off); mute keeps its icon/label
+  /// toggle but stays neutral. [spinTurns] rotates the icon
+  /// (camera switch).
   Widget _roundButton({
     required IconData icon,
     required VoidCallback? onPressed,
@@ -312,13 +392,15 @@ class _CallScreenState extends State<CallScreen>
   }
 
   /// Small control button + label for the in-call grid
-  /// (Mute / Video / Switch / Speaker ...).
+  /// (Mute / Video / Switch / Speaker ...). [background] tints
+  /// the button — the red End button (v1.6.13) uses it.
   Widget _controlWithLabel({
     required IconData icon,
     required String label,
     required VoidCallback? onPressed,
     bool isActive = false,
     double spinTurns = 0,
+    Color? background,
   }) {
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -329,6 +411,7 @@ class _CallScreenState extends State<CallScreen>
           size: 56,
           isActive: isActive,
           spinTurns: spinTurns,
+          background: background,
         ),
         const SizedBox(height: 6),
         Text(
@@ -431,7 +514,8 @@ class _CallScreenState extends State<CallScreen>
               sheetContext: sheetContext,
               icon: Icons.bluetooth_rounded,
               title: 'Bluetooth',
-              subtitle: btName ??
+              subtitle:
+                  btName ??
                   (_svc.bluetoothAvailable.value
                       ? 'Bluetooth device found'
                       : 'No Bluetooth device found — connects automatically when one pairs'),
@@ -501,70 +585,89 @@ class _CallScreenState extends State<CallScreen>
     );
   }
 
-  /// The in-call controls (v1.1.36): row 1 is Mute, Video on/off
-  /// + Camera switch (video only) and the Audio-output button;
-  /// row 2 is the big red End button, centred on its own. Every
-  /// button animates (press scale + icon cross-fade, see
-  /// [_CallControlButton]).
+  /// The in-call controls (v1.6.13): ONE row — Mute | Video |
+  /// End (red, centre) | Switch | Audio-output — flush at the
+  /// safe-area bottom (the Positioned below no longer adds a
+  /// 24 px bottom pad). The gaps come from a LayoutBuilder so
+  /// they shrink first on a narrow screen; the buttons stay
+  /// 56 dp (never below 48). The audio-output button is the
+  /// "bluetooth" button: its icon already shows the current
+  /// output (bluetooth icon when on BT) and it opens the same
+  /// output sheet as before. v1.6.12 still holds: only the
+  /// video button carries active/passive styling.
   Widget _buildInCallControls({required bool video}) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
+    final buttons = <Widget>[
+      ValueListenableBuilder<bool>(
+        valueListenable: _svc.isMuted,
+        builder: (_, muted, _) => _controlWithLabel(
+          icon: muted ? Icons.mic_off_rounded : Icons.mic_rounded,
+          label: muted ? 'Unmute' : 'Mute',
+          // v1.6.12: mute keeps the icon/label toggle but stays
+          // neutral — ONLY the video button carries an
+          // active/passive look.
+          onPressed: _svc.toggleMute,
+        ),
+      ),
+      if (video)
+        ValueListenableBuilder<bool>(
+          valueListenable: _svc.isVideoOn,
+          builder: (_, videoOn, _) => _controlWithLabel(
+            icon: videoOn
+                ? Icons.videocam_rounded
+                : Icons.videocam_off_rounded,
+            label: videoOn ? 'Video' : 'Video off',
+            isActive: !videoOn,
+            onPressed: _svc.toggleVideo,
+          ),
+        ),
+      // End, red, centre (middle of 5 on video, middle of 3
+      // on voice).
+      _controlWithLabel(
+        icon: Icons.call_end_rounded,
+        label: 'End',
+        background: Colors.red,
+        onPressed: () => _svc.hangup(),
+      ),
+      if (video)
+        _controlWithLabel(
+          icon: Icons.cameraswitch_rounded,
+          label: 'Switch',
+          spinTurns: _switchTurns,
+          onPressed: () {
+            setState(() => _switchTurns += 0.5);
+            unawaited(_svc.switchCamera());
+          },
+        ),
+      ValueListenableBuilder<AudioOutput>(
+        valueListenable: _svc.audioOutput,
+        builder: (_, output, _) => _controlWithLabel(
+          icon: _audioIcon(output),
+          label: _audioLabel(output),
+          onPressed: _showAudioSheet,
+        ),
+      ),
+    ];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Widest the row can be: every column is at least the
+        // 56 dp button; the "Bluetooth" label is the only one
+        // wider than its button (~62 dp, use 64 for margin).
+        final maxRowWidth = (buttons.length - 1) * 56.0 + 64.0;
+        final gap = constraints.hasBoundedWidth
+            ? ((constraints.maxWidth - maxRowWidth) /
+                    (buttons.length - 1))
+                .clamp(4.0, 20.0)
+            : 16.0;
+        final children = <Widget>[];
+        for (var i = 0; i < buttons.length; i++) {
+          if (i > 0) children.add(SizedBox(width: gap));
+          children.add(buttons[i]);
+        }
+        return Row(
           mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            ValueListenableBuilder<bool>(
-              valueListenable: _svc.isMuted,
-              builder: (_, muted, _) => _controlWithLabel(
-                icon: muted ? Icons.mic_off_rounded : Icons.mic_rounded,
-                label: muted ? 'Unmute' : 'Mute',
-                isActive: muted,
-                onPressed: _svc.toggleMute,
-              ),
-            ),
-            if (video) ...[
-              const SizedBox(width: 20),
-              ValueListenableBuilder<bool>(
-                valueListenable: _svc.isVideoOn,
-                builder: (_, videoOn, _) => _controlWithLabel(
-                  icon: videoOn
-                      ? Icons.videocam_rounded
-                      : Icons.videocam_off_rounded,
-                  label: videoOn ? 'Video' : 'Video off',
-                  isActive: !videoOn,
-                  onPressed: _svc.toggleVideo,
-                ),
-              ),
-              const SizedBox(width: 20),
-              _controlWithLabel(
-                icon: Icons.cameraswitch_rounded,
-                label: 'Switch',
-                spinTurns: _switchTurns,
-                onPressed: () {
-                  setState(() => _switchTurns += 0.5);
-                  unawaited(_svc.switchCamera());
-                },
-              ),
-            ],
-            const SizedBox(width: 20),
-            ValueListenableBuilder<AudioOutput>(
-              valueListenable: _svc.audioOutput,
-              builder: (_, output, _) => _controlWithLabel(
-                icon: _audioIcon(output),
-                label: _audioLabel(output),
-                onPressed: _showAudioSheet,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 18),
-        _labelledButton(
-          icon: Icons.call_end_rounded,
-          label: 'End',
-          background: Colors.red,
-          onPressed: () => _svc.hangup(),
-        ),
-      ],
+          children: children,
+        );
+      },
     );
   }
 
@@ -630,6 +733,32 @@ class _CallScreenState extends State<CallScreen>
     );
   }
 
+  /// Back button at the top-left of a video call (v1.6.12):
+  /// tapping it enters PiP at once — the call stays live,
+  /// audio + video keep running. Circular and translucent
+  /// like the other in-call chrome; opaque hit test so the
+  /// tap never falls through to the video-area detector
+  /// underneath (which would just hide the controls).
+  Widget _pipBackButton() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => unawaited(_svc.enterPip()),
+      child: Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.35),
+          shape: BoxShape.circle,
+        ),
+        child: const Icon(
+          Icons.arrow_back_rounded,
+          color: Colors.white,
+          size: 24,
+        ),
+      ),
+    );
+  }
+
   static const _bgGradient = LinearGradient(
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
@@ -639,16 +768,24 @@ class _CallScreenState extends State<CallScreen>
   @override
   void dispose() {
     CallScreen._openCount--;
+    // v1.6.13, task 6: the screen going away disarms PiP at once
+    // (isOpen is the surviving count — a second stacked
+    // CallScreen, if any, keeps it armed). A stale true flag must
+    // never survive the call screen: without this, Home from
+    // chat / home / settings with a live call behind them PiP'd
+    // the whole app. Entering PiP itself never disposes this
+    // screen, so a live PiP window is untouched by this.
+    _svc.setCallScreenOpen(CallScreen.isOpen);
     _pulse.dispose();
+    _miniDrag.dispose();
     _svc.status.removeListener(_onStatus);
     _svc.isInPip.removeListener(_onMediaReady);
     _svc.renderersReadyNotifier.removeListener(_onMediaReady);
     _svc.peerRinging.removeListener(_onMediaReady);
+    _svc.weakConnection.removeListener(_onMediaReady);
     _svc.preAnswerPreviewNotifier.removeListener(_onMediaReady);
     // v1.6.3, bug 2: give the status bar back to the theme.
-    SystemChrome.setSystemUIOverlayStyle(
-      _themeStatusBarStyle(_restoreDark),
-    );
+    SystemChrome.setSystemUIOverlayStyle(_themeStatusBarStyle(_restoreDark));
     super.dispose();
   }
 
@@ -676,113 +813,137 @@ class _CallScreenState extends State<CallScreen>
         ),
       );
     }
-    return PopScope(
-      canPop: true,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) _onPopped();
-      },
-      child: Scaffold(
-        backgroundColor: const Color(0xFF1B1B1B),
-        // v1.6.6 (see the _callStatusBarStyle comment): the
-        // AnnotatedRegion is what actually keeps the white
-        // status-bar icons — it wins over the underlying
-        // route's AppBar region while this route is on top,
-        // and the style restores itself on pop.
-        body: AnnotatedRegion<SystemUiOverlayStyle>(
-          value: _callStatusBarStyle,
-          child: ValueListenableBuilder<CallStatus>(
-            valueListenable: _svc.status,
-            builder: (context, status, _) {
-              final name = _svc.peerDisplayName.isEmpty
-                  ? _svc.peerUsername
-                  : _svc.peerDisplayName;
-              switch (status) {
-                case CallStatus.incoming:
-                  return _ringingBody(
-                    scheme: scheme,
-                    name: name,
-                    subtitle: _svc.isVideo
-                        ? 'Incoming video call'
-                        : 'Incoming voice call',
-                    accept: true,
-                  );
-                case CallStatus.calling:
-                  // "Calling…" for an outgoing call, "Connecting…"
-                  // once the other side answered and ICE is working.
-                  // Callee answered + connecting (v1.1.35): the
-                  // normal in-call UI at once (remote full-screen +
-                  // self PiP) — the old ringing body showed MY camera
-                  // full-screen here, the "flash" in the video.
-                  if (_svc.wasAnswered && !_svc.iAmCaller) {
-                    return _connectedBody(
-                      scheme: scheme,
-                      name: name,
-                      connecting: true,
-                    );
-                  }
-                  return _ringingBody(
-                    scheme: scheme,
-                    name: name,
-                    subtitle: _svc.wasAnswered
-                        ? 'Connecting…'
-                        : (_svc.peerRinging.value ? 'Ringing…' : 'Calling…'),
-                    accept: false,
-                  );
-                case CallStatus.connected:
-                  return _connectedBody(scheme: scheme, name: name);
-                case CallStatus.ended:
-                  return Container(
-                    decoration: const BoxDecoration(gradient: _bgGradient),
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            _svc.endReason.isEmpty
-                                ? 'Call ended'
-                                : _svc.endReason,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          if (_svc.lastError.isNotEmpty) ...[
-                            const SizedBox(height: 8),
-                            Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 32),
-                              child: Text(
-                                _svc.lastError,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.7),
-                                  fontSize: 13,
+    return ValueListenableBuilder<CallStatus>(
+      valueListenable: _svc.status,
+      builder: (context, status, _) {
+        // Android back during an active VIDEO call (v1.6.12)
+        // goes to PiP instead of leaving the screen — the same
+        // as the top-left back button. Audio calls, ringing
+        // and ended keep the old behaviour (pop; _onPopped
+        // decides what the pop means — incoming declines,
+        // ended resets, calling/connected audio just leaves
+        // the screen and the call lives on via the banner).
+        final videoPip =
+            _svc.isVideo &&
+            (status == CallStatus.calling || status == CallStatus.connected);
+        return PopScope(
+          canPop: !videoPip,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) {
+              _onPopped();
+            } else if (videoPip) {
+              unawaited(_svc.enterPip());
+            }
+          },
+          child: Scaffold(
+            backgroundColor: const Color(0xFF1B1B1B),
+            // v1.6.6 (see the _callStatusBarStyle comment): the
+            // AnnotatedRegion is what actually keeps the white
+            // status-bar icons — it wins over the underlying
+            // route's AppBar region while this route is on top,
+            // and the style restores itself on pop.
+            body: AnnotatedRegion<SystemUiOverlayStyle>(
+              value: _callStatusBarStyle,
+              child: ValueListenableBuilder<CallStatus>(
+                valueListenable: _svc.status,
+                builder: (context, status, _) {
+                  final name = _svc.peerDisplayName.isEmpty
+                      ? _svc.peerUsername
+                      : _svc.peerDisplayName;
+                  switch (status) {
+                    case CallStatus.incoming:
+                      return _ringingBody(
+                        scheme: scheme,
+                        name: name,
+                        subtitle: _svc.isVideo
+                            ? 'Incoming video call'
+                            : 'Incoming voice call',
+                        accept: true,
+                      );
+                    case CallStatus.calling:
+                      // "Calling…" for an outgoing call, "Connecting…"
+                      // once the other side answered and ICE is working.
+                      // Callee answered + connecting (v1.1.35): the
+                      // normal in-call UI at once (remote full-screen +
+                      // self PiP) — the old ringing body showed MY camera
+                      // full-screen here, the "flash" in the video.
+                      if (_svc.wasAnswered && !_svc.iAmCaller) {
+                        return _connectedBody(
+                          scheme: scheme,
+                          name: name,
+                          connecting: true,
+                        );
+                      }
+                      return _ringingBody(
+                        scheme: scheme,
+                        name: name,
+                        subtitle: _svc.wasAnswered
+                            ? 'Connecting…'
+                            : (_svc.peerRinging.value
+                                  ? 'Ringing…'
+                                  : 'Calling…'),
+                        accept: false,
+                      );
+                    case CallStatus.connected:
+                      return _connectedBody(scheme: scheme, name: name);
+                    case CallStatus.ended:
+                      return Container(
+                        decoration: const BoxDecoration(gradient: _bgGradient),
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                _svc.endReason.isEmpty
+                                    ? 'Call ended'
+                                    : _svc.endReason,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  );
-                case CallStatus.idle:
-                  // Never a blank black screen: idle here means the
-                  // call is gone, so say so instead of showing nothing.
-                  return Container(
-                    decoration: const BoxDecoration(gradient: _bgGradient),
-                    child: const Center(
-                      child: Text(
-                        'Call ended',
-                        style: TextStyle(color: Colors.white, fontSize: 17),
-                      ),
-                    ),
-                  );
-              }
-            },
+                              if (_svc.lastError.isNotEmpty) ...[
+                                const SizedBox(height: 8),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 32,
+                                  ),
+                                  child: Text(
+                                    _svc.lastError,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.7,
+                                      ),
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      );
+                    case CallStatus.idle:
+                      // Never a blank black screen: idle here means the
+                      // call is gone, so say so instead of showing nothing.
+                      return Container(
+                        decoration: const BoxDecoration(gradient: _bgGradient),
+                        child: const Center(
+                          child: Text(
+                            'Call ended',
+                            style: TextStyle(color: Colors.white, fontSize: 17),
+                          ),
+                        ),
+                      );
+                  }
+                },
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -805,7 +966,8 @@ class _CallScreenState extends State<CallScreen>
     return ValueListenableBuilder<bool>(
       valueListenable: _svc.isVideoOn,
       builder: (_, videoOn, _) {
-        final showSelfFullScreen = _svc.isVideo &&
+        final showSelfFullScreen =
+            _svc.isVideo &&
             videoOn &&
             _svc.renderersReady &&
             _svc.hasLocalVideo &&
@@ -900,7 +1062,8 @@ class _CallScreenState extends State<CallScreen>
                               icon: muted
                                   ? Icons.mic_off_rounded
                                   : Icons.mic_rounded,
-                              isActive: muted,
+                              // v1.6.12: no active highlight on mute
+                              // — only the video button has one.
                               size: 48,
                               onPressed: _svc.toggleMute,
                             ),
@@ -987,41 +1150,64 @@ class _CallScreenState extends State<CallScreen>
     );
   }
 
-  /// Mini self-view geometry (v1.6.6). Default spot: top-right,
-  /// below the name/timer header (the old fixed spot).
+  /// Mini self-view geometry (v1.6.6, bounds v1.6.9, bottom
+  /// reserve v1.6.13). Default spot: top-right, flush to the
+  /// top-right corner.
   Offset _miniPosFor(BuildContext context) {
-    if (_miniPos != null) return _miniPos!;
+    final pos = _miniDrag.value.pos;
+    if (pos != null) return pos;
     final size = MediaQuery.sizeOf(context);
     final safeTop = MediaQuery.paddingOf(context).top;
-    return Offset(
-      size.width - _miniMargin - _miniWidth,
-      math.max(76.0, safeTop + 8),
-    );
+    return Offset(size.width - _miniWidth, safeTop);
   }
 
-  /// Keep the mini fully on-screen, above the bottom controls
-  /// (~180 tall: two button rows + padding).
+  /// Lowest top-edge the mini may sit at (v1.6.13): just above
+  /// the in-call control row — the row is flush at the
+  /// safe-area bottom, so the mini's bottom edge stops
+  /// [_miniControlsGap] above the row's top edge instead of at
+  /// screen bottom 0 (v1.6.9). The dragged position itself is
+  /// untouched by a swap: [_miniDrag] is independent of
+  /// [_swapped], so the mini keeps its spot across swaps.
+  double _miniBottomLimit(Size size, EdgeInsets padding) => math.max(
+    padding.top,
+    size.height -
+        _miniHeight -
+        padding.bottom -
+        _controlsHeight -
+        _miniControlsGap,
+  );
+
+  /// Drag limits (v1.6.9, bottom v1.6.13): the mini may go flush
+  /// to either side (x 0 / width - miniWidth) and down to just
+  /// above the call controls — and, when pushed past a side,
+  /// out to the tuck limit (-90% left / +90% right). Top stays
+  /// under the status bar (padding.top).
   Offset _clampMiniPos(Offset pos, Size size, EdgeInsets padding) {
-    final bottomLimit = size.height - padding.bottom - 180 - _miniHeight;
+    final tuckLeft = -_miniWidth * _miniTuckFraction;
+    final tuckRight = size.width - _miniWidth * (1 - _miniTuckFraction);
     return Offset(
-      pos.dx.clamp(_miniMargin, size.width - _miniMargin - _miniWidth),
-      pos.dy.clamp(
-        padding.top + 8,
-        math.max(padding.top + 8, bottomLimit),
-      ),
+      pos.dx.clamp(tuckLeft, tuckRight),
+      pos.dy.clamp(padding.top, _miniBottomLimit(size, padding)),
     );
   }
 
-  /// Nearest of the four corners (same margins) for the snap
-  /// on release — judged by the mini's centre.
+  /// Snap on release (v1.6.9, bottom v1.6.13): past a side edge
+  /// (top-left x < 0 or x > width - miniWidth) → park tucked at
+  /// that edge, same height (vertically clamped); otherwise the
+  /// nearest of the four corners, flush to the screen edges
+  /// (0 side margins, bottom just above the controls). The tuck
+  /// decision uses the top-left corner; the corner choice uses
+  /// the mini's centre.
   Offset _snapMiniPos(Offset pos, Size size, EdgeInsets padding) {
-    final top = padding.top + 8;
-    final bottom = math.max(
-      top,
-      size.height - padding.bottom - 180 - _miniHeight,
-    );
-    final left = _miniMargin;
-    final right = size.width - _miniMargin - _miniWidth;
+    final top = padding.top;
+    final bottom = _miniBottomLimit(size, padding);
+    final y = pos.dy.clamp(top, bottom);
+    final tuckLeft = -_miniWidth * _miniTuckFraction;
+    final tuckRight = size.width - _miniWidth * (1 - _miniTuckFraction);
+    if (pos.dx < 0) return Offset(tuckLeft, y);
+    if (pos.dx > size.width - _miniWidth) return Offset(tuckRight, y);
+    const left = 0.0;
+    final right = size.width - _miniWidth;
     final corners = <Offset>[
       Offset(left, top),
       Offset(right, top),
@@ -1041,6 +1227,74 @@ class _CallScreenState extends State<CallScreen>
       }
     }
     return best;
+  }
+
+  /// True when the mini is parked tucked past a side edge (v1.6.9).
+  bool _isMiniTucked(Offset pos, Size size) =>
+      pos.dx < 0 || pos.dx > size.width - _miniWidth;
+
+  /// Un-tuck (v1.6.9, bottom v1.6.13): back to the nearest
+  /// fully-visible edge position at the same height — left tuck
+  /// → x 0, right tuck → x width - miniWidth. Never a swap.
+  Offset _untuckMiniPos(Offset pos, Size size, EdgeInsets padding) {
+    final top = padding.top;
+    final bottom = _miniBottomLimit(size, padding);
+    return Offset(
+      pos.dx < 0 ? 0.0 : size.width - _miniWidth,
+      pos.dy.clamp(top, bottom),
+    );
+  }
+
+  /// Swap transition (v1.6.13): combined fade + scale, 300 ms
+  /// easeInOut in, 180 ms easeOut out (see [_swapDuration] /
+  /// [_swapReverseDuration]). The old default was a bare
+  /// cross-fade — two opaque full-screen textures blended for
+  /// 250 ms, which reads as a ghost/flash and costs a saveLayer
+  /// per texture. The scale (94% → 100%) turns the cut into a
+  /// small zoom and masks the cover-crop jump between the 3:4
+  /// mini and the full-screen frame (same source, different
+  /// crop — the jump itself is inherent to BoxFit.cover at
+  /// different aspect ratios, the animation is what hides it).
+  /// Used by BOTH switchers so the full view and the mini
+  /// change in the same beat.
+  static Widget _swapTransition(Widget child, Animation<double> animation) {
+    return FadeTransition(
+      opacity: animation,
+      child: ScaleTransition(
+        scale: Tween<double>(begin: 0.94, end: 1.0).animate(animation),
+        child: child,
+      ),
+    );
+  }
+
+  /// "Camera off" tile — the mini's version (v1.1.36) and the
+  /// full-screen version (v1.6.13) share this; [large] is the
+  /// full-screen one.
+  Widget _cameraOffTile({required Key key, required bool large}) {
+    return Container(
+      key: key,
+      color: const Color(0xFF2B2B2B),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.videocam_off_rounded,
+              color: Colors.white,
+              size: large ? 64 : 28,
+            ),
+            SizedBox(height: large ? 12 : 6),
+            Text(
+              'Camera off',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: large ? 16 : 11,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// What the mini shows (v1.6.6): my camera normally — with
@@ -1064,29 +1318,25 @@ class _CallScreenState extends State<CallScreen>
         mirror: true,
       );
     }
-    return Container(
-      key: const ValueKey('mini-local-off'),
-      color: const Color(0xFF2B2B2B),
-      child: const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.videocam_off_rounded,
-              color: Colors.white,
-              size: 28,
-            ),
-            SizedBox(height: 6),
-            Text(
-              'Camera off',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 11,
-              ),
-            ),
-          ],
-        ),
-      ),
+    return _cameraOffTile(key: const ValueKey('mini-local-off'), large: false);
+  }
+
+  /// What the full-screen view shows (v1.6.13): the peer
+  /// normally, my camera once swapped. Swapped + camera off is
+  /// the trap the old code fell into: [CallService.toggleVideo]
+  /// only disables the track, so the local renderer keeps its
+  /// srcObject and the Texture shows the last frame FROZEN —
+  /// full screen, with no sign the camera is off. Show the
+  /// camera-off tile instead, like the mini does unswapped.
+  Widget _fullChild({required bool videoOn}) {
+    if (_swapped && !videoOn) {
+      return _cameraOffTile(key: const ValueKey('full-local-off'), large: true);
+    }
+    return RTCVideoView(
+      key: ValueKey('full-${_swapped ? 'local' : 'remote'}'),
+      _swapped ? _svc.localRenderer : _svc.remoteRenderer,
+      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      mirror: _swapped,
     );
   }
 
@@ -1111,17 +1361,22 @@ class _CallScreenState extends State<CallScreen>
         // Tap the mini to swap (v1.6.6): my camera goes
         // full-screen (mirrored) and the peer drops into the
         // mini. RTCVideoView is a stateless Texture widget, so
-        // swapping the renderer argument is cheap; the
-        // AnimatedSwitcher fade hides the cut.
+        // swapping the renderer argument is cheap; the v1.6.13
+        // fade + scale ([_swapTransition], 300 ms easeInOut)
+        // hides the cut. The full view also listens to isVideoOn
+        // now (v1.6.13): swapped + camera off shows the
+        // camera-off tile instead of a frozen last frame.
         if (video)
           Positioned.fill(
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 250),
-              child: RTCVideoView(
-                key: ValueKey('full-${_swapped ? 'local' : 'remote'}'),
-                _swapped ? _svc.localRenderer : _svc.remoteRenderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                mirror: _swapped,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _svc.isVideoOn,
+              builder: (_, videoOn, _) => AnimatedSwitcher(
+                duration: _swapDuration,
+                reverseDuration: _swapReverseDuration,
+                switchInCurve: Curves.easeInOut,
+                switchOutCurve: Curves.easeOut,
+                transitionBuilder: _swapTransition,
+                child: _fullChild(videoOn: videoOn),
               ),
             ),
           )
@@ -1168,10 +1423,7 @@ class _CallScreenState extends State<CallScreen>
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: [
-                      Color.fromRGBO(0, 0, 0, 0.55),
-                      Colors.transparent,
-                    ],
+                    colors: [Color.fromRGBO(0, 0, 0, 0.55), Colors.transparent],
                   ),
                 ),
               ),
@@ -1219,7 +1471,12 @@ class _CallScreenState extends State<CallScreen>
               ),
             ),
           ),
-        // Name + timer on top.
+        // Name + timer on top, with a back button at the
+        // top-left on video calls (v1.6.12): tapping it shrinks
+        // the call into the PiP window — the call keeps running.
+        // The Row keeps the name + timer centred: back button
+        // (or an equal spacer on audio calls) on the left, the
+        // same-width spacer on the right.
         Positioned(
           top: 0,
           left: 0,
@@ -1231,96 +1488,210 @@ class _CallScreenState extends State<CallScreen>
               child: Column(
                 children: [
                   const SizedBox(height: 8),
-                  if (video)
-                    Text(
-                      name,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (video)
+                        IgnorePointer(
+                          ignoring: !_controlsVisible,
+                          child: _pipBackButton(),
+                        )
+                      else
+                        const SizedBox(width: 44),
+                      Expanded(
+                        child: Column(
+                          children: [
+                            if (video)
+                              Text(
+                                name,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            if (connecting) ...[
+                              const SizedBox(height: 8),
+                              _statusPill('Connecting…'),
+                            ],
+                            ValueListenableBuilder<Duration>(
+                              valueListenable: _svc.elapsed,
+                              builder: (_, d, _) => Text(
+                                _format(d),
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.7),
+                                ),
+                              ),
+                            ),
+                            // Weak-connection pill (v1.6.13, task 2):
+                            // SMALL amber pill under the timer, top
+                            // area, non-blocking — it shows while
+                            // the network is weak (RTT > 400 ms,
+                            // loss > 5%, or inbound video < 80 kbps)
+                            // and clears ~10 s after recovery. It
+                            // lives in the same top bar as the
+                            // timer, so it hides with the controls
+                            // on tap, exactly like the timer does.
+                            ValueListenableBuilder<bool>(
+                              valueListenable: _svc.weakConnection,
+                              builder: (_, weak, _) {
+                                if (!weak) return const SizedBox.shrink();
+                                return Padding(
+                                  padding: const EdgeInsets.only(top: 6),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.amber.withValues(
+                                        alpha: 0.9,
+                                      ),
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: const Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.signal_wifi_bad_rounded,
+                                          color: Colors.black,
+                                          size: 13,
+                                        ),
+                                        SizedBox(width: 4),
+                                        Text(
+                                          'Weak connection',
+                                          style: TextStyle(
+                                            color: Colors.black,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  if (connecting) ...[
-                    const SizedBox(height: 8),
-                    _statusPill('Connecting…'),
-                  ],
-                  ValueListenableBuilder<Duration>(
-                    valueListenable: _svc.elapsed,
-                    builder: (_, d, _) => Text(
-                      _format(d),
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.7),
-                      ),
-                    ),
+                      const SizedBox(width: 44),
+                    ],
                   ),
                 ],
               ),
             ),
           ),
         ),
-        // Local preview, video calls only — DRAGGABLE (v1.6.6).
-        // The finger follows it with no jump on grab (the grab
-        // offset inside the mini is subtracted), it snaps with
-        // an animation to the nearest corner on release, stays
-        // clamped on-screen (safe area + above the bottom
-        // controls), and a TAP swaps it with the full-screen
+        // Local preview, video calls only — DRAGGABLE (v1.6.6,
+        // bounds + tuck v1.6.9, bottom reserve v1.6.13). The
+        // finger follows it with no jump on grab (the grab offset
+        // inside the mini is subtracted), it snaps with an
+        // animation on release — nearest corner, flush to the
+        // edges (sides 0, bottom just above the control row) —
+        // or parks tucked 90% off-screen when pushed past a
+        // side edge. A TAP on a tucked mini brings it back
+        // fully on-screen and never swaps; a tap on a
+        // fully-visible mini swaps it with the full-screen
         // video. A drag never triggers the swap: the gesture
-        // arena separates pan from tap, and onTap is also
-        // guarded by the dragged distance.
+        // arena separates pan from tap, and onTapUp also checks
+        // the finger's measured travel (see below).
+        //
+        // v1.6.13: the drag position lives in [_miniDrag], and
+        // the AnimatedPositioned rebuilds through this
+        // ValueListenableBuilder only — dragging no longer
+        // rebuilds the full video, top bar and controls on every
+        // pointer move. The GestureDetector is passed as the
+        // builder's `child`, so it is not even rebuilt on drag
+        // frames; the drag handlers only write the notifier
+        // (no setState), the swap tap still uses setState.
         if (video)
-          AnimatedPositioned(
-            duration: _miniDragging
-                ? Duration.zero
-                : const Duration(milliseconds: 250),
-            curve: Curves.easeOut,
-            left: _miniPosFor(context).dx,
-            top: _miniPosFor(context).dy,
-            width: _miniWidth,
-            height: _miniHeight,
+          ValueListenableBuilder<_MiniDragState>(
+            valueListenable: _miniDrag,
+            builder: (context, drag, child) {
+              final pos = _miniPosFor(context);
+              return AnimatedPositioned(
+                duration: drag.dragging
+                    ? Duration.zero
+                    : const Duration(milliseconds: 250),
+                curve: Curves.easeOut,
+                left: pos.dx,
+                top: pos.dy,
+                width: _miniWidth,
+                height: _miniHeight,
+                child: child!,
+              );
+            },
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onPanStart: (details) {
                 final pos = _miniPosFor(context);
-                setState(() {
-                  _miniDragging = true;
-                  _miniDragDistance = 0;
-                  _miniGrabOffset = details.globalPosition - pos;
-                });
+                _miniGrabOffset = details.globalPosition - pos;
+                _miniDrag.value = _MiniDragState(pos, true);
               },
               onPanUpdate: (details) {
                 final size = MediaQuery.sizeOf(context);
                 final padding = MediaQuery.paddingOf(context);
-                setState(() {
-                  _miniDragDistance += details.delta.distance;
-                  _miniPos = _clampMiniPos(
+                _miniDrag.value = _MiniDragState(
+                  _clampMiniPos(
                     details.globalPosition - _miniGrabOffset,
                     size,
                     padding,
-                  );
-                });
+                  ),
+                  true,
+                );
               },
               onPanEnd: (_) {
                 final size = MediaQuery.sizeOf(context);
                 final padding = MediaQuery.paddingOf(context);
-                setState(() {
-                  _miniDragging = false;
-                  _miniPos = _snapMiniPos(_miniPosFor(context), size, padding);
-                });
+                _miniDrag.value = _MiniDragState(
+                  _snapMiniPos(_miniPosFor(context), size, padding),
+                  false,
+                );
               },
               onPanCancel: () {
-                if (!_miniDragging) return;
+                if (!_miniDrag.value.dragging) return;
                 final size = MediaQuery.sizeOf(context);
                 final padding = MediaQuery.paddingOf(context);
-                setState(() {
-                  _miniDragging = false;
-                  _miniPos = _snapMiniPos(_miniPosFor(context), size, padding);
-                });
+                _miniDrag.value = _MiniDragState(
+                  _snapMiniPos(_miniPosFor(context), size, padding),
+                  false,
+                );
               },
-              onTap: () {
-                // Tap, not drag: the arena already separates
-                // them; the distance guard covers a slow drag
-                // that never passed the pan slop.
-                if (_miniDragDistance < 12) {
+              onTapDown: (details) {
+                _miniTapDownPos = details.globalPosition;
+              },
+              onTapCancel: () {
+                _miniTapDownPos = null;
+              },
+              onTapUp: (details) {
+                // Tap, not drag (v1.6.13): the arena already
+                // separates a real pan from a tap, but a slow
+                // drag under the pan slop still wins the tap —
+                // so measure the finger's travel between down
+                // and up and only swap when it barely moved.
+                final down = _miniTapDownPos;
+                _miniTapDownPos = null;
+                if (down == null ||
+                    (details.globalPosition - down).distance >=
+                        _miniTapSlop) {
+                  return;
+                }
+                // v1.6.9: a tucked mini un-tucks FIRST — tap
+                // brings it back fully on-screen at the same
+                // height and never swaps. A fully-visible mini
+                // swaps with the full-screen video, as in 1.6.6.
+                // The dragged position is kept across the swap:
+                // [_miniDrag] is independent of [_swapped].
+                final size = MediaQuery.sizeOf(context);
+                final padding = MediaQuery.paddingOf(context);
+                final pos = _miniPosFor(context);
+                if (_isMiniTucked(pos, size)) {
+                  _miniDrag.value = _MiniDragState(
+                    _untuckMiniPos(pos, size, padding),
+                    false,
+                  );
+                } else {
                   setState(() => _swapped = !_swapped);
                 }
               },
@@ -1329,16 +1700,22 @@ class _CallScreenState extends State<CallScreen>
                 child: ValueListenableBuilder<bool>(
                   valueListenable: _svc.isVideoOn,
                   builder: (_, videoOn, _) => AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 250),
+                    duration: _swapDuration,
+                    reverseDuration: _swapReverseDuration,
+                    switchInCurve: Curves.easeInOut,
+                    switchOutCurve: Curves.easeOut,
+                    transitionBuilder: _swapTransition,
                     child: _miniChild(videoOn: videoOn),
                   ),
                 ),
               ),
             ),
           ),
-        // Controls at the bottom (v1.1.36): Mute / Video / Switch
-        // / Audio on row 1, big red End on row 2. Fades out with
-        // the top bar when the video area is tapped.
+        // Controls at the bottom (v1.1.36, one row + flush at
+        // the safe-area bottom v1.6.13): Mute / Video / End /
+        // Switch / Audio in a single row, no gap below it — the
+        // old 24 px bottom pad is gone. Fades out with the top
+        // bar when the video area is tapped.
         Positioned(
           left: 0,
           right: 0,
@@ -1350,7 +1727,7 @@ class _CallScreenState extends State<CallScreen>
               child: IgnorePointer(
                 ignoring: !_controlsVisible,
                 child: Padding(
-                  padding: const EdgeInsets.only(bottom: 24, top: 12),
+                  padding: const EdgeInsets.only(top: 12),
                   child: _buildInCallControls(video: video),
                 ),
               ),

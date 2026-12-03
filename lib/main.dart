@@ -574,15 +574,12 @@ class _LoadingApp extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // Blue 'b' as white on the dark splash (v1.4.5 SVG).
+              // New logo (v1.6.14): white variant of the traced
+              // 'S' mark on the dark splash.
               SvgPicture.asset(
-                'assets/app_logo.svg',
+                'assets/app_logo_white.svg',
                 width: 96,
                 height: 96,
-                colorFilter: const ColorFilter.mode(
-                  Colors.white,
-                  BlendMode.srcIn,
-                ),
               ),
               const SizedBox(height: 28),
               const CircularProgressIndicator(color: Color(0xFF6191F3)),

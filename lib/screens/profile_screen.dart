@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -367,32 +368,69 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// else's account.
   Future<void> _editLocalDisplayName() async {
     final ctrl = TextEditingController(text: _shownName);
-    final result = await showDialog<String?>(
+    // (v1.6.8) Bottom sheet in the New chat sheet's language —
+    // was a centred AlertDialog. Same return contract (trimmed
+    // name, '' = Reset, null = Cancel) and same 32-char limit;
+    // isScrollControlled + viewInsets padding keep the input and
+    // Save visible above the keyboard.
+    final result = await showModalBottomSheet<String?>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Display name'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 32,
-          decoration: _editDecoration(ctx, _username).copyWith(
-            helperText: 'Only on this phone — @$_username stays the same.',
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            20,
+            12,
+            20,
+            24 + MediaQuery.of(ctx).viewInsets.bottom,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _sheetHandle(ctx),
+                const SizedBox(height: 20),
+                _sheetHeader(
+                  ctx,
+                  'Display name',
+                  'Only on this phone — @$_username stays the same.',
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  maxLength: 32,
+                  decoration: _editDecoration(ctx, _username),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, ''),
+                      child: const Text('Reset'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('Cancel'),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () =>
+                            Navigator.pop(ctx, ctrl.text.trim()),
+                        child: const Text('Save'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, ''),
-            child: const Text('Reset'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
     ctrl.dispose();
@@ -406,6 +444,146 @@ class _ProfileScreenState extends State<ProfileScreen> {
       await prefs.setString(key, result);
       setState(() => _localDisplayName = result);
     }
+  }
+
+  /// Bottom-sheet scaffolding in the New chat sheet's visual
+  /// language (v1.6.8): rounded top (28), drag handle, big cards
+  /// with a blue-tinted icon square, title + subtitle, chevron —
+  /// the same tile as home_screen _newSheetTile / stories
+  /// _addSheetTile, so every sheet in the app matches.
+  Widget _sheetHandle(BuildContext ctx) => Center(
+        child: Container(
+          width: 40,
+          height: 4,
+          decoration: BoxDecoration(
+            color: Theme.of(ctx).colorScheme.outlineVariant,
+            borderRadius: BorderRadius.circular(2),
+          ),
+        ),
+      );
+
+  Widget _sheetHeader(BuildContext ctx, String title, String subtitle) {
+    final scheme = Theme.of(ctx).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: TextStyle(
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+            color: scheme.onSurface,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          subtitle,
+          style: TextStyle(
+            fontSize: 14,
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// One big tile — the New chat sheet tile, plus a selected
+  /// state: filled card + blue check instead of the chevron, so
+  /// the current choice is unmistakable at a glance.
+  Widget _sheetTile(
+    BuildContext ctx, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+    bool selected = false,
+  }) {
+    final scheme = Theme.of(ctx).colorScheme;
+    final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
+    return PressScale(
+      child: Material(
+        color:
+            selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(ctx, 0.04),
+              vertical: Responsive.hPct(ctx, 0.018),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: tileSize,
+                  height: tileSize,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: math.min(Responsive.wPct(ctx, 0.067), 26.0),
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.035)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.045),
+                            17.0,
+                          ),
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.036),
+                            14.0,
+                          ),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (selected)
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: scheme.primary,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.check_rounded,
+                      size: 18,
+                      color: scheme.onPrimary,
+                    ),
+                  )
+                else
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                    color: scheme.onSurfaceVariant,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   /// Disappearing messages for this person's chat: presets +
@@ -423,22 +601,80 @@ class _ProfileScreenState extends State<ProfileScreen> {
       '1 day': 86400,
       '7 days': 7 * 86400,
     };
-    final picked = await showDialog<int>(
+    // (v1.6.8) Bottom sheet in the New chat sheet's language —
+    // was a centred SimpleDialog with plain rows. Same return
+    // contract (seconds, -1 = custom, null = dismissed).
+    final isCustom =
+        _disappearingSecs > 0 && !options.containsValue(_disappearingSecs);
+    final picked = await showModalBottomSheet<int>(
       context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('Delete message'),
-        children: [
-          ...options.entries.map(
-            (e) => SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, e.value),
-              child: Text(e.key),
-            ),
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _sheetHandle(ctx),
+              const SizedBox(height: 20),
+              _sheetHeader(
+                ctx,
+                'Delete message',
+                'Messages delete themselves after this long.',
+              ),
+              const SizedBox(height: 16),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      ...options.entries.map((e) {
+                        final i = options.keys.toList().indexOf(e.key);
+                        final label = e.key;
+                        return SlideFadeIn(
+                          delay: Duration(
+                            milliseconds: 40 + (i.clamp(0, 8) * 30),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: _sheetTile(
+                              ctx,
+                              icon: e.value == 0
+                                  ? Icons.timer_off_rounded
+                                  : Icons.timer_rounded,
+                              title: label,
+                              subtitle: e.value == 0
+                                  ? 'Messages stay until you delete them'
+                                  : 'Deletes $label after sending',
+                              selected: _disappearingSecs == e.value,
+                              onTap: () => Navigator.pop(ctx, e.value),
+                            ),
+                          ),
+                        );
+                      }),
+                      SlideFadeIn(
+                        delay: const Duration(milliseconds: 310),
+                        child: _sheetTile(
+                          ctx,
+                          icon: Icons.more_time_rounded,
+                          title: 'Custom time…',
+                          subtitle: isCustom
+                              ? 'Current: $_disappearingLabel'
+                              : 'Pick any duration',
+                          selected: isCustom,
+                          onTap: () => Navigator.pop(ctx, -1),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(ctx, -1),
-            child: const Text('Custom time…'),
-          ),
-        ],
+        ),
       ),
     );
     if (picked == null) return;
@@ -469,73 +705,107 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   /// Custom duration: any number + Seconds / Minutes / Hours / Days.
+  /// (v1.6.8) Bottom sheet in the New chat sheet's language — was
+  /// a centred AlertDialog. Same return contract (seconds, null =
+  /// cancelled/invalid), same units, same quick chips.
   Future<int?> _pickCustomDuration() async {
     final ctrl = TextEditingController();
     var unit = 'Minutes';
     const units = ['Seconds', 'Minutes', 'Hours', 'Days'];
-    final result = await showDialog<int>(
+    final result = await showModalBottomSheet<int>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Custom time'),
-        content: StatefulBuilder(
-          builder: (ctx, setDialogState) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: ctrl,
-                autofocus: true,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(hintText: 'e.g. 10'),
-              ),
-              const SizedBox(height: 12),
-              DropdownButton<String>(
-                value: unit,
-                isExpanded: true,
-                items: units
-                    .map((u) => DropdownMenuItem(value: u, child: Text(u)))
-                    .toList(),
-                onChanged: (v) => setDialogState(() => unit = v ?? 'Minutes'),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            20,
+            12,
+            20,
+            24 + MediaQuery.of(ctx).viewInsets.bottom,
+          ),
+          child: SingleChildScrollView(
+            child: StatefulBuilder(
+              builder: (ctx, setDialogState) => Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _quickChip(ctx, '1 second', 1),
-                  _quickChip(ctx, '1 minute', 60),
-                  _quickChip(ctx, '10 minutes', 600),
-                  _quickChip(ctx, '5 hours', 5 * 3600),
-                  _quickChip(ctx, '10 hours', 10 * 3600),
-                  _quickChip(ctx, '24 hours', 86400),
-                  _quickChip(ctx, '15 days', 15 * 86400),
-                  _quickChip(ctx, '30 days', 30 * 86400),
+                  _sheetHandle(ctx),
+                  const SizedBox(height: 20),
+                  _sheetHeader(
+                    ctx,
+                    'Custom time',
+                    'Pick any duration — messages delete after this long.',
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: ctrl,
+                    autofocus: true,
+                    keyboardType: TextInputType.number,
+                    decoration: _editDecoration(ctx, 'e.g. 10'),
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButton<String>(
+                    value: unit,
+                    isExpanded: true,
+                    items: units
+                        .map(
+                          (u) => DropdownMenuItem(value: u, child: Text(u)),
+                        )
+                        .toList(),
+                    onChanged: (v) =>
+                        setDialogState(() => unit = v ?? 'Minutes'),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      _quickChip(ctx, '1 second', 1),
+                      _quickChip(ctx, '1 minute', 60),
+                      _quickChip(ctx, '10 minutes', 600),
+                      _quickChip(ctx, '5 hours', 5 * 3600),
+                      _quickChip(ctx, '10 hours', 10 * 3600),
+                      _quickChip(ctx, '24 hours', 86400),
+                      _quickChip(ctx, '15 days', 15 * 86400),
+                      _quickChip(ctx, '30 days', 30 * 86400),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('Cancel'),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: () {
+                            final n = int.tryParse(ctrl.text.trim());
+                            if (n == null || n <= 0) {
+                              Navigator.pop(ctx);
+                              return;
+                            }
+                            final mult = switch (unit) {
+                              'Seconds' => 1,
+                              'Hours' => 3600,
+                              'Days' => 86400,
+                              _ => 60,
+                            };
+                            Navigator.pop(ctx, n * mult);
+                          },
+                          child: const Text('Set'),
+                        ),
+                      ),
+                    ],
+                  ),
                 ],
               ),
-            ],
+            ),
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final n = int.tryParse(ctrl.text.trim());
-              if (n == null || n <= 0) {
-                Navigator.pop(ctx);
-                return;
-              }
-              final mult = switch (unit) {
-                'Seconds' => 1,
-                'Hours' => 3600,
-                'Days' => 86400,
-                _ => 60,
-              };
-              Navigator.pop(ctx, n * mult);
-            },
-            child: const Text('Set'),
-          ),
-        ],
       ),
     );
     ctrl.dispose();

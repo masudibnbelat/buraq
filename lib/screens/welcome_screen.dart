@@ -28,10 +28,14 @@ class WelcomeScreen extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              // Blue 'b' logo (v1.4.5): traced SVG of the launcher
-              // icon, transparent — no background, no oval crop.
+              // New logo (v1.6.14): traced SVG of the user's
+              // black 'S' mark, transparent — no background, no
+              // oval crop. Black on light theme, white variant
+              // on dark theme so it never vanishes.
               SvgPicture.asset(
-                'assets/app_logo.svg',
+                Theme.of(context).brightness == Brightness.dark
+                    ? 'assets/app_logo_white.svg'
+                    : 'assets/app_logo.svg',
                 width: logoSize,
                 height: logoSize,
               ),

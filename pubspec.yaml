@@ -1,7 +1,7 @@
 name: buraq
 description: "Buraq — free, fast, lightweight messaging app (live Axum API on Render). Android + Web. App display name and package are placeholders: finalise the name/package in Phase 0 before release."
 publish_to: 'none'
-version: 1.6.1+103
+version: 1.6.14+109
 
 environment:
   sdk: ^3.10.0
@@ -50,6 +50,7 @@ dependencies:
   mobile_scanner: ^7.1.0
   open_filex: ^5.0.0
   url_launcher: ^6.3.3
+  wakelock_plus: ^1.8.2
 
 dev_dependencies:
   flutter_test:
@@ -66,3 +67,6 @@ flutter:
     # picker showed nothing and sent stickers rendered blank.
     # Subdirectories must be listed explicitly.
     - assets/stickers/default/
+    # v1.6.9: the Signal-style tick SVGs live in their own
+    # subdirectory too — same rule as the stickers above.
+    - assets/ticks/
