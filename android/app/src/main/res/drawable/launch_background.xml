@@ -1,16 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v1.1.12 FIX: v1.1.11 put the raw colour hex directly as the
-     item drawable — AAPT rejects a colour where a drawable
-     reference is expected. A colour must go inside a shape solid
-     element. Dark #1B1B1B background + centred launcher icon
-     (black circle, white 'b'). -->
+<!-- v1.6.24: the white tile is GONE. The old file centred the
+     launcher icon here — the launcher icon has its white
+     background baked in, so the launch screen showed the black
+     mark on a big white rounded tile. Now the bare mark vector
+     (@drawable/ic_splash_logo) sits directly on the splash
+     background. Both colours are @color resources with night
+     variants (values/ + values-night/colors.xml): light = black
+     mark on white, dark = white mark on #1B1B1B — so this single
+     file serves both themes. (v1.1.12 note kept: a colour must go
+     inside a shape solid element, never directly as an item
+     drawable.) -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item>
         <shape android:shape="rectangle">
-            <solid android:color="#1B1B1B" />
+            <solid android:color="@color/splash_background" />
         </shape>
     </item>
     <item
-        android:drawable="@mipmap/ic_launcher"
+        android:drawable="@drawable/ic_splash_logo"
         android:gravity="center" />
 </layer-list>

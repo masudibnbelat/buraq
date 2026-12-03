@@ -247,12 +247,23 @@ Future<void> main() async {
     // Firebase absent (no google-services.json / no Play services):
     // the app still works — socket + local notifications as before.
   }
-  runApp(const _LoadingApp());
+  // v1.6.24: the saved theme loads BEFORE the loading screen, so
+  // the splash follows it — dark = dark bg + white logo, light =
+  // white bg + black logo. Same store ThemeController.load() uses
+  // (prefs key theme_mode_v1); system mode resolves from the
+  // platform brightness. _LoadingApp itself still reads nothing —
+  // it just gets a plain bool.
   final themeController = ThemeController();
+  await themeController.load();
+  final loadingIsDark =
+      themeController.themeMode == ThemeMode.dark ||
+      (themeController.themeMode == ThemeMode.system &&
+          WidgetsBinding.instance.platformDispatcher.platformBrightness ==
+              Brightness.dark);
+  runApp(_LoadingApp(isDark: loadingIsDark));
   await Future.wait([
     AuthService.instance.init(),
     AppLockService.instance.init(),
-    themeController.load(),
   ]);
   // v1.1.26 — connect + listen for calls/messages AT APP START,
   // not when Home mounts: Home is not mounted while the app-lock
@@ -566,13 +577,17 @@ Future<ChatItem?> _chatForNotification(String chatId) async {
   );
 }
 
-/// The very first frame: dark and branded, not a white void. No init
-/// has run yet, so this must not read AuthService, the theme
-/// controller, or prefs. The real app icon in a circle (same
-/// launcher icon as the welcome page) + the app's dark-theme blue
-/// spinner.
+/// The very first frame: branded, not a white void. v1.6.24: it
+/// follows the SAVED theme — dark = dark bg + white logo (as
+/// before), light = white bg + black logo. The theme is resolved
+/// in main() before runApp and passed in as a plain bool, so this
+/// widget still reads no AuthService, theme controller, or prefs.
+/// The logo fades + scales in gently (500ms ease-out); the
+/// spinner stays below it. No tile anywhere — just the bare mark.
 class _LoadingApp extends StatelessWidget {
-  const _LoadingApp();
+  const _LoadingApp({required this.isDark});
+
+  final bool isDark;
 
   @override
   Widget build(BuildContext context) {
@@ -580,20 +595,31 @@ class _LoadingApp extends StatelessWidget {
       title: 'buraq',
       debugShowCheckedModeBanner: false,
       home: Scaffold(
-        backgroundColor: AppColors.pageDark,
+        backgroundColor: isDark ? AppColors.pageDark : Colors.white,
         body: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // New logo (v1.6.14): white variant of the traced
-              // 'S' mark on the dark splash.
-              SvgPicture.asset(
-                'assets/app_logo_white.svg',
-                width: 96,
-                height: 96,
+              // v1.6.24: bare theme-aware mark (black SVG in light,
+              // white SVG in dark) with a fade + gentle scale-in.
+              TweenAnimationBuilder<double>(
+                tween: Tween<double>(begin: 0, end: 1),
+                duration: const Duration(milliseconds: 500),
+                curve: Curves.easeOutCubic,
+                builder: (context, t, child) => Opacity(
+                  opacity: t,
+                  child: Transform.scale(scale: 0.92 + 0.08 * t, child: child),
+                ),
+                child: SvgPicture.asset(
+                  isDark ? 'assets/app_logo_white.svg' : 'assets/app_logo.svg',
+                  width: 96,
+                  height: 96,
+                ),
               ),
               const SizedBox(height: 28),
-              const CircularProgressIndicator(color: AppColors.appBlueDark),
+              CircularProgressIndicator(
+                color: isDark ? AppColors.appBlueDark : AppColors.appBlue,
+              ),
             ],
           ),
         ),

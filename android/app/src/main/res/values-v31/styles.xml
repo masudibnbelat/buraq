@@ -1,15 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- v1.1.11 (Android 12+): without this file the system splash
      screen used the Light theme's white background — a white flash
-     before the Flutter loading screen on Android 12+. Same dark
-     #1B1B1B as launch_background, with the launcher icon as the
-     animated icon. LaunchTheme/NormalTheme mirror values/styles.xml. -->
+     before the Flutter loading screen on Android 12+. LaunchTheme/
+     NormalTheme mirror values/styles.xml.
+     v1.6.24: the animated icon is now the BARE mark vector
+     (@drawable/ic_splash_logo) instead of @mipmap/ic_launcher —
+     the launcher icon's baked-in white background was the white
+     tile on the launch screen. windowSplashScreenIconBackgroundColor
+     equals the splash background, so the system draws NO circle
+     behind the mark. All three items are @color/@drawable
+     references: the colours resolve white/black via values/ vs
+     values-night/colors.xml, so no values-night-v31/styles.xml
+     copy is needed — this one file serves both themes. -->
 <resources>
     <style name="LaunchTheme" parent="@android:style/Theme.Light.NoTitleBar">
         <item name="android:windowBackground">@drawable/launch_background</item>
-        <item name="android:windowSplashScreenBackground">#1B1B1B</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">#1B1B1B</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/splash_background</item>
     </style>
     <style name="NormalTheme" parent="@android:style/Theme.Light.NoTitleBar">
         <item name="android:windowBackground">?android:colorBackground</item>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.6.24: splash colours — LIGHT theme. The mark is black on a
+     white splash, matching the light theme's page surface
+     (Colors.white). values-night/colors.xml carries the dark pair. -->
+<resources>
+    <color name="splash_logo">#000000</color>
+    <color name="splash_background">#FFFFFF</color>
+</resources>

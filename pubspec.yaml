@@ -1,7 +1,7 @@
 name: buraq
 description: "Buraq — free, fast, lightweight messaging app (live Axum API on Render). Android + Web. App display name and package are placeholders: finalise the name/package in Phase 0 before release."
 publish_to: 'none'
-version: 1.6.5+119
+version: 1.6.6+101
 
 environment:
   sdk: ^3.10.0

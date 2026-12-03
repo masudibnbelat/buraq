@@ -4332,7 +4332,13 @@ class _ChatScreenState extends State<ChatScreen>
                           GestureDetector(
                             onLongPress: _hasText ? _pickSchedule : null,
                             child: Material(
-                              color: Theme.of(context).colorScheme.primary,
+                              // v1.6.6: the + / send circle is the
+                              // sent-bubble blue (AppColors.ownBubble,
+                              // #2D36EF via the variable) — the same
+                              // blue as my own messages. Was
+                              // colorScheme.primary (#0073E7). White
+                              // icon on it is unchanged.
+                              color: AppColors.ownBubble,
                               shape: const CircleBorder(),
                               clipBehavior: Clip.antiAlias,
                               child: InkWell(
@@ -5431,7 +5437,33 @@ class _ChatScreenState extends State<ChatScreen>
                               )
                             : null,
                       ),
-                      child: Column(
+                      // v1.6.6: IntrinsicWidth — the bubble must hug
+                      // its content. The footer Align below (and the
+                      // expanded-timestamp Align) has no widthFactor,
+                      // so it expands to the Column's full available
+                      // width (bubbleMaxWidth) and the Column sized
+                      // itself to it — every bubble came out full
+                      // width, and an own sticker sat at the left of
+                      // its own wide transparent container instead
+                      // of the right edge. That is why the 1.6.21
+                      // footer fix (min-size Row inside the same
+                      // Align) never narrowed anything: the Row was
+                      // min-size but its Align wrapper still
+                      // expanded. IntrinsicWidth gives the Column a
+                      // TIGHT width = its widest child's intrinsic
+                      // width (capped by the Container's % maxWidth
+                      // above), so the Aligns now expand only to the
+                      // content width and the footer sits bottom-
+                      // right without deciding the width. No new size
+                      // is introduced here: the max stays the % cap
+                      // (Responsive.bubbleMaxWidth, 78% of screen),
+                      // short messages just shrink to their content.
+                      // Voice keeps its max-size footer (waveform
+                      // wide by design); media keeps its fixed %
+                      // sizes. Big-emoji positioning (1.4.33,
+                      // crossAxisAlignment end/start) is untouched.
+                      child: IntrinsicWidth(
+                        child: Column(
                         // Big emoji (v1.4.33): the column follows the
                         // message side — end for mine, start for
                         // received. It used to be start for both, so
@@ -5913,6 +5945,7 @@ class _ChatScreenState extends State<ChatScreen>
                               ),
                             ),
                         ],
+                      ),
                       ),
                     ),
                   ),

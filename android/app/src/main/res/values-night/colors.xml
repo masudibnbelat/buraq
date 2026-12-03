@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.6.24: splash colours — DARK theme. The mark is white on the
+     dark splash #1B1B1B, matching AppColors.pageDark. -->
+<resources>
+    <color name="splash_logo">#FFFFFF</color>
+    <color name="splash_background">#1B1B1B</color>
+</resources>
