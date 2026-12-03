@@ -26,6 +26,7 @@ import '../services/local_db.dart';
 import '../services/media_compress.dart';
 import '../services/media_convert.dart';
 import '../services/media_downloader.dart';
+import '../services/notification_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
 import '../models/models.dart';
@@ -299,6 +300,11 @@ class _ChatScreenState extends State<ChatScreen>
     // This chat is open on screen — Home uses this to decide
     // whether an incoming message needs a notification.
     ChatService.currentOpenChatId = widget.chat.id;
+    // v1.6.6 (Task 6): opening the chat = seen — drop this chat's
+    // notification from the shade at once, whether the chat was
+    // opened from the notification tap or from Home. Per-chat id,
+    // so other chats' notifications are untouched.
+    unawaited(NotificationService.instance.cancelMessage(widget.chat.id));
     // Chat accent REMOVED (v1.1.35): every chat uses the default
     // Buraq blue. A custom accent saved by an older build is
     // deleted here so it can never come back.
@@ -816,6 +822,11 @@ class _ChatScreenState extends State<ChatScreen>
       // _scrollToBottomOnEntry. The old plain _scrollToBottom()
       // here could return early and leave only the jump pill.
       _scrollToBottomOnEntry();
+      // v1.6.6 (Bug A): this history was just read — send its
+      // read receipts now. (No-op until _connectLive runs; the
+      // _connectLive tail calls this again, and _readSentFor
+      // dedups whichever runs second.)
+      _resyncReadReceipts();
       // Retry pending media downloads (v1.1.35, offline-first): a
       // message that arrived while this chat was closed — or while
       // the phone was offline — may still be waiting for its file.
@@ -863,6 +874,9 @@ class _ChatScreenState extends State<ChatScreen>
       _messages = [...older, ..._messages];
       _loadingEarlier = false;
     });
+    // v1.6.6 (Bug A): these older messages are on screen now, so
+    // they were just read too — their receipts go out as well.
+    _resyncReadReceipts();
   }
 
   /// Apply a delivery status to the message with this id (or
@@ -916,6 +930,42 @@ class _ChatScreenState extends State<ChatScreen>
       return;
     }
     _live?.sendRead(m.id, senderUsername);
+  }
+
+  /// Re-send read receipts for every incoming message currently on
+  /// screen (v1.6.6, Bug A + reconnect re-sync). Opening the chat
+  /// means these were seen — but the old code only ever sent a
+  /// read for messages that arrived LIVE while the chat was open,
+  /// so a message that arrived while the chat was CLOSED (saved by
+  /// Home, notification shown) never got a read receipt at all,
+  /// and the sender's ticks stayed grey forever no matter how
+  /// long the receiver stared at the chat. Called after the
+  /// history loads, after older pages load, after a store refresh,
+  /// and on every socket reconnect (with [force], which re-sends
+  /// even ids this session already sent — a receipt handed to a
+  /// half-open socket can vanish without a trace). Without [force]
+  /// ids already sent this session are skipped, so the two call
+  /// sites that can race on open (load finishing before/after the
+  /// socket connects) never double-send. Groups are capped at the
+  /// newest 20 incoming messages — a group-read is one signal per
+  /// member per message, and an uncapped burst would spam every
+  /// member on every open.
+  void _resyncReadReceipts({bool force = false}) {
+    if (_isNote || _live == null) return;
+    var sent = 0;
+    for (var i = _messages.length - 1; i >= 0; i--) {
+      final m = _messages[i];
+      if (m.isMine || m.kind == MessageKind.system) continue;
+      if (_isGroup && sent >= 20) break;
+      if (!force && _readSentFor.contains(m.id)) continue;
+      _readSentFor.add(m.id);
+      sent++;
+      if (_isGroup) {
+        _sendGroupRead(m);
+      } else {
+        _live!.sendRead(m.id, widget.chat.username);
+      }
+    }
   }
 
   Future<void> _persist() => ChatStore.instance.save(widget.chat.id, _messages);
@@ -1166,8 +1216,25 @@ class _ChatScreenState extends State<ChatScreen>
       }
     });
     live.connected.addListener(() {
-      if (mounted) setState(() => _liveConnected = live.isConnected);
+      if (!mounted) return;
+      final nowConnected = live.isConnected;
+      final reconnected = nowConnected && !_liveConnected;
+      setState(() => _liveConnected = nowConnected);
+      // v1.6.6 (re-sync on reconnect): the socket just came back
+      // — re-send read receipts for everything on screen (a
+      // receipt handed to a dying socket can vanish without a
+      // trace, and the service queue only covers failures it
+      // saw), and pull any ticks that landed in the store while
+      // the socket was down.
+      if (reconnected) {
+        _resyncReadReceipts(force: true);
+        unawaited(_refreshFromStore());
+      }
     });
+    // v1.6.6 (Bug A): the history may already be loaded (see
+    // _loadPersisted) — its incoming messages were seen on open,
+    // so their read receipts go out now.
+    _resyncReadReceipts();
   }
 
   ChatMessage _messageFromLive(LiveMessage msg) =>
@@ -1372,6 +1439,9 @@ class _ChatScreenState extends State<ChatScreen>
     for (final m in added) {
       _scheduleDisappearing(m);
     }
+    // v1.6.6 (Bug A): messages that landed while this chat was
+    // backgrounded are on screen now — mark them read.
+    _resyncReadReceipts();
     if (added.isNotEmpty) _scrollToBottom();
   }
 
@@ -3520,6 +3590,10 @@ class _ChatScreenState extends State<ChatScreen>
   Widget build(BuildContext context) {
     final scheme = chatScheme(context);
     final bubbleMine = scheme.primary;
+    // v1.6.6: the seen marker is computed ONCE here (see
+    // _lastReadMessageId) and handed to each bubble — never
+    // re-scanned per bubble.
+    final lastReadId = _lastReadMessageId();
     final width = Responsive.widthOf(context);
     final narrow = width < 400;
     final narrowInput = width < 380;
@@ -3910,7 +3984,12 @@ class _ChatScreenState extends State<ChatScreen>
                                   _messages[mi].id,
                                   () => GlobalKey(),
                                 ),
-                                child: _bubble(_messages[mi], bubbleMine),
+                                child: _bubble(
+                                  _messages[mi],
+                                  bubbleMine,
+                                  isLastRead:
+                                      _messages[mi].id == lastReadId,
+                                ),
                               );
                             },
                           ),
@@ -4877,7 +4956,7 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
-  Widget _bubble(ChatMessage m, Color bubbleMine) {
+  Widget _bubble(ChatMessage m, Color bubbleMine, {bool isLastRead = false}) {
     if (m.kind == MessageKind.system) {
       // Missed calls render RED (v1.1.24) — red text + missed-call
       // icon + red-tinted chip — so they stand out from neutral
@@ -5439,7 +5518,7 @@ class _ChatScreenState extends State<ChatScreen>
                                 ),
                                 if (m.isMine) ...[
                                   const SizedBox(width: 4),
-                                  _tickIcon(m, fg),
+                                  _tickIcon(m),
                                 ],
                               ],
                             )
@@ -5494,7 +5573,7 @@ class _ChatScreenState extends State<ChatScreen>
                                     ),
                                     if (m.isMine) ...[
                                       const SizedBox(width: 4),
-                                      _tickIcon(m, fg),
+                                      _tickIcon(m),
                                     ],
                                   ],
                                 ),
@@ -5518,7 +5597,7 @@ class _ChatScreenState extends State<ChatScreen>
                                   ),
                                 if (m.isMine) ...[
                                   const SizedBox(width: 4),
-                                  _tickIcon(m, fg),
+                                  _tickIcon(m),
                                 ],
                               ],
                             ),
@@ -5572,7 +5651,7 @@ class _ChatScreenState extends State<ChatScreen>
         // (right: 6 so it sits just inside the bubble's edge, no
         // bottom gap so it never floats alone near the composer).
         // It moves to the newest read message as they read more.
-        if (_isLastReadMessage(m))
+        if (isLastRead)
           Padding(
             padding: const EdgeInsets.only(top: 2, right: 6),
             child: _readAvatars(m),
@@ -5628,52 +5707,73 @@ class _ChatScreenState extends State<ChatScreen>
         '${TimeFormat.clockLabel(t)}';
   }
 
-  /// The tick for one of my messages (v1.4.43, WhatsApp-style).
-  /// Driven ONLY by [MessageStatus] — the server ack / delivered /
-  /// read frames. Sent = one thin tick, delivered = two thin ticks,
-  /// read = two SOLID (filled) ticks in full white. The "filled" is
-  /// drawn, not faked with opacity: the read checks are painted with
-  /// a thick round stroke so they read as solid. WhatsApp blue would
-  /// vanish on Buraq's blue bubble, so white is the filled colour
-  /// here (5.8:1 on the light bubble, vs ~1.5:1 for blue).
-  Widget _tickIcon(ChatMessage m, Color fg) {
+  /// The tick for one of my messages (v1.6.6 redesign, WhatsApp-style).
+  /// The three states are unmistakable at a glance — different COUNT,
+  /// different WEIGHT and different COLOUR:
+  ///   sent      = 1 thin GREY tick,
+  ///   delivered = 2 thin GREY ticks,
+  ///   read      = 2 FILLED ticks in pale sky-blue, slightly larger.
+  /// Blue is the seen colour, but the app blue #0073E7 painted ON the
+  /// blue own-bubble is ~1.5:1 and invisible (v1.4.43 measured it),
+  /// so the seen ticks use a pale sky-blue fill (#BFE0FF) that still
+  /// reads as blue against the bubble in both themes. Grey is a fixed
+  /// white 55% — never the bubble foreground — so sent and delivered
+  /// look the same in light and dark mode. Driven ONLY by
+  /// [MessageStatus] — server ack / delivered / read frames. Never a
+  /// timer, never a guess.
+  Widget _tickIcon(ChatMessage m) {
+    // White 55% reads as grey on the blue bubble.
+    const greyTick = Color(0x8CFFFFFF);
     switch (m.status) {
       case MessageStatus.pending:
-        return Icon(
+        return const Icon(
           Icons.schedule_rounded,
           size: 14,
-          color: fg.withOpacity(0.7),
+          color: greyTick,
         );
       case MessageStatus.sent:
-        return _CheckTicks(count: 1, filled: false, color: fg.withOpacity(0.7));
+        return const _CheckTicks(
+          count: 1,
+          filled: false,
+          color: greyTick,
+        );
       case MessageStatus.delivered:
-        return _CheckTicks(count: 2, filled: false, color: fg.withOpacity(0.7));
+        return const _CheckTicks(
+          count: 2,
+          filled: false,
+          color: greyTick,
+        );
       case MessageStatus.read:
-        return const _CheckTicks(count: 2, filled: true, color: Colors.white);
+        return const _CheckTicks(
+          count: 2,
+          filled: true,
+          // Pale sky-blue: the seen colour that stays visible on the
+          // blue bubble (see the note above — full #0073E7 vanishes).
+          color: Color(0xFFBFE0FF),
+          size: 16,
+        );
     }
   }
 
-  /// v1.4.43: is [m] the newest message the peer has read? The
-  /// seen DP belongs ONLY here (Messenger-style). A newer own
-  /// message that is still unread does NOT move the marker — the
-  /// DP stays under the newest READ one until they read further.
-  bool _isLastReadMessage(ChatMessage m) {
-    if (!m.isMine || m.kind == MessageKind.system) return false;
-    if (_isGroup) {
-      if (m.readBy.isEmpty) return false;
-    } else if (m.status != MessageStatus.read) {
-      return false;
-    }
+  /// Id of the newest own message the peer has read (v1.6.6).
+  /// Computed ONCE per build — the old `_isLastReadMessage(m)`
+  /// scanned the whole list for EVERY bubble (O(n) per bubble), so
+  /// a long chat rebuilt the seen marker in quadratic time. The
+  /// seen DP belongs ONLY under this message (Messenger-style): a
+  /// newer own message that is still unread does NOT move the
+  /// marker — the DP stays under the newest READ one until the peer
+  /// reads further. Null when nothing has been read yet.
+  String? _lastReadMessageId() {
     for (var i = _messages.length - 1; i >= 0; i--) {
-      final other = _messages[i];
-      if (!other.isMine || other.kind == MessageKind.system) continue;
+      final m = _messages[i];
+      if (!m.isMine || m.kind == MessageKind.system) continue;
       if (_isGroup) {
-        if (other.readBy.isNotEmpty) return other.id == m.id;
-      } else if (other.status == MessageStatus.read) {
-        return other.id == m.id;
+        if (m.readBy.isNotEmpty) return m.id;
+      } else if (m.status == MessageStatus.read) {
+        return m.id;
       }
     }
-    return false;
+    return null;
   }
 
   /// Small profile pic(s) of the reader(s) under the last read
@@ -5713,25 +5813,32 @@ class _ChatScreenState extends State<ChatScreen>
   }
 }
 
-/// WhatsApp-style ticks, drawn (v1.4.43): Material has no "filled"
-/// done_all, so the read state's solid checks are painted — one
-/// check per [count], the second shifted right like WhatsApp's
-/// overlapping pair. Thin stroke = sent/delivered, thick round
-/// stroke = filled/read.
+/// WhatsApp-style ticks, drawn (v1.4.43, resized v1.6.6): Material
+/// has no "filled" done_all, so the read state's solid checks are
+/// painted — one check per [count], the second shifted right like
+/// WhatsApp's overlapping pair. Thin stroke = sent/delivered, thick
+/// round stroke = filled/read. The check path is drawn on a 12px
+/// grid and scaled to [size], so the read ticks can be bigger
+/// without a second path.
 class _CheckTicks extends StatelessWidget {
   const _CheckTicks({
     required this.count,
     required this.filled,
     required this.color,
+    this.size = 12,
   });
   final int count;
   final bool filled;
   final Color color;
 
+  /// Tick height in logical pixels (12 = the old size; the read
+  /// state passes 16 so it is visibly bigger at a glance).
+  final double size;
+
   @override
   Widget build(BuildContext context) {
     return CustomPaint(
-      size: Size(count == 1 ? 10 : 15, 12),
+      size: Size(count == 1 ? size * 10 / 12 : size * 15 / 12, size),
       painter: _CheckTicksPainter(count: count, filled: filled, color: color),
     );
   }
@@ -5749,19 +5856,20 @@ class _CheckTicksPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final s = size.height / 12.0;
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = filled ? 2.6 : 1.5
+      ..strokeWidth = (filled ? 3.0 : 1.5) * s
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
     for (var i = 0; i < count; i++) {
-      final dx = i * 5.0;
+      final dx = i * 5.0 * s;
       canvas.drawPath(
         Path()
-          ..moveTo(dx + 0.5, 6.5)
-          ..lineTo(dx + 3.5, 9.5)
-          ..lineTo(dx + 9.0, 2.0),
+          ..moveTo(dx + 0.5 * s, 6.5 * s)
+          ..lineTo(dx + 3.5 * s, 9.5 * s)
+          ..lineTo(dx + 9.0 * s, 2.0 * s),
         paint,
       );
     }

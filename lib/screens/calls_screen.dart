@@ -58,14 +58,47 @@ class _CallScreenState extends State<CallScreen>
   /// "Camera switched" chip in the middle of the video.
   bool _cameraFlash = false;
 
-  /// Status-bar style (v1.6.3, bug 2): the call screen is dark
-  /// (#1B1B1B / camera video) but the status-bar icons followed
-  /// the light app theme (dark icons) — invisible on black,
-  /// unreadable over bright video. White icons for the whole
-  /// call; [_restoreDark] remembers the theme so dispose can
-  /// give the icons back (light theme → dark icons, dark theme
-  /// → light icons).
-  bool _statusBarStyleApplied = false;
+  /// Draggable mini self-view + tap-to-swap (v1.6.6).
+  /// [_swapped] puts my camera full-screen and the peer in the
+  /// mini. [_miniPos] is the mini's top-left corner (null =
+  /// default top-right); [_miniDragging] kills the snap
+  /// animation while the finger is down so the view follows it
+  /// exactly, with no jump on grab ([_miniGrabOffset] is the
+  /// finger's offset inside the mini when the drag started).
+  /// [_miniDragDistance] tells a tap apart from a drag.
+  bool _swapped = false;
+  Offset? _miniPos;
+  bool _miniDragging = false;
+  Offset _miniGrabOffset = Offset.zero;
+  double _miniDragDistance = 0;
+
+  static const _miniWidth = 108.0;
+  static const _miniHeight = 144.0;
+  static const _miniMargin = 12.0;
+
+  /// Status-bar style (v1.6.3, bug 2 — REAL fix v1.6.6): the
+  /// call screen is dark (#1B1B1B / camera video) but the
+  /// status-bar icons followed the light app theme (dark icons)
+  /// — invisible on black, unreadable over bright video. White
+  /// icons for the whole call; [_restoreDark] remembers the
+  /// theme so dispose can give the icons back (light theme →
+  /// dark icons, dark theme → light icons).
+  ///
+  /// WHY v1.6.3 still failed (video frames 3:53:05 + 5:54:55
+  /// show dark icons on the black call background, while one
+  /// 3:53:20 voice-call frame shows white): the 1.6.3 fix was a
+  /// one-shot SystemChrome.setSystemUIOverlayStyle in
+  /// didChangeDependencies. But AppBar puts its own
+  /// `AnnotatedRegion<SystemUiOverlayStyle>` in the layer tree
+  /// (chat screen, light theme → dark icons), and the framework
+  /// re-applies the region found under the status bar on EVERY
+  /// frame — so the underlying route's dark icons win back over
+  /// the one-shot call as soon as anything rebuilds. The real
+  /// fix is the AnnotatedRegion in build(): declarative, it
+  /// wins while this route is on top and restores the previous
+  /// style automatically on pop. The imperative call is kept
+  /// as a belt-and-braces (and the once-only guard is gone: a
+  /// theme change mid-call must re-apply it too).
   bool _restoreDark = false;
 
   static const _callStatusBarStyle = SystemUiOverlayStyle(
@@ -77,21 +110,15 @@ class _CallScreenState extends State<CallScreen>
   static SystemUiOverlayStyle _themeStatusBarStyle(bool isDark) =>
       SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
-        statusBarIconBrightness:
-            isDark ? Brightness.light : Brightness.dark,
-        statusBarBrightness:
-            isDark ? Brightness.dark : Brightness.light,
+        statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+        statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
       );
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_statusBarStyleApplied) {
-      _statusBarStyleApplied = true;
-      _restoreDark =
-          Theme.of(context).brightness == Brightness.dark;
-      SystemChrome.setSystemUIOverlayStyle(_callStatusBarStyle);
-    }
+    _restoreDark = Theme.of(context).brightness == Brightness.dark;
+    SystemChrome.setSystemUIOverlayStyle(_callStatusBarStyle);
   }
 
   @override
@@ -404,8 +431,7 @@ class _CallScreenState extends State<CallScreen>
               sheetContext: sheetContext,
               icon: Icons.bluetooth_rounded,
               title: 'Bluetooth',
-              subtitle:
-                  btName ??
+              subtitle: btName ??
                   (_svc.bluetoothAvailable.value
                       ? 'Bluetooth device found'
                       : 'No Bluetooth device found — connects automatically when one pairs'),
@@ -635,16 +661,19 @@ class _CallScreenState extends State<CallScreen>
     // call screen back (Android handles that); the call itself is
     // untouched by this layout switch.
     if (_svc.isInPip.value && _svc.isVideo) {
-      return Scaffold(
-        backgroundColor: Colors.black,
-        body: _svc.renderersReady
-            ? RTCVideoView(
-                _svc.remoteRenderer.srcObject != null
-                    ? _svc.remoteRenderer
-                    : _svc.localRenderer,
-                mirror: _svc.remoteRenderer.srcObject == null,
-              )
-            : const SizedBox.shrink(),
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: _callStatusBarStyle,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: _svc.renderersReady
+              ? RTCVideoView(
+                  _svc.remoteRenderer.srcObject != null
+                      ? _svc.remoteRenderer
+                      : _svc.localRenderer,
+                  mirror: _svc.remoteRenderer.srcObject == null,
+                )
+              : const SizedBox.shrink(),
+        ),
       );
     }
     return PopScope(
@@ -654,95 +683,104 @@ class _CallScreenState extends State<CallScreen>
       },
       child: Scaffold(
         backgroundColor: const Color(0xFF1B1B1B),
-        body: ValueListenableBuilder<CallStatus>(
-          valueListenable: _svc.status,
-          builder: (context, status, _) {
-            final name = _svc.peerDisplayName.isEmpty
-                ? _svc.peerUsername
-                : _svc.peerDisplayName;
-            switch (status) {
-              case CallStatus.incoming:
-                return _ringingBody(
-                  scheme: scheme,
-                  name: name,
-                  subtitle: _svc.isVideo
-                      ? 'Incoming video call'
-                      : 'Incoming voice call',
-                  accept: true,
-                );
-              case CallStatus.calling:
-                // "Calling…" for an outgoing call, "Connecting…"
-                // once the other side answered and ICE is working.
-                // Callee answered + connecting (v1.1.35): the
-                // normal in-call UI at once (remote full-screen +
-                // self PiP) — the old ringing body showed MY camera
-                // full-screen here, the "flash" in the video.
-                if (_svc.wasAnswered && !_svc.iAmCaller) {
-                  return _connectedBody(
+        // v1.6.6 (see the _callStatusBarStyle comment): the
+        // AnnotatedRegion is what actually keeps the white
+        // status-bar icons — it wins over the underlying
+        // route's AppBar region while this route is on top,
+        // and the style restores itself on pop.
+        body: AnnotatedRegion<SystemUiOverlayStyle>(
+          value: _callStatusBarStyle,
+          child: ValueListenableBuilder<CallStatus>(
+            valueListenable: _svc.status,
+            builder: (context, status, _) {
+              final name = _svc.peerDisplayName.isEmpty
+                  ? _svc.peerUsername
+                  : _svc.peerDisplayName;
+              switch (status) {
+                case CallStatus.incoming:
+                  return _ringingBody(
                     scheme: scheme,
                     name: name,
-                    connecting: true,
+                    subtitle: _svc.isVideo
+                        ? 'Incoming video call'
+                        : 'Incoming voice call',
+                    accept: true,
                   );
-                }
-                return _ringingBody(
-                  scheme: scheme,
-                  name: name,
-                  subtitle: _svc.wasAnswered
-                      ? 'Connecting…'
-                      : (_svc.peerRinging.value ? 'Ringing…' : 'Calling…'),
-                  accept: false,
-                );
-              case CallStatus.connected:
-                return _connectedBody(scheme: scheme, name: name);
-              case CallStatus.ended:
-                return Container(
-                  decoration: const BoxDecoration(gradient: _bgGradient),
-                  child: Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          _svc.endReason.isEmpty
-                              ? 'Call ended'
-                              : _svc.endReason,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 18,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (_svc.lastError.isNotEmpty) ...[
-                          const SizedBox(height: 8),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 32),
-                            child: Text(
-                              _svc.lastError,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.white.withValues(alpha: 0.7),
-                                fontSize: 13,
-                              ),
+                case CallStatus.calling:
+                  // "Calling…" for an outgoing call, "Connecting…"
+                  // once the other side answered and ICE is working.
+                  // Callee answered + connecting (v1.1.35): the
+                  // normal in-call UI at once (remote full-screen +
+                  // self PiP) — the old ringing body showed MY camera
+                  // full-screen here, the "flash" in the video.
+                  if (_svc.wasAnswered && !_svc.iAmCaller) {
+                    return _connectedBody(
+                      scheme: scheme,
+                      name: name,
+                      connecting: true,
+                    );
+                  }
+                  return _ringingBody(
+                    scheme: scheme,
+                    name: name,
+                    subtitle: _svc.wasAnswered
+                        ? 'Connecting…'
+                        : (_svc.peerRinging.value ? 'Ringing…' : 'Calling…'),
+                    accept: false,
+                  );
+                case CallStatus.connected:
+                  return _connectedBody(scheme: scheme, name: name);
+                case CallStatus.ended:
+                  return Container(
+                    decoration: const BoxDecoration(gradient: _bgGradient),
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _svc.endReason.isEmpty
+                                ? 'Call ended'
+                                : _svc.endReason,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
+                          if (_svc.lastError.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 32),
+                              child: Text(
+                                _svc.lastError,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.7),
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
-                  ),
-                );
-              case CallStatus.idle:
-                // Never a blank black screen: idle here means the
-                // call is gone, so say so instead of showing nothing.
-                return Container(
-                  decoration: const BoxDecoration(gradient: _bgGradient),
-                  child: const Center(
-                    child: Text(
-                      'Call ended',
-                      style: TextStyle(color: Colors.white, fontSize: 17),
+                  );
+                case CallStatus.idle:
+                  // Never a blank black screen: idle here means the
+                  // call is gone, so say so instead of showing nothing.
+                  return Container(
+                    decoration: const BoxDecoration(gradient: _bgGradient),
+                    child: const Center(
+                      child: Text(
+                        'Call ended',
+                        style: TextStyle(color: Colors.white, fontSize: 17),
+                      ),
                     ),
-                  ),
-                );
-            }
-          },
+                  );
+              }
+            },
+          ),
         ),
       ),
     );
@@ -767,8 +805,7 @@ class _CallScreenState extends State<CallScreen>
     return ValueListenableBuilder<bool>(
       valueListenable: _svc.isVideoOn,
       builder: (_, videoOn, _) {
-        final showSelfFullScreen =
-            _svc.isVideo &&
+        final showSelfFullScreen = _svc.isVideo &&
             videoOn &&
             _svc.renderersReady &&
             _svc.hasLocalVideo &&
@@ -950,6 +987,109 @@ class _CallScreenState extends State<CallScreen>
     );
   }
 
+  /// Mini self-view geometry (v1.6.6). Default spot: top-right,
+  /// below the name/timer header (the old fixed spot).
+  Offset _miniPosFor(BuildContext context) {
+    if (_miniPos != null) return _miniPos!;
+    final size = MediaQuery.sizeOf(context);
+    final safeTop = MediaQuery.paddingOf(context).top;
+    return Offset(
+      size.width - _miniMargin - _miniWidth,
+      math.max(76.0, safeTop + 8),
+    );
+  }
+
+  /// Keep the mini fully on-screen, above the bottom controls
+  /// (~180 tall: two button rows + padding).
+  Offset _clampMiniPos(Offset pos, Size size, EdgeInsets padding) {
+    final bottomLimit = size.height - padding.bottom - 180 - _miniHeight;
+    return Offset(
+      pos.dx.clamp(_miniMargin, size.width - _miniMargin - _miniWidth),
+      pos.dy.clamp(
+        padding.top + 8,
+        math.max(padding.top + 8, bottomLimit),
+      ),
+    );
+  }
+
+  /// Nearest of the four corners (same margins) for the snap
+  /// on release — judged by the mini's centre.
+  Offset _snapMiniPos(Offset pos, Size size, EdgeInsets padding) {
+    final top = padding.top + 8;
+    final bottom = math.max(
+      top,
+      size.height - padding.bottom - 180 - _miniHeight,
+    );
+    final left = _miniMargin;
+    final right = size.width - _miniMargin - _miniWidth;
+    final corners = <Offset>[
+      Offset(left, top),
+      Offset(right, top),
+      Offset(left, bottom),
+      Offset(right, bottom),
+    ];
+    final center = pos + const Offset(_miniWidth / 2, _miniHeight / 2);
+    var best = corners.first;
+    var bestD = double.infinity;
+    for (final corner in corners) {
+      final d =
+          (corner + const Offset(_miniWidth / 2, _miniHeight / 2) - center)
+              .distanceSquared;
+      if (d < bestD) {
+        bestD = d;
+        best = corner;
+      }
+    }
+    return best;
+  }
+
+  /// What the mini shows (v1.6.6): my camera normally — with
+  /// the Camera-off tile when the camera is off (v1.1.36) — and
+  /// the peer's video once swapped. The peer has no camera-off
+  /// state here; it just shows black until its frames arrive,
+  /// exactly like the full-screen view while connecting.
+  Widget _miniChild({required bool videoOn}) {
+    if (_swapped) {
+      return RTCVideoView(
+        key: const ValueKey('mini-remote'),
+        _svc.remoteRenderer,
+        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      );
+    }
+    if (videoOn) {
+      return RTCVideoView(
+        key: const ValueKey('mini-local-on'),
+        _svc.localRenderer,
+        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+        mirror: true,
+      );
+    }
+    return Container(
+      key: const ValueKey('mini-local-off'),
+      color: const Color(0xFF2B2B2B),
+      child: const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.videocam_off_rounded,
+              color: Colors.white,
+              size: 28,
+            ),
+            SizedBox(height: 6),
+            Text(
+              'Camera off',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _connectedBody({
     required ColorScheme scheme,
     required String name,
@@ -968,11 +1108,21 @@ class _CallScreenState extends State<CallScreen>
         // Remote video, or a dark backdrop for voice calls. While
         // still connecting there is no remote frame yet, so the
         // backdrop (gradient) shows with the "Connecting…" pill.
+        // Tap the mini to swap (v1.6.6): my camera goes
+        // full-screen (mirrored) and the peer drops into the
+        // mini. RTCVideoView is a stateless Texture widget, so
+        // swapping the renderer argument is cheap; the
+        // AnimatedSwitcher fade hides the cut.
         if (video)
           Positioned.fill(
-            child: RTCVideoView(
-              _svc.remoteRenderer,
-              objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 250),
+              child: RTCVideoView(
+                key: ValueKey('full-${_swapped ? 'local' : 'remote'}'),
+                _swapped ? _svc.localRenderer : _svc.remoteRenderer,
+                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                mirror: _swapped,
+              ),
             ),
           )
         else
@@ -1108,53 +1258,80 @@ class _CallScreenState extends State<CallScreen>
             ),
           ),
         ),
-        // Local preview, video calls only. Camera off (v1.1.36)
-        // swaps the live preview for a dark "Camera off" tile
-        // with a fade — the peer sees the same frozen frame.
+        // Local preview, video calls only — DRAGGABLE (v1.6.6).
+        // The finger follows it with no jump on grab (the grab
+        // offset inside the mini is subtracted), it snaps with
+        // an animation to the nearest corner on release, stays
+        // clamped on-screen (safe area + above the bottom
+        // controls), and a TAP swaps it with the full-screen
+        // video. A drag never triggers the swap: the gesture
+        // arena separates pan from tap, and onTap is also
+        // guarded by the dragged distance.
         if (video)
-          Positioned(
-            top: 76,
-            right: 16,
-            width: 108,
-            height: 144,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: ValueListenableBuilder<bool>(
-                valueListenable: _svc.isVideoOn,
-                builder: (_, videoOn, _) => AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 250),
-                  child: videoOn
-                      ? RTCVideoView(
-                          key: const ValueKey('pip-on'),
-                          _svc.localRenderer,
-                          objectFit:
-                              RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                          mirror: true,
-                        )
-                      : Container(
-                          key: const ValueKey('pip-off'),
-                          color: const Color(0xFF2B2B2B),
-                          child: const Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.videocam_off_rounded,
-                                  color: Colors.white,
-                                  size: 28,
-                                ),
-                                SizedBox(height: 6),
-                                Text(
-                                  'Camera off',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
+          AnimatedPositioned(
+            duration: _miniDragging
+                ? Duration.zero
+                : const Duration(milliseconds: 250),
+            curve: Curves.easeOut,
+            left: _miniPosFor(context).dx,
+            top: _miniPosFor(context).dy,
+            width: _miniWidth,
+            height: _miniHeight,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onPanStart: (details) {
+                final pos = _miniPosFor(context);
+                setState(() {
+                  _miniDragging = true;
+                  _miniDragDistance = 0;
+                  _miniGrabOffset = details.globalPosition - pos;
+                });
+              },
+              onPanUpdate: (details) {
+                final size = MediaQuery.sizeOf(context);
+                final padding = MediaQuery.paddingOf(context);
+                setState(() {
+                  _miniDragDistance += details.delta.distance;
+                  _miniPos = _clampMiniPos(
+                    details.globalPosition - _miniGrabOffset,
+                    size,
+                    padding,
+                  );
+                });
+              },
+              onPanEnd: (_) {
+                final size = MediaQuery.sizeOf(context);
+                final padding = MediaQuery.paddingOf(context);
+                setState(() {
+                  _miniDragging = false;
+                  _miniPos = _snapMiniPos(_miniPosFor(context), size, padding);
+                });
+              },
+              onPanCancel: () {
+                if (!_miniDragging) return;
+                final size = MediaQuery.sizeOf(context);
+                final padding = MediaQuery.paddingOf(context);
+                setState(() {
+                  _miniDragging = false;
+                  _miniPos = _snapMiniPos(_miniPosFor(context), size, padding);
+                });
+              },
+              onTap: () {
+                // Tap, not drag: the arena already separates
+                // them; the distance guard covers a slow drag
+                // that never passed the pan slop.
+                if (_miniDragDistance < 12) {
+                  setState(() => _swapped = !_swapped);
+                }
+              },
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _svc.isVideoOn,
+                  builder: (_, videoOn, _) => AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 250),
+                    child: _miniChild(videoOn: videoOn),
+                  ),
                 ),
               ),
             ),

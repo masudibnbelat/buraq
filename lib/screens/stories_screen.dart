@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -185,32 +186,73 @@ class StoryComposer {
 
   static String? get _token => AuthService.instance.token;
 
+  /// Add-a-story sheet (v1.6.6): rebuilt in the New chat sheet's
+  /// visual language (home_screen _showNewSheet) — rounded top,
+  /// drag handle, big cards with a blue-tinted icon square, title
+  /// + subtitle and chevron, tiles sliding/fading in one after
+  /// another. Behaviour unchanged: pick a type, then visibility,
+  /// then (for Specific) contacts, then post.
   static Future<void> showAddSheet(
     BuildContext context, {
     required VoidCallback onChanged,
   }) async {
     final choice = await showModalBottomSheet<_AddChoice>(
       context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.text_fields_rounded),
-              title: const Text('Text story'),
-              onTap: () => Navigator.pop(ctx, _AddChoice.text),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_rounded),
-              title: const Text('Photo story'),
-              onTap: () => Navigator.pop(ctx, _AddChoice.photo),
-            ),
-            ListTile(
-              leading: const Icon(Icons.videocam_rounded),
-              title: const Text('Video story'),
-              onTap: () => Navigator.pop(ctx, _AddChoice.video),
-            ),
-          ],
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Drag handle.
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Theme.of(ctx).colorScheme.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 40),
+                child: _addSheetTile(
+                  ctx,
+                  icon: Icons.text_fields_rounded,
+                  title: 'Text story',
+                  subtitle: 'Share words with your friends',
+                  onTap: () => Navigator.pop(ctx, _AddChoice.text),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 80),
+                child: _addSheetTile(
+                  ctx,
+                  icon: Icons.photo_rounded,
+                  title: 'Photo story',
+                  subtitle: 'Pick a photo from your gallery',
+                  onTap: () => Navigator.pop(ctx, _AddChoice.photo),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 120),
+                child: _addSheetTile(
+                  ctx,
+                  icon: Icons.videocam_rounded,
+                  title: 'Video story',
+                  subtitle: 'Pick a video from your gallery',
+                  onTap: () => Navigator.pop(ctx, _AddChoice.video),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -249,6 +291,89 @@ class StoryComposer {
           onChanged,
         );
     }
+  }
+
+  /// One big tile in the add-a-story sheet — the same tile as the
+  /// New chat sheet (home_screen _newSheetTile): tinted rounded
+  /// icon tile, title + subtitle, chevron. % sizes with the same
+  /// caps, so it matches on small and large phones alike.
+  static Widget _addSheetTile(
+    BuildContext ctx, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(ctx).colorScheme;
+    final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
+    return PressScale(
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(ctx, 0.04),
+              vertical: Responsive.hPct(ctx, 0.018),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: tileSize,
+                  height: tileSize,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: math.min(Responsive.wPct(ctx, 0.067), 26.0),
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.035)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.045),
+                            17.0,
+                          ),
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.036),
+                            14.0,
+                          ),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                  color: scheme.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   static Future<StoryVisibility?> _pickVisibility(BuildContext context) {

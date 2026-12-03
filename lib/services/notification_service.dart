@@ -263,12 +263,27 @@ class NotificationService {
     }
   }
 
-  /// Stable id per chat, so a message in one chat never overwrites
-  /// another chat's notification (the old single id 1001 did).
-  /// Within one app run the same chat reuses its id, so a new
-  /// message from the same person updates that notification.
-  static int messageIdForChat(String chatId) =>
-      2000 + (chatId.hashCode % 10000).abs();
+  /// Stable id per chat (v1.6.6), so a message in one chat never
+  /// overwrites another chat's notification (the old single id
+  /// 1001 did). Within one app run the same chat reuses its id, so
+  /// a new message from the same person updates that notification.
+  /// The hash is FNV-1a over the chat id's code units — the SAME
+  /// number on every launch. The old `chatId.hashCode` is only
+  /// promised stable within one run, so a notification posted in
+  /// one run could not be cancelled in the next: cancelMessage()
+  /// computed a different id and cancelled nothing, leaving the
+  /// banner in the shade after the message was seen. NOTE: ids
+  /// change once vs. builds ≤1.6.5 — a notification already
+  /// sitting in the shade at update time keeps its old id and is
+  /// cleared only when the user taps or dismisses it.
+  static int messageIdForChat(String chatId) {
+    var hash = 0x811c9dc5;
+    for (final unit in chatId.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0xFFFFFFFF;
+    }
+    return 2000 + (hash % 10000);
+  }
 
   // Notification icons (like WhatsApp/Messenger): the status-bar
   // small icon is the white 'b' mark on transparency
@@ -387,7 +402,7 @@ class NotificationService {
   }
 
   Future<void> cancelCall() async {
-    if (!_ready) return;
+    if (!await _ensureReady()) return;
     try {
       await _plugin.cancel(id: _callNotificationId);
     } catch (_) {}
@@ -395,9 +410,14 @@ class NotificationService {
 
   /// Cancel one chat's message notification (or, with no chat id,
   /// the legacy single id — kept for callers that predate per-chat
-  /// ids).
+  /// ids). This is the "seen" path (v1.6.6): ChatScreen calls it
+  /// on open and main.dart calls it on a notification tap, so the
+  /// banner leaves the shade as soon as the message is seen. It
+  /// waits for init like showMessage does — the old `if (!_ready)
+  /// return` dropped the cancel whenever it raced init, which was
+  /// exactly the cold-start tap case.
   Future<void> cancelMessage([String? chatId]) async {
-    if (!_ready) return;
+    if (!await _ensureReady()) return;
     try {
       await _plugin.cancel(
         id: chatId == null ? _messageNotificationId : messageIdForChat(chatId),

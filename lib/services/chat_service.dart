@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../config/api_config.dart';
+import '../models/models.dart';
 import 'local_db.dart';
 
 /// One incoming live message (decoded from a `message` frame).
@@ -273,6 +274,23 @@ class ChatService {
   /// still re-deliver a stored envelope — this stops a double bubble.
   final Set<String> _seenIncomingIds = <String>{};
 
+  /// Read/delivered receipts that could not be sent (v1.6.6,
+  /// Bug B): the socket was down AND the REST fallback failed.
+  /// Each entry is (kind, messageId, toUsername). Flushed on the
+  /// next successful connect ([_flushPendingReceipts]) — a receipt
+  /// is never silently dropped any more.
+  final Set<(String, String, String)> _pendingReceipts =
+      <(String, String, String)>{};
+
+  /// Highest receipt status already persisted per client message id
+  /// (v1.6.6, Bug C): a re-delivered 'delivered' frame must never
+  /// downgrade a row that already reached 'read'. The sender's
+  /// ticks are persisted centrally here (see _onFrame) so they
+  /// survive the chat being closed — the open ChatScreen is no
+  /// longer the only listener that ever writes them.
+  final Map<String, MessageStatus> _receiptHighWater =
+      <String, MessageStatus>{};
+
   /// After a username change: envelopes carry the sender's username,
   /// so the socket must use the new name without reconnecting.
   void updateUsername(String username) {
@@ -379,6 +397,9 @@ class ChatService {
           _startPing();
           // Flush anything queued while offline, in order.
           unawaited(flushOutbox());
+          // ... and any read/delivered receipts queued while the
+          // socket was down (v1.6.6, Bug B).
+          unawaited(_flushPendingReceipts());
         })
         .catchError((_) {
           if (gen != _socketGeneration) return;
@@ -772,21 +793,33 @@ class ChatService {
         // Fall through to the REST fallback below.
       }
     }
-    unawaited(_sendReceiptRest(kind, messageId, toUsername));
+    // v1.6.6 (Bug B): the old code fire-and-forgot the REST
+    // fallback — when it failed too (offline entirely) the receipt
+    // was LOST, not queued, and the sender's ticks stayed grey
+    // forever. A failed receipt now joins [_pendingReceipts] and
+    // is flushed on the next connect.
+    unawaited(
+      _sendReceiptRest(kind, messageId, toUsername).then((sent) {
+        if (!sent) _pendingReceipts.add((kind, messageId, toUsername));
+      }),
+    );
   }
 
   /// REST fallback for receipts (POST /receipts). Needs the server
   /// patch in delivery.rs; a 404 from an old server deploy is
   /// swallowed silently — the WS path is the primary one.
-  Future<void> _sendReceiptRest(
+  /// Returns true when the server accepted the receipt (2xx), false
+  /// otherwise — the caller queues a false result for retry
+  /// ([_pendingReceipts]) instead of dropping it.
+  Future<bool> _sendReceiptRest(
     String kind,
     String messageId,
     String toUsername,
   ) async {
     final token = _token;
-    if (token == null) return;
+    if (token == null) return false;
     try {
-      await http
+      final res = await http
           .post(
             Uri.parse('${ApiConfig.baseUrl}/receipts'),
             headers: {
@@ -796,11 +829,33 @@ class ChatService {
             body: jsonEncode({'id': messageId, 'kind': kind, 'to': toUsername}),
           )
           .timeout(const Duration(seconds: 10));
+      return res.statusCode >= 200 && res.statusCode < 300;
     } catch (_) {
-      // Offline entirely — the receipt is lost, not queued: a
-      // delivered/read receipt for a message the sender may already
-      // have re-read is stale by the time we are back. The sender
-      // still has the `sent` tick from the server ack.
+      return false;
+    }
+  }
+
+  /// Resend receipts queued while the socket was down (v1.6.6,
+  /// Bug B). Called on every successful (re)connect, right after
+  /// the outbox flush. A receipt that still cannot be sent is
+  /// re-queued for the next connect — never dropped here.
+  Future<void> _flushPendingReceipts() async {
+    if (_pendingReceipts.isEmpty) return;
+    final queued = _pendingReceipts.toList();
+    _pendingReceipts.clear();
+    for (final (kind, messageId, toUsername) in queued) {
+      if (_channel != null && connected.value) {
+        try {
+          _channel!.sink.add(
+            jsonEncode({'type': kind, 'id': messageId, 'to': toUsername}),
+          );
+          continue;
+        } catch (_) {
+          // Fall through to the REST attempt below.
+        }
+      }
+      final sent = await _sendReceiptRest(kind, messageId, toUsername);
+      if (!sent) _pendingReceipts.add((kind, messageId, toUsername));
     }
   }
 
@@ -885,14 +940,25 @@ class ChatService {
         return;
       case 'message':
         final id = data['id'] as String? ?? '';
+        final envelope = data['envelope'] as String? ?? '';
+        final decoded = _decodeEnvelope(envelope);
         // Dedup: a reconnect can re-deliver a stored envelope.
+        // v1.6.6: a repeat is still acked AND still sends its
+        // delivered receipt — the first delivery's ack/receipt may
+        // have been the frame that got lost, and swallowing the
+        // repeat silently was what left the sender stuck on one
+        // grey tick. The bubble itself is never re-emitted.
+        if (id.isNotEmpty && _seenIncomingIds.contains(id)) {
+          try {
+            _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
+          } catch (_) {}
+          if (decoded.$1.isNotEmpty) sendDelivered(id, decoded.$1);
+          return;
+        }
         if (id.isNotEmpty) {
-          if (_seenIncomingIds.contains(id)) return;
           _seenIncomingIds.add(id);
           if (_seenIncomingIds.length > 1000) _seenIncomingIds.clear();
         }
-        final envelope = data['envelope'] as String? ?? '';
-        final decoded = _decodeEnvelope(envelope);
         // DIAG (v1.1.32): release-visible — proves the message
         // frame reached this phone (no message text logged).
         print(
@@ -968,6 +1034,25 @@ class ChatService {
             readBy: readBy,
           ),
         );
+        // v1.6.6 (Bug C): persist the tick CENTRALLY, not only in
+        // the open ChatScreen. Receipts used to be consumed only
+        // by ChatScreen's listener — a 'read' that arrived while
+        // the sender was on Home (or in another chat) had no
+        // listener at all, so SQLite kept the old status and the
+        // ticks were still grey when the chat was reopened. The
+        // row id IS the client message id for my own messages, so
+        // updateStatus lands on the right row. The high-water
+        // guard stops a re-delivered 'delivered' from downgrading
+        // a row that already reached 'read'.
+        final status = type == 'read'
+            ? MessageStatus.read
+            : MessageStatus.delivered;
+        final prev = _receiptHighWater[id];
+        if (prev == null || status.index > prev.index) {
+          _receiptHighWater[id] = status;
+          if (_receiptHighWater.length > 1000) _receiptHighWater.clear();
+          unawaited(LocalDb.instance.updateStatus(id, status));
+        }
       case 'typing':
         final from = data['from'] as String?;
         if (from != null) _typingController.add(from);
@@ -987,6 +1072,28 @@ class ChatService {
           // DIAG (v1.1.32): release-visible — proves the signal
           // frame reached this phone (no SDP logged).
           print('Buraq: signal frame kind=${payload['kind'] as String? ?? ''}');
+          // v1.6.6 (Bug C, groups): a 'group-read' signal is the
+          // group equivalent of a 'read' receipt, and it had the
+          // same hole — it was only consumed by the open
+          // ChatScreen's listener, so a member reading my message
+          // while I was on Home never moved my tick. Persist the
+          // tick centrally too (same high-water guard). The
+          // per-reader list (readBy, for the seen avatars) still
+          // only merges while the group chat is open — LocalDb has
+          // no read-modify-write for it.
+          if (payload['kind'] == 'group-read') {
+            final msgId = payload['msg_id'] as String? ?? '';
+            if (msgId.isNotEmpty) {
+              final prevRead = _receiptHighWater[msgId];
+              if (prevRead == null ||
+                  MessageStatus.read.index > prevRead.index) {
+                _receiptHighWater[msgId] = MessageStatus.read;
+                unawaited(
+                  LocalDb.instance.updateStatus(msgId, MessageStatus.read),
+                );
+              }
+            }
+          }
           _signalController.add({
             'from': data['from'] as String? ?? '',
             'payload': payload,

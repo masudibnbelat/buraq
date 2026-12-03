@@ -52,20 +52,36 @@ typedef PreviewSendResult = ({
 /// Send (n). The chat sends the selection in grid order — one
 /// photo goes through the caption + mark editor as before,
 /// several send directly.
+/// v1.6.6: SINGLE-PICK mode for the profile photo (see
+/// settings _changeAvatar) — [singleSelect] + [onPickSingle]:
+/// tapping one photo picks it at once, no badges, no Preview /
+/// Send bar. And an ALBUM SWITCHER: the panel now loads all
+/// albums (Recents first, the default) with a dropdown to switch
+/// — the same newest-first order per album. The chat keeps its
+/// old multi-select behaviour unchanged.
 class MediaGalleryPanel extends StatefulWidget {
   const MediaGalleryPanel({
     super.key,
     required this.type,
-    required this.onPickMultiple,
+    this.onPickMultiple,
     this.onPickEdited,
+    this.singleSelect = false,
+    this.onPickSingle,
   });
 
   /// RequestType.image or RequestType.video.
   final RequestType type;
 
   /// The selection, in grid order (newest first). The chat sends
-  /// them one by one.
-  final ValueChanged<List<AssetEntity>> onPickMultiple;
+  /// them one by one. Multi-select mode only — unused when
+  /// [singleSelect] is true.
+  final ValueChanged<List<AssetEntity>>? onPickMultiple;
+
+  /// Single-pick mode (v1.6.6, profile photo): tapping a photo
+  /// picks it at once — no multi-select badges, no Preview /
+  /// Send bar. Gets the tapped asset; the caller pops the sheet.
+  final bool singleSelect;
+  final ValueChanged<AssetEntity>? onPickSingle;
 
   /// Edited files from the full-screen preview (v1.4.44): the
   /// files to send directly, in order, with the caption per
@@ -82,6 +98,7 @@ class MediaGalleryPanel extends StatefulWidget {
 class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
   final List<AssetEntity> _assets = [];
   final ScrollController _scroll = ScrollController();
+  final List<AssetPathEntity> _albums = [];
   AssetPathEntity? _album;
   bool _loading = true;
   bool _loadingMore = false;
@@ -139,16 +156,16 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
       });
       return;
     }
-    // Recents only: the latest photos/videos, not one album.
-    // Newest first AT THE QUERY, not after paging: without an
-    // explicit order the native query has no ORDER BY, so page 0
+    // All albums (v1.6.6 — was Recents only): Recents first, the
+    // default, plus Camera, Downloads, WhatsApp, etc. behind the
+    // dropdown. Newest first AT THE QUERY, not after paging: without
+    // an explicit order the native query has no ORDER BY, so page 0
     // comes back oldest-first and no amount of Dart-side sorting
     // of that page can bring the newest photo to the front.
     // createDate = DATE_ADDED on Android (when the file entered
     // the gallery), updateDate = DATE_MODIFIED as tiebreak.
     final albums = await PhotoManager.getAssetPathList(
       type: widget.type,
-      onlyAll: true,
       filterOption: FilterOptionGroup(
         orders: const [
           OrderOption(type: OrderOptionType.createDate, asc: false),
@@ -161,9 +178,33 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
       setState(() => _loading = false);
       return;
     }
-    _album = albums.first;
+    _albums.addAll(albums);
+    // Recents (the "all" album) first, always — the native order
+    // is not guaranteed, and the default view must stay Recents.
+    final allIndex = _albums.indexWhere((a) => a.isAll);
+    if (allIndex > 0) {
+      final all = _albums.removeAt(allIndex);
+      _albums.insert(0, all);
+    }
+    _album = _albums.first;
     await _loadPage();
     if (mounted) setState(() => _loading = false);
+  }
+
+  /// Switch album (v1.6.6): reload from page 0 with the same
+  /// newest-first order, selection cleared — a photo picked in
+  /// one album must not stay selected in another.
+  Future<void> _switchAlbum(AssetPathEntity album) async {
+    if (album == _album) return;
+    setState(() {
+      _album = album;
+      _assets.clear();
+      _selected.clear();
+      _page = 0;
+      _hasMore = true;
+      _loadingMore = false;
+    });
+    await _loadPage();
   }
 
   Future<void> _loadPage() async {
@@ -194,6 +235,12 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
   }
 
   void _onTap(AssetEntity entity) {
+    // Single-pick mode (v1.6.6): tapping picks at once — no
+    // selection state, no badges, no action bar.
+    if (widget.singleSelect) {
+      widget.onPickSingle?.call(entity);
+      return;
+    }
     setState(() {
       if (_selected.contains(entity)) {
         _selected.remove(entity);
@@ -233,7 +280,7 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
       if (onEdited != null) {
         onEdited([File(edited.path)], {0: edited.caption});
       } else {
-        widget.onPickMultiple(selected);
+        widget.onPickMultiple?.call(selected);
       }
       return;
     }
@@ -247,7 +294,7 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
     if (result.edited && widget.onPickEdited != null) {
       widget.onPickEdited!(result.files, result.captions);
     } else {
-      widget.onPickMultiple(selected);
+      widget.onPickMultiple?.call(selected);
     }
   }
 
@@ -280,6 +327,29 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
     final ordered = _selectedInOrder;
     return Column(
       children: [
+        // Album switcher (v1.6.6): Recents by default; more than
+        // one album on the phone shows the dropdown. Hidden when
+        // there is only Recents — nothing to switch to.
+        if (_albums.length > 1)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: DropdownButton<AssetPathEntity>(
+                value: _album,
+                underline: const SizedBox.shrink(),
+                icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                items: _albums
+                    .map(
+                      (a) => DropdownMenuItem(value: a, child: Text(a.name)),
+                    )
+                    .toList(),
+                onChanged: (a) {
+                  if (a != null) _switchAlbum(a);
+                },
+              ),
+            ),
+          ),
         Expanded(
           child: GridView.builder(
             controller: _scroll,
@@ -376,8 +446,9 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
           ),
         ),
         // Action bar: Preview | Send (n), only once something is
-        // selected — photos and videos alike.
-        if (_selected.isNotEmpty)
+        // selected — photos and videos alike. Never in single-pick
+        // mode (v1.6.6): a tap there picks at once.
+        if (_selected.isNotEmpty && !widget.singleSelect)
           SafeArea(
             top: false,
             child: Padding(
@@ -399,7 +470,8 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () => widget.onPickMultiple(_selectedInOrder),
+                      onPressed: () =>
+                          widget.onPickMultiple?.call(_selectedInOrder),
                       icon: const Icon(Icons.send_rounded),
                       label: Text('Send (${_selected.length})'),
                       style: FilledButton.styleFrom(

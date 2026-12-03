@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
@@ -18,6 +20,7 @@ import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
 import 'avatar_viewer.dart';
 import 'invite_sheet.dart';
+import 'media_gallery_panel.dart';
 import 'update_screen.dart';
 
 /// Settings, redesigned: big profile header on top (photo, name,
@@ -225,7 +228,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// Change the profile photo: pick, resize to 512 px + JPEG,
+  /// Profile-photo gallery (v1.6.6): the inbox gallery panel in
+  /// single-pick mode — a taller sheet (3/4 of the screen; the
+  /// chat uses 1/3) with the Recents grid and an album switcher.
+  /// Tapping a photo pops the sheet with that asset; dismissing
+  /// the sheet returns null and nothing changes. No Photos
+  /// permission: the panel itself shows "Allow Photos access in
+  /// Settings to pick a photo." — the same graceful case as the
+  /// inbox picker, no crash and no dead end.
+  Future<AssetEntity?> _pickAvatarFromGallery() {
+    return showModalBottomSheet<AssetEntity?>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.of(context).size.height * 0.75,
+        child: MediaGalleryPanel(
+          type: RequestType.image,
+          singleSelect: true,
+          onPickSingle: (entity) => Navigator.pop(ctx, entity),
+        ),
+      ),
+    );
+  }
+
+  /// Change the profile photo: pick, resize to 512 px + WebP,
   /// then upload to the server. Permanent — everyone sees it.
   /// Max 512 KB (server limit). WebP first since v1.6.5
   /// (server 0.6.15 accepts WebP avatars); an old server
@@ -235,6 +261,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// because the server is not deployed yet. Any decodable
   /// photo works now — no more "Use a JPG or PNG photo"
   /// rejection.
+  /// v1.6.6: the gallery source is the SAME photo_manager grid
+  /// as the inbox (MediaGalleryPanel, single-pick) instead of
+  /// the plain system image_picker — albums, newest first. The
+  /// camera source still uses image_picker, as before. There is
+  /// no crop step in this flow (there never was — the old
+  /// image_picker maxWidth/maxHeight only resized); the picked
+  /// original is resized to 512 px by convertAvatarForUpload.
+  /// ProfileScreen itself has no avatar editing — the photo is
+  /// changed here, from the camera badge on the Settings header.
   Future<void> _changeAvatar() async {
     final token = AuthService.instance.token;
     if (token == null || _me.isEmpty) return;
@@ -259,14 +294,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (source == null || !mounted) return;
-    final picked = await ImagePicker().pickImage(
-      source: source,
-      maxWidth: 512,
-      maxHeight: 512,
-      imageQuality: 85,
-    );
-    if (picked == null || !mounted) return;
-    final bytes = await picked.readAsBytes();
+    // Gallery: the inbox panel (single-pick). Camera: image_picker
+    // as before. Either way the bytes below go through the same
+    // convert (WebP, 512 px) + upload + JPEG-fallback path.
+    final Uint8List bytes;
+    if (source == ImageSource.gallery) {
+      final entity = await _pickAvatarFromGallery();
+      if (entity == null || !mounted) return;
+      final file = await entity.loadFile();
+      if (file == null || !mounted) return;
+      bytes = await file.readAsBytes();
+    } else {
+      final picked = await ImagePicker().pickImage(
+        source: source,
+        maxWidth: 512,
+        maxHeight: 512,
+        imageQuality: 85,
+      );
+      if (picked == null || !mounted) return;
+      bytes = await picked.readAsBytes();
+    }
     // v1.6.5: resize to 512 px + WebP (quality 85, stepped down
     // until it fits the server's 512 KB limit) before uploading
     // — the old code uploaded the raw picked bytes and only

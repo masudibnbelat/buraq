@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import 'auth_service.dart';
 import 'call_service.dart';
+import 'chat_service.dart';
 import 'notification_service.dart';
 import 'pending_incoming_call.dart';
 
@@ -86,6 +87,12 @@ class FcmService {
       if (type == 'message') {
         final chatId = data['chat_id'] as String? ?? '';
         if (chatId.isEmpty) return;
+        // v1.6.6 (Task 6): the chat is already open on screen —
+        // the message is seen at once, so no notification may be
+        // posted for it (the socket path plays the tone instead).
+        // Without this a push that raced the socket left a stale
+        // banner sitting over the open chat.
+        if (ChatService.currentOpenChatId == chatId) return;
         await NotificationService.instance.showMessage(
           senderName:
               data['from_name'] as String? ??
@@ -128,6 +135,9 @@ class FcmService {
       } else if (type == 'missed_call') {
         final chatId = data['chat_id'] as String? ?? '';
         if (chatId.isEmpty) return;
+        // v1.6.6 (Task 6): same open-chat guard as 'message' —
+        // no stale banner over the chat the user is looking at.
+        if (ChatService.currentOpenChatId == chatId) return;
         // Premature push (v1.1.35): the server can send this at
         // offer time, while the call is still ringing from this
         // caller — never show a missed notification over the

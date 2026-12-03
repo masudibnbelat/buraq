@@ -504,6 +504,11 @@ Future<void> handleNotificationTap(String payload) async {
   }
   if (payload.startsWith('message:')) {
     final chatId = payload.substring('message:'.length);
+    // v1.6.6 (Task 6): tapping the notification IS seeing the
+    // message — drop this chat's banner from the shade at once,
+    // before ChatScreen even mounts (its initState cancels again;
+    // cancelling twice is harmless). Other chats untouched.
+    unawaited(NotificationService.instance.cancelMessage(chatId));
     final chat = await _chatForNotification(chatId);
     if (chat != null) {
       nav.push(MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)));

@@ -1,10 +1,12 @@
 // Location: lib/screens/group_info_screen.dart
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
@@ -163,8 +165,15 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       showInfoSnack(context, 'No friends left to add.');
       return;
     }
-    final picked = await showDialog<List<String>?>(
+    // v1.6.6: the friend picker is a bottom sheet now (same visual
+    // language as the New chat sheet), not a centred dialog. Same
+    // result contract: null when dismissed, else the picked list.
+    final picked = await showModalBottomSheet<List<String>>(
       context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
       builder: (ctx) => FriendPickDialog(friends: friends),
     );
     if (picked == null || picked.isEmpty || !mounted) return;
@@ -738,8 +747,15 @@ class _RoundActionState extends State<_RoundAction>
   }
 }
 
-/// Friend picker with search + checkboxes (shared by group create
-/// and group info add-member).
+/// Friend picker with search + checkboxes (group info add-member).
+///
+/// v1.6.6: a bottom sheet in the New chat sheet's visual language
+/// (home_screen _showNewSheet) — rounded top, drag handle, search
+/// field kept, each friend a big card (avatar, username, checkbox
+/// inside the card), Cancel + Add (n) with a live count. Behaviour
+/// unchanged: search filters live, tapping a card or its checkbox
+/// toggles it, Add returns the picked usernames, Cancel/dismiss
+/// returns null.
 class FriendPickDialog extends StatefulWidget {
   const FriendPickDialog({super.key, required this.friends});
   final List<String> friends;
@@ -758,64 +774,151 @@ class _FriendPickDialogState extends State<FriendPickDialog> {
     super.dispose();
   }
 
+  void _toggle(String u) {
+    setState(() {
+      if (_picked.contains(u)) {
+        _picked.remove(u);
+      } else {
+        _picked.add(u);
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     final q = _search.text.trim().toLowerCase();
     final shown = widget.friends
         .where((u) => q.isEmpty || u.toLowerCase().contains(q))
         .toList();
-    return AlertDialog(
-      title: const Text('Add friends'),
-      content: SizedBox(
-        width: double.maxFinite,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _search,
-              onChanged: (_) => setState(() {}),
-              decoration: const InputDecoration(
-                labelText: 'Search friends',
-                prefixIcon: Icon(Icons.search_rounded),
+    // % of screen height: tall enough to browse a long friend list,
+    // short enough to stay a sheet (drag down / Back dismisses).
+    return SizedBox(
+      height: MediaQuery.of(context).size.height * 0.7,
+      child: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            children: [
+              // Drag handle.
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: scheme.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
               ),
-            ),
-            Flexible(
-              child: ListView(
-                shrinkWrap: true,
+              const SizedBox(height: 20),
+              TextField(
+                controller: _search,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  hintText: 'Search friends',
+                  prefixIcon: const Icon(Icons.search_rounded),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: shown.isEmpty
+                    ? const Center(child: Text('No friends match.'))
+                    : ListView.builder(
+                        itemCount: shown.length,
+                        itemBuilder: (ctx, i) {
+                          final u = shown[i];
+                          final selected = _picked.contains(u);
+                          // Staggered entrance, like the New chat tiles.
+                          return SlideFadeIn(
+                            delay: Duration(
+                              milliseconds: 40 + (i.clamp(0, 8) * 30),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: _friendCard(ctx, u, selected),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+              const SizedBox(height: 12),
+              Row(
                 children: [
-                  for (final u in shown)
-                    CheckboxListTile(
-                      value: _picked.contains(u),
-                      onChanged: (v) => setState(() {
-                        if (v == true) {
-                          _picked.add(u);
-                        } else {
-                          _picked.remove(u);
-                        }
-                      }),
-                      title: Text('@$u'),
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Cancel'),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: () =>
+                          Navigator.pop(context, _picked.toList()),
+                      child: Text('Add (${_picked.length})'),
                     ),
-                  if (shown.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.all(12),
-                      child: Text('No friends match.'),
-                    ),
+                  ),
                 ],
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Cancel'),
+    );
+  }
+
+  /// One friend card: the New chat tile's card style
+  /// (surfaceContainerHigh, radius 20) with an avatar instead of
+  /// the blue icon square, username, and the checkbox inside the
+  /// card. Tapping anywhere on the card toggles, same as the box.
+  Widget _friendCard(BuildContext ctx, String u, bool selected) {
+    final scheme = Theme.of(ctx).colorScheme;
+    return PressScale(
+      child: Material(
+        color: selected
+            ? scheme.primaryContainer
+            : scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _toggle(u),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(ctx, 0.04),
+              vertical: Responsive.hPct(ctx, 0.018),
+            ),
+            child: Row(
+              children: [
+                UserAvatar(
+                  name: u,
+                  color: scheme.primary,
+                  radius: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                  imageUrl: ApiClient().avatarUrl(u),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.035)),
+                Expanded(
+                  child: Text(
+                    '@$u',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+                Checkbox(
+                  value: selected,
+                  onChanged: (_) => _toggle(u),
+                ),
+              ],
+            ),
+          ),
         ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, _picked.toList()),
-          child: Text('Add (${_picked.length})'),
-        ),
-      ],
+      ),
     );
   }
 }

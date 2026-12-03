@@ -23,12 +23,22 @@ import 'package:crypto/crypto.dart';
 /// Static-auth credential (coturn `auth-secret` scheme):
 ///   username   = expiry unix timestamp (seconds, now + 24 h)
 ///   credential = base64(HMAC-SHA1(secret, username))
-/// The legacy openrelay.metered.ca entries are kept AFTER the
-/// static-auth ones as a fallback — if they still allocate
-/// somewhere they help, and if they refuse they cost nothing.
+/// v1.6.7: the no-signup TURNs above NEVER allocate a relay — proven
+/// by Trickle ICE tests on the user's phone on both mobile data and
+/// Wi-Fi (only host + srflx candidates, no relay, Chrome error 701).
+/// The PRIMARY relay is now the user's own Metered account TURN
+/// (free TURN TRIAL GLOBAL 500MB/mo, no card). Its credential is
+/// baked into this file: DO NOT publish this file / this project to
+/// a public repo — anyone with the credential can burn the account's
+/// 500MB monthly quota. The no-signup entries stay below as
+/// fallbacks only.
 class TurnCredentials {
   static const _staticAuthHost = 'staticauth.openrelay.metered.ca';
   static const _staticAuthSecret = 'openrelayprojectsecret';
+
+  // v1.6.7 — user's own Metered account TURN (primary).
+  static const _meteredUsername = '453755685b2f035dad2875af';
+  static const _meteredCredential = 'XVv2n5fSV34HRjBN';
 
   /// Builds the full ICE server list. Called fresh at every call /
   /// share setup so the static-auth credential is never stale
@@ -44,16 +54,36 @@ class TurnCredentials {
       ).convert(utf8.encode(username)).bytes,
     );
     Map<String, dynamic> turn(String urls) => {
-      'urls': urls,
-      'username': username,
-      'credential': credential,
-    };
+          'urls': urls,
+          'username': username,
+          'credential': credential,
+        };
+    Map<String, dynamic> freeTurn(String urls) => {
+          'urls': urls,
+          'username': 'free',
+          'credential': 'free',
+        };
+    Map<String, dynamic> meteredTurn(String urls) => {
+          'urls': urls,
+          'username': _meteredUsername,
+          'credential': _meteredCredential,
+        };
     Map<String, dynamic> legacyTurn(String urls) => {
-      'urls': urls,
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    };
+          'urls': urls,
+          'username': 'openrelayproject',
+          'credential': 'openrelayproject',
+        };
     return <Map<String, dynamic>>[
+      // v1.6.7 PRIMARY — user's own Metered account TURN. Verified
+      // 2026-12-03 by Trickle ICE on the user's phone (Wi-Fi):
+      // two relay candidates on turns:global.relay.metered.ca:443
+      // in 0.358s. Metered STUN first, then the four TURN entries
+      // in the order Metered lists them.
+      {'urls': 'stun:stun.relay.metered.ca:80'},
+      meteredTurn('turn:global.relay.metered.ca:80'),
+      meteredTurn('turn:global.relay.metered.ca:80?transport=tcp'),
+      meteredTurn('turn:global.relay.metered.ca:443'),
+      meteredTurn('turns:global.relay.metered.ca:443?transport=tcp'),
       {'urls': 'stun:stun.l.google.com:19302'},
       {'urls': 'stun:stun.cloudflare.com:3478'},
       {'urls': 'stun:stun1.l.google.com:19302'},
@@ -70,6 +100,19 @@ class TurnCredentials {
       turn('turn:$_staticAuthHost:80?transport=tcp'),
       turn('turn:$_staticAuthHost:443'),
       turn('turn:$_staticAuthHost:80'),
+      // Second independent relay (v1.6.6): freeturn.net is the
+      // other no-signup free TURN (public demo credentials
+      // free/free — see e.g. Mozilla's TURN/TLS test reports
+      // using turns:freeturn.net:5349 with free/free). It sits
+      // AFTER Metered, so Metered stays primary: if Metered
+      // refuses an allocation or is unreachable on a carrier,
+      // the gather still has a relay to fall back to. Same
+      // order — TLS/TCP first, UDP last. If it ever refuses,
+      // libwebrtc just skips those candidates; a dead backup
+      // costs a few allocation round-trips, never the call.
+      freeTurn('turns:freeturn.net:5349'),
+      freeTurn('turn:freeturn.net:3478?transport=tcp'),
+      freeTurn('turn:freeturn.net:3478'),
       // Legacy OpenRelay entries as a fallback.
       legacyTurn('turns:openrelay.metered.ca:443'),
       legacyTurn('turn:openrelay.metered.ca:443?transport=tcp'),

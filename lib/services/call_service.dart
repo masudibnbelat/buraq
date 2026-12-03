@@ -377,6 +377,36 @@ class CallService {
   int _iceSrflxCount = 0;
   int _iceRelayCount = 0;
 
+  /// True once ICE gathering finished for the CURRENT gather
+  /// (v1.6.6): the null-candidate end-of-gathering event in
+  /// onIceCandidate sets it. Reset with the counts in
+  /// _setupPeerConnection / _doIceRestart / the ICE-restart
+  /// re-offer handler, so it always describes the latest
+  /// gather. It lets _iceFailureReason tell a STALLED gather
+  /// (network too slow / blocked — gathering never finished)
+  /// apart from a FINISHED gather with no relay (the TURN
+  /// server was reached and refused the allocation, or was
+  /// unreachable). libwebrtc exposes no allocation error to
+  /// Flutter, so this is the finest distinction available.
+  bool _iceGatheringComplete = false;
+
+  /// When the one ICE restart was last attempted (v1.6.6): the
+  /// failure that spends it arrives TWICE — libwebrtc fires
+  /// onIceConnectionState `failed` AND onConnectionState
+  /// `failed` for the same ICE failure, milliseconds apart —
+  /// and both handlers call _tryIceRestartOrEnd. Without this
+  /// the second call sees _iceRestartTried / _iceRestartRequested
+  /// already set and ends the call at once, so the restart
+  /// never gets its 45 s window: exactly the "Receive →
+  /// Connecting… ~15 s → Call failed — no relay server
+  /// reached" in the 1.6.6 video. A retry within 2 s of the
+  /// last attempt is the same failure event, not a failed
+  /// restart — ignore it. The connecting timeout (45 s) and
+  /// the disconnected grace timer (10 s) both fire well after
+  /// this window, so a real second failure still ends the
+  /// call. Reset in startCall / _resetState / _cleanup.
+  DateTime? _iceRestartAttemptedAt;
+
   /// True while the ICE layer is in `disconnected` (v1.6.0): the
   /// 10 s grace timer in onIceConnectionState only spends the one
   /// restart if ICE is STILL disconnected when it fires — if the
@@ -630,6 +660,7 @@ class CallService {
     _peerRangViaPush = false;
     _iceRestartTried = false;
     _iceRestartRequested = false;
+    _iceRestartAttemptedAt = null;
     _routeManuallySet = false;
     _lastHeadsetDeviceId = null;
     _routeBeforeHeadset = null;
@@ -688,8 +719,8 @@ class CallService {
     // with under ~3 s left the offer cannot arrive and be
     // answered in time — do not ring for a call that is already
     // a missed call server-side.
-    final remaining = const Duration(seconds: 30) -
-        DateTime.now().difference(receivedAt);
+    final remaining =
+        const Duration(seconds: 30) - DateTime.now().difference(receivedAt);
     if (remaining < const Duration(seconds: 3)) return false;
     ensureListening();
     peerUsername = callerUsername;
@@ -701,8 +732,7 @@ class CallService {
     _wasAnswered = false;
     _wasConnected = false;
     _iAmCaller = false;
-    _callId =
-        'in_${callerUsername}_${receivedAt.millisecondsSinceEpoch}';
+    _callId = 'in_${callerUsername}_${receivedAt.millisecondsSinceEpoch}';
     _incomingSince = receivedAt;
     status.value = CallStatus.incoming;
     incoming.value = true;
@@ -916,8 +946,7 @@ class CallService {
     final callId = _callId;
     final iAmCaller = _iAmCaller;
     final video = isVideo;
-    final wasLive =
-        status.value == CallStatus.calling ||
+    final wasLive = status.value == CallStatus.calling ||
         status.value == CallStatus.connected;
     // Hanging up while still ringing, never answered: the callee
     // gets a missed-call row (same as no-answer / decline).
@@ -1046,6 +1075,7 @@ class CallService {
     _peerRangViaPush = false;
     _iceRestartTried = false;
     _iceRestartRequested = false;
+    _iceRestartAttemptedAt = null;
     _routeManuallySet = false;
     peerRinging.value = false;
     _mediaError = '';
@@ -1409,8 +1439,7 @@ class CallService {
   ///   the call-type default when there is none to remember.
   /// - No live call: only the availability flags are refreshed.
   Future<void> _onAudioDevicesChanged() async {
-    final live =
-        status.value == CallStatus.calling ||
+    final live = status.value == CallStatus.calling ||
         status.value == CallStatus.incoming ||
         status.value == CallStatus.connected;
     final headset = await _connectedHeadsetDeviceId();
@@ -1670,10 +1699,12 @@ class CallService {
     _iceHostCount = 0;
     _iceSrflxCount = 0;
     _iceRelayCount = 0;
+    _iceGatheringComplete = false;
     _pc!.onIceCandidate = (candidate) {
       if (candidate.candidate == null) {
         // End of gathering — the counts diagnose a failed call
         // from the log (see _iceFailureReason).
+        _iceGatheringComplete = true;
         print(
           'Buraq: ICE gathered host=$_iceHostCount '
           'srflx=$_iceSrflxCount relay=$_iceRelayCount',
@@ -1758,8 +1789,7 @@ class CallService {
         }
         return;
       }
-      if (state ==
-          RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+      if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
         if (status.value != CallStatus.calling) return;
         _iceDisconnected = true;
         _iceDisconnectedTimer?.cancel();
@@ -1837,8 +1867,8 @@ class CallService {
     final from = (payload['from'] as String?)?.isNotEmpty == true
         ? payload['from'] as String
         : (frame['from_username'] as String?)?.isNotEmpty == true
-        ? frame['from_username'] as String
-        : frame['from'] as String? ?? '';
+            ? frame['from_username'] as String
+            : frame['from'] as String? ?? '';
     switch (kind) {
       case 'offer':
         // ICE-RESTART re-offer (v1.4.39): the caller re-offers
@@ -1853,6 +1883,25 @@ class CallService {
           final reSdp = payload['sdp'] as Map<String, dynamic>?;
           if (reSdp != null) {
             try {
+              // v1.6.6: the caller decided this retry goes
+              // relay-only (it had relay candidates but pairing
+              // failed) — apply the same policy here, or my side
+              // would keep checking direct pairs while the caller
+              // only offers relay. Fresh gather: the counts must
+              // describe THIS gather (see the field comment).
+              if (payload['relayOnly'] == true) {
+                try {
+                  await _pc!.setConfiguration({
+                    'iceServers': TurnCredentials.iceServers(),
+                    'iceTransportPolicy': 'relay',
+                    'sdpSemantics': 'unified-plan',
+                  });
+                } catch (_) {}
+              }
+              _iceHostCount = 0;
+              _iceSrflxCount = 0;
+              _iceRelayCount = 0;
+              _iceGatheringComplete = false;
               await _pc!.setRemoteDescription(
                 RTCSessionDescription(
                   reSdp['sdp'] as String,
@@ -1902,8 +1951,7 @@ class CallService {
             unawaited(
               _writeCallHistoryRow(
                 peer: from,
-                callId:
-                    'in_${from}_${DateTime.now().millisecondsSinceEpoch}',
+                callId: 'in_${from}_${DateTime.now().millisecondsSinceEpoch}',
                 isMine: false,
                 label:
                     'Missed ${(payload['isVideo'] as bool? ?? true) ? 'video' : 'voice'} call',
@@ -1924,8 +1972,7 @@ class CallService {
         // offer this ringing call exists for: fall through and
         // fill it in below. Without this exception the forwarded
         // offer of every woken-up call was auto-declined here.
-        final wasAwaitingOffer =
-            status.value == CallStatus.incoming &&
+        final wasAwaitingOffer = status.value == CallStatus.incoming &&
             _awaitingOffer &&
             _pendingOffer == null &&
             peerUsername == from;
@@ -2007,8 +2054,7 @@ class CallService {
           if (since != null) {
             _incomingSince = since;
             final remaining =
-                const Duration(seconds: 30) -
-                DateTime.now().difference(since);
+                const Duration(seconds: 30) - DateTime.now().difference(since);
             _noAnswerTimer?.cancel();
             if (remaining > const Duration(seconds: 3)) {
               _noAnswerTimer = Timer(remaining, () {
@@ -2096,7 +2142,11 @@ class CallService {
         if (from == peerUsername &&
             status.value == CallStatus.calling &&
             _iAmCaller) {
-          unawaited(_tryIceRestartOrEnd());
+          unawaited(
+            _tryIceRestartOrEnd(
+              peerHadRelay: payload['hadRelay'] as bool? ?? false,
+            ),
+          );
         }
         break;
       case 'rejoin':
@@ -2274,6 +2324,13 @@ class CallService {
   /// allocation — say so plainly instead of a generic "check
   /// connection".
   String _iceFailureReason() {
+    if (_iceRelayCount == 0 && !_iceGatheringComplete) {
+      // Gathering never finished: the relay never answered at
+      // all — a stalled / blocked link, not a refused
+      // allocation. On a 0–6 KB/s mobile-data link this is the
+      // allocation round-trips never completing in time.
+      return 'Call failed — connection timed out (the relay never answered — try again on a stronger signal)';
+    }
     if (_iceRelayCount == 0) {
       return 'Call failed — no connection (no relay server reached)';
     }
@@ -2286,17 +2343,52 @@ class CallService {
   /// the caller re-offers with fresh ICE (new ufrag, new TURN
   /// allocation); the callee asks the caller to do it. After the
   /// one restart, a further failure is real and ends the call.
-  Future<void> _tryIceRestartOrEnd() async {
+  Future<void> _tryIceRestartOrEnd({bool peerHadRelay = false}) async {
     if (status.value != CallStatus.calling) return;
+    // v1.6.6 DOUBLE-FIRE (see _iceRestartAttemptedAt): the
+    // failure that spends the one restart arrives twice
+    // (onIceConnectionState `failed` + onConnectionState
+    // `failed`, milliseconds apart). The second call is the
+    // same failure, not a failed restart — ending here killed
+    // every mobile-data call ~15 s after Receive, before the
+    // restart ever ran. Ignore a retry within 2 s of the last
+    // attempt; the 45 s connecting timeout still ends a call
+    // whose restart genuinely failed.
+    final now = DateTime.now();
+    if (_iceRestartAttemptedAt != null &&
+        now.difference(_iceRestartAttemptedAt!) < const Duration(seconds: 2)) {
+      return;
+    }
     if (_iceRestartTried || _iceRestartRequested) {
       _endLocally(_iceFailureReason());
       return;
     }
+    _iceRestartAttemptedAt = now;
+    // The pre-restart `disconnected` grace timer (10 s) was
+    // armed for the OLD failure — it must not outlive the
+    // restart and end the call inside the fresh 45 s window.
+    // The post-restart ICE state (`checking` / `connected` /
+    // `failed`) re-arms it if ICE disconnects again.
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
     if (_iAmCaller) {
-      await _doIceRestart();
+      // Relay candidates existed (mine, or the peer's — it
+      // tells me in the restart request) but pairing still
+      // failed: the direct/srflx checks are what failed, so
+      // this retry goes relay-only. No relay at all: a fresh
+      // TURN allocation instead — relay-only cannot conjure a
+      // relay candidate that was never gathered.
+      final relayOnly =
+          peerHadRelay || (_iceRelayCount > 0 && _iceGatheringComplete);
+      await _doIceRestart(relayOnly: relayOnly);
     } else {
       _iceRestartRequested = true;
-      _sendSignal({'kind': 'ice-restart-request', 'from': _myUsername});
+      _sendSignal({
+        'kind': 'ice-restart-request',
+        'from': _myUsername,
+        'hadRelay': _iceRelayCount > 0,
+      });
       // Give the caller's restart one more window; if nothing
       // connects by then, this is a real failure.
       _armConnectingTimeout();
@@ -2329,17 +2421,26 @@ class CallService {
   /// gather. The 24 h static-auth credential itself is not
   /// "stale" inside one call — the fresh setConfiguration is
   /// about a fresh TURN ALLOCATION, not expiry.
-  Future<void> _doIceRestart() async {
+  Future<void> _doIceRestart({bool relayOnly = false}) async {
     if (_pc == null || status.value != CallStatus.calling) return;
     _iceRestartTried = true;
     try {
       // Fresh TURN credentials + fresh allocation on the live
       // connection (v1.6.0). Best-effort: if the plugin rejects
       // it, the IceRestart offer below still goes ahead.
+      //
+      // relayOnly (v1.6.6): the first gather HAD relay
+      // candidates but pairing still failed, so this retry
+      // gathers relay-only — flutter_webrtc 1.7.0 honours
+      // iceTransportPolicy in setConfiguration
+      // (IceTransportsType.RELAY). Never the first attempt:
+      // forcing relay first would break Wi-Fi direct calls.
+      // The callee applies the same policy in the re-offer
+      // handler (see the 'offer' case).
       try {
         await _pc!.setConfiguration({
           'iceServers': TurnCredentials.iceServers(),
-          'iceTransportPolicy': 'all',
+          'iceTransportPolicy': relayOnly ? 'relay' : 'all',
           'sdpSemantics': 'unified-plan',
         });
       } catch (e) {
@@ -2348,6 +2449,7 @@ class CallService {
       _iceHostCount = 0;
       _iceSrflxCount = 0;
       _iceRelayCount = 0;
+      _iceGatheringComplete = false;
       final offer = await _pc!.createOffer({
         'mandatory': {
           'OfferToReceiveAudio': true,
@@ -2360,6 +2462,7 @@ class CallService {
       _sendSignal({
         'kind': 'offer',
         'iceRestart': true,
+        'relayOnly': relayOnly,
         'sdp': offer.toMap(),
         'from': _myUsername,
         'isVideo': isVideo,
@@ -2376,8 +2479,7 @@ class CallService {
   /// notification + the Home banner. MainActivity reads this flag
   /// in onUserLeaveHint and enters PiP when the user presses Home.
   Future<void> _syncPipEnabled() async {
-    final enable =
-        isVideo &&
+    final enable = isVideo &&
         (status.value == CallStatus.calling ||
             status.value == CallStatus.connected);
     try {
@@ -2780,6 +2882,7 @@ class CallService {
     _peerRangViaPush = false;
     _iceRestartTried = false;
     _iceRestartRequested = false;
+    _iceRestartAttemptedAt = null;
     _routeManuallySet = false;
     peerRinging.value = false;
     incoming.value = false;
