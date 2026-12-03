@@ -10,7 +10,7 @@ class ThemeSettings {
     this.mode = AppThemeMode.system,
     // Signal blue — one colour for the whole app, no presets.
     // v1.4.5: blue #0073E7 (was #1D4ED8).
-    this.seed = const Color(0xFF0073E7),
+    this.seed = AppColors.appBlue,
     this.amoled = false,
   });
   final AppThemeMode mode;
@@ -24,6 +24,180 @@ class ThemeSettings {
       amoled: amoled ?? this.amoled,
     );
   }
+}
+
+/// Every colour in the app, in one place (v1.6.21).
+///
+/// HOW TO CHANGE A COLOUR: edit the constant here — nowhere else.
+/// No file outside this one may contain a hardcoded `Color(0xFF…)`
+/// literal. (The only exceptions are one-off overlay opacities, noted
+/// at their call sites.) Light and dark variants live side by side,
+/// so changing one theme's colour never silently shifts the other.
+/// Two constants may share a value on purpose (e.g. [tickBlue] and
+/// [appBlue]) — they are separate names so they can diverge later.
+class AppColors {
+  // -- Brand ---------------------------------------------------------
+  /// App blue — light-theme primary, incoming link colour, story ring
+  /// start, update progress ring, no-DP avatar (light).
+  static const Color appBlue = Color(0xFF0073E7);
+
+  /// App blue lifted for dark surfaces (dark-theme primary, splash
+  /// spinner).
+  static const Color appBlueDark = Color(0xFF6191F3);
+
+  /// Seen-tick blue — the checks inside the filled tick discs.
+  static const Color tickBlue = Color(0xFF0073E7);
+
+  /// Sent / delivered tick grey — white at 55% opacity.
+  static const Color tickSentGrey = Color(0x8CFFFFFF);
+
+  /// No-DP avatar background — dark mode (light mode uses [appBlue]).
+  static const Color avatarNoDpDark = Color(0xFF3D5A80);
+
+  /// Own-message bubble — user-picked #2D36EF (v1.6.21). Rendered
+  /// EXACTLY, in both themes, with white text (contrast 7.3:1). No
+  /// darkening lerp any more — the 1.4.34 12%-towards-black lerp is
+  /// gone for the own bubble.
+  static const Color ownBubble = Color(0xFF2D36EF);
+
+  /// Dark blue (the pre-1.4.5 primary) — New-chat FAB + selected
+  /// inbox filter pill.
+  static const Color deepBlue = Color(0xFF1D4ED8);
+
+  /// Amber filter pill when a filter has pending requests.
+  static const Color requestAmber = Color(0xFFB45309);
+
+  /// Story ring gradient, teal end (with [appBlue] as the start).
+  static const Color storyGradientTeal = Color(0xFF00897B);
+
+  // -- Chat ----------------------------------------------------------
+  /// Other side's bubble in dark mode.
+  static const Color otherBubbleDark = Color(0xFF262626);
+
+  /// Light-mode chat background (purple).
+  static const Color chatBackgroundLight = Color(0xFFE7DFF5);
+
+  /// Quote sender-name green — dark mode.
+  static const Color quoteGreenDark = Color(0xFF66BB6A);
+
+  /// Quote sender-name green — light mode.
+  static const Color quoteGreenLight = Color(0xFF166534);
+
+  // -- Surfaces ------------------------------------------------------
+  /// Dark page surface — dark chat / splash / call background.
+  static const Color pageDark = Color(0xFF1B1B1B);
+
+  /// Light-mode text — same value as [pageDark], separate name.
+  static const Color textDark = Color(0xFF1B1B1B);
+
+  /// Dark-mode text.
+  static const Color textLight = Color(0xFFF5F5F5);
+
+  /// Dark tile / container surface (camera-off tile, group tile,
+  /// dark input fill).
+  static const Color surfaceDark = Color(0xFF2B2B2B);
+
+  /// Light input fill / surface low.
+  static const Color surfaceLightLow = Color(0xFFF6F6F6);
+
+  /// Light surface.
+  static const Color surfaceLight = Color(0xFFF0F0F0);
+
+  /// Light surface high / divider.
+  static const Color surfaceLightHigh = Color(0xFFE9E9E9);
+
+  /// Light surface highest.
+  static const Color surfaceLightHighest = Color(0xFFE3E3E3);
+
+  /// Light muted text.
+  static const Color mutedLight = Color(0xFF5E5E5E);
+
+  /// Light outline.
+  static const Color outlineLight = Color(0xFFB9B9B9);
+
+  /// Light error red.
+  static const Color errorLight = Color(0xFFD32F2F);
+
+  /// Light primary container (blue tint).
+  static const Color primaryContainerLight = Color(0xFFDBE6FF);
+
+  /// Light on-primary-container (deep blue text on the tint).
+  static const Color onPrimaryContainerLight = Color(0xFF153A9E);
+
+  /// Dark surface lowest.
+  static const Color surfaceDarkLowest = Color(0xFF121212);
+
+  /// Dark surface low.
+  static const Color surfaceDarkLow = Color(0xFF232323);
+
+  /// Dark surface high.
+  static const Color surfaceDarkHigh = Color(0xFF333333);
+
+  /// Dark surface highest (also dark secondary container + outline
+  /// variant).
+  static const Color surfaceDarkHighest = Color(0xFF3B3B3B);
+
+  /// Dark muted text.
+  static const Color mutedDark = Color(0xFFA7AFBC);
+
+  /// Dark outline.
+  static const Color outlineDark = Color(0xFF4A4A4A);
+
+  /// Dark error red.
+  static const Color errorDark = Color(0xFFFF453A);
+
+  /// Dark primary container (blue-grey tint).
+  static const Color primaryContainerDark = Color(0xFF2B3446);
+
+  /// Dark on-primary-container (pale blue text on the tint).
+  static const Color onPrimaryContainerDark = Color(0xFF9DBBF8);
+
+  /// Hint text — dark mode.
+  static const Color hintDark = Color(0xFF9E9E9E);
+
+  /// Hint text — light mode.
+  static const Color hintLight = Color(0xFF848484);
+
+  /// AMOLED surface low.
+  static const Color amoledLow = Color(0xFF0D0D0D);
+
+  /// AMOLED surface.
+  static const Color amoledSurface = Color(0xFF161616);
+
+  /// AMOLED surface high.
+  static const Color amoledHigh = Color(0xFF1F1F1F);
+
+  /// AMOLED surface highest.
+  static const Color amoledHighest = Color(0xFF2A2A2A);
+
+  // -- Status --------------------------------------------------------
+  /// Online presence green.
+  static const Color onlineGreen = Color(0xFF25D366);
+
+  /// Green action buttons (Edit / Copy, Install).
+  static const Color actionGreen = Color(0xFF388E3C);
+
+  /// Return-to-call banner green.
+  static const Color callChipGreen = Color(0xFF1B7A3D);
+
+  /// Call notification action — Answer.
+  static const Color answerGreen = Color(0xFF4CAF50);
+
+  /// Call notification action — Decline.
+  static const Color declineRed = Color(0xFFF44336);
+
+  /// Destructive red — delete buttons / cards.
+  static const Color deleteRed = Color(0xFFB71C1C);
+
+  // -- Gradients / sheets --------------------------------------------
+  /// App-lock aurora gradient, dark start.
+  static const Color gradientCharcoal = Color(0xFF141416);
+
+  /// Call background gradient, dark end.
+  static const Color gradientBlack = Color(0xFF101012);
+
+  /// Call bottom-sheet background.
+  static const Color sheetDark = Color(0xFF242424);
 }
 
 /// Lightweight theme controller: a single ValueNotifier, no state
@@ -95,30 +269,30 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
     // divider #E9E9E9, text #1B1B1B, hint #848484, blue #0073E7
     // (v1.4.5: was #1D4ED8).
     final scheme = ColorScheme.light(
-      primary: const Color(0xFF0073E7),
+      primary: AppColors.appBlue,
       onPrimary: Colors.white,
-      primaryContainer: const Color(0xFFDBE6FF),
-      onPrimaryContainer: const Color(0xFF153A9E),
-      secondary: const Color(0xFF0073E7),
+      primaryContainer: AppColors.primaryContainerLight,
+      onPrimaryContainer: AppColors.onPrimaryContainerLight,
+      secondary: AppColors.appBlue,
       onSecondary: Colors.white,
-      secondaryContainer: const Color(0xFFE9E9E9),
-      onSecondaryContainer: const Color(0xFF1B1B1B),
-      tertiary: const Color(0xFF0073E7),
-      tertiaryContainer: const Color(0xFFDBE6FF),
-      onTertiaryContainer: const Color(0xFF153A9E),
-      error: const Color(0xFFD32F2F),
+      secondaryContainer: AppColors.surfaceLightHigh,
+      onSecondaryContainer: AppColors.textDark,
+      tertiary: AppColors.appBlue,
+      tertiaryContainer: AppColors.primaryContainerLight,
+      onTertiaryContainer: AppColors.onPrimaryContainerLight,
+      error: AppColors.errorLight,
       onError: Colors.white,
       surface: Colors.white,
-      onSurface: const Color(0xFF1B1B1B),
+      onSurface: AppColors.textDark,
       surfaceContainerLowest: Colors.white,
-      surfaceContainerLow: const Color(0xFFF6F6F6),
-      surfaceContainer: const Color(0xFFF0F0F0),
-      surfaceContainerHigh: const Color(0xFFE9E9E9),
-      surfaceContainerHighest: const Color(0xFFE3E3E3),
-      onSurfaceVariant: const Color(0xFF5E5E5E),
-      outline: const Color(0xFFB9B9B9),
-      outlineVariant: const Color(0xFFE9E9E9),
-      inverseSurface: const Color(0xFF1B1B1B),
+      surfaceContainerLow: AppColors.surfaceLightLow,
+      surfaceContainer: AppColors.surfaceLight,
+      surfaceContainerHigh: AppColors.surfaceLightHigh,
+      surfaceContainerHighest: AppColors.surfaceLightHighest,
+      onSurfaceVariant: AppColors.mutedLight,
+      outline: AppColors.outlineLight,
+      outlineVariant: AppColors.surfaceLightHigh,
+      inverseSurface: AppColors.textDark,
       onInverseSurface: Colors.white,
     );
     final theme = _build(scheme, seed);
@@ -139,31 +313,31 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
     // #232323 / #2B2B2B / #333333, divider #3B3B3B, secondary text
     // #A7AFBC, blue lifted to #6191F3 so it reads on dark.
     var scheme = ColorScheme.dark(
-      primary: const Color(0xFF6191F3),
+      primary: AppColors.appBlueDark,
       onPrimary: Colors.white,
-      primaryContainer: const Color(0xFF2B3446),
-      onPrimaryContainer: const Color(0xFF9DBBF8),
-      secondary: const Color(0xFF6191F3),
+      primaryContainer: AppColors.primaryContainerDark,
+      onPrimaryContainer: AppColors.onPrimaryContainerDark,
+      secondary: AppColors.appBlueDark,
       onSecondary: Colors.white,
-      secondaryContainer: const Color(0xFF3B3B3B),
-      onSecondaryContainer: const Color(0xFFF5F5F5),
-      tertiary: const Color(0xFF6191F3),
-      tertiaryContainer: const Color(0xFF2B3446),
-      onTertiaryContainer: const Color(0xFF9DBBF8),
-      error: const Color(0xFFFF453A),
+      secondaryContainer: AppColors.surfaceDarkHighest,
+      onSecondaryContainer: AppColors.textLight,
+      tertiary: AppColors.appBlueDark,
+      tertiaryContainer: AppColors.primaryContainerDark,
+      onTertiaryContainer: AppColors.onPrimaryContainerDark,
+      error: AppColors.errorDark,
       onError: Colors.white,
-      surface: const Color(0xFF1B1B1B),
-      onSurface: const Color(0xFFF5F5F5),
-      surfaceContainerLowest: const Color(0xFF121212),
-      surfaceContainerLow: const Color(0xFF232323),
-      surfaceContainer: const Color(0xFF2B2B2B),
-      surfaceContainerHigh: const Color(0xFF333333),
-      surfaceContainerHighest: const Color(0xFF3B3B3B),
-      onSurfaceVariant: const Color(0xFFA7AFBC),
-      outline: const Color(0xFF4A4A4A),
-      outlineVariant: const Color(0xFF3B3B3B),
+      surface: AppColors.pageDark,
+      onSurface: AppColors.textLight,
+      surfaceContainerLowest: AppColors.surfaceDarkLowest,
+      surfaceContainerLow: AppColors.surfaceDarkLow,
+      surfaceContainer: AppColors.surfaceDark,
+      surfaceContainerHigh: AppColors.surfaceDarkHigh,
+      surfaceContainerHighest: AppColors.surfaceDarkHighest,
+      onSurfaceVariant: AppColors.mutedDark,
+      outline: AppColors.outlineDark,
+      outlineVariant: AppColors.surfaceDarkHighest,
       inverseSurface: Colors.white,
-      onInverseSurface: const Color(0xFF1B1B1B),
+      onInverseSurface: AppColors.textDark,
     );
     if (isAmoled) {
       // Pure-black AMOLED: surfaces must stay pure black, but cards /
@@ -171,10 +345,10 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
       scheme = scheme.copyWith(
         surface: Colors.black,
         surfaceContainerLowest: Colors.black,
-        surfaceContainerLow: const Color(0xFF0D0D0D),
-        surfaceContainer: const Color(0xFF161616),
-        surfaceContainerHigh: const Color(0xFF1F1F1F),
-        surfaceContainerHighest: const Color(0xFF2A2A2A),
+        surfaceContainerLow: AppColors.amoledLow,
+        surfaceContainer: AppColors.amoledSurface,
+        surfaceContainerHigh: AppColors.amoledHigh,
+        surfaceContainerHighest: AppColors.amoledHighest,
       );
     }
     final base = _build(scheme, seed);
@@ -263,8 +437,8 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
         // Muted helper / hint text: Signal hint #848484.
         hintStyle: TextStyle(
           color: scheme.brightness == Brightness.dark
-              ? const Color(0xFF9E9E9E)
-              : const Color(0xFF848484),
+              ? AppColors.hintDark
+              : AppColors.hintLight,
         ),
         labelStyle: TextStyle(color: scheme.onSurfaceVariant),
       ),

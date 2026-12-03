@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../services/app_updater.dart';
+import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 
 /// In-app update as a MODERN, SIMPLE centered dialog (v1.4.7
@@ -334,7 +335,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                       label: const Text('Install'),
                       // Green Install button (v1.4.10): just "Install".
                       style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFF388E3C),
+                        backgroundColor: AppColors.actionGreen,
                         foregroundColor: Colors.white,
                       ),
                     ),
@@ -468,7 +469,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               strokeCap: StrokeCap.round,
               backgroundColor: scheme.surfaceContainerHighest,
               valueColor: const AlwaysStoppedAnimation<Color>(
-                Color(0xFF0073E7),
+                AppColors.appBlue,
               ),
             ),
           ),

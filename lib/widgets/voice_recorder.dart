@@ -6,6 +6,7 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 
 import '../services/voice_service.dart';
+import '../theme/app_theme.dart';
 import 'common.dart';
 
 /// Real voice recording in the composer, WhatsApp-style (the layout
@@ -306,7 +307,7 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
                       width: 56,
                       height: 56,
                       decoration: const BoxDecoration(
-                        color: Color(0xFF25D366),
+                        color: AppColors.onlineGreen,
                         shape: BoxShape.circle,
                       ),
                       child: IconButton(

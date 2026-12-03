@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../services/group_call_service.dart';
+import '../theme/app_theme.dart';
 
 /// Group call screen (v1.4.12): small-group mesh call, up to 4 other
 /// members. Grid of remote videos + my preview, elapsed time, mute /
@@ -111,9 +112,9 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
         }
       },
       child: Scaffold(
-        backgroundColor: const Color(0xFF1B1B1B),
+        backgroundColor: AppColors.pageDark,
         appBar: AppBar(
-          backgroundColor: const Color(0xFF1B1B1B),
+          backgroundColor: AppColors.pageDark,
           foregroundColor: Colors.white,
           title: Text(widget.groupName),
         ),
@@ -242,7 +243,7 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
                       (isMe ? _svc.isVideoOn.value : true);
                   return Container(
                     decoration: BoxDecoration(
-                      color: const Color(0xFF2B2B2B),
+                      color: AppColors.surfaceDark,
                       borderRadius: BorderRadius.circular(16),
                     ),
                     clipBehavior: Clip.antiAlias,

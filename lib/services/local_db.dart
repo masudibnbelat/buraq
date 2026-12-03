@@ -224,6 +224,27 @@ class LocalDb {
     return messages.reversed.toList();
   }
 
+  /// One message by id (v1.6.23 — pinned-message availability
+  /// check). Null when the row is gone (deleted / expired).
+  Future<ChatMessage?> getMessage(String id) async {
+    final db = await _database;
+    final rows = await db.query(
+      'messages',
+      columns: ['json'],
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    try {
+      return ChatMessage.fromJson(
+        jsonDecode(rows.first['json'] as String) as Map<String, dynamic>,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// How many messages this chat has stored (for the "load earlier"
   /// affordance in ChatScreen).
   Future<int> countMessages(String chatId) async {

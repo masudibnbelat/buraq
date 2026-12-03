@@ -20,24 +20,38 @@ enum MessageKind {
 /// Incoming messages never carry a status (they are already here).
 enum MessageStatus { pending, sent, delivered, read }
 
-/// Sticker refs (v1.4.37): a sticker message's text IS the ref,
-/// `sticker:default:<name>` — the image is a bundled asset, so
-/// the ref renders offline with no download. Group messages store
-/// `@sender: <text>`, so the sender prefix is stripped before
-/// the check. Returns the sticker name, or null for anything that
-/// is not a sticker ref. Used by the render path AND by
+/// Sticker refs (v1.4.37, packs generalised v1.6.22): a sticker
+/// message's text IS the ref, `sticker:<pack>:<name>` — the image
+/// is a bundled asset, so the ref renders offline with no download.
+/// Known packs: `default` (static PNGs) and `animated` (animated
+/// WebP, v1.6.22). Group messages store `@sender: <text>`, so the
+/// sender prefix is stripped before the check. Returns the pack and
+/// name, or null for anything that is not a sticker ref — including
+/// refs for packs this build does not know, so an unknown ref never
+/// renders as a sticker (the render path's kind-based placeholder
+/// covers it instead of raw text). Used by the render path AND by
 /// [ChatMessage.fromJson], so a sticker saved with the wrong kind
 /// (group envelope without media_kind, old sender, dropped field)
 /// still renders as a sticker instead of raw text — the text, not
 /// the kind flag, is the source of truth.
-String? stickerNameFromRef(String text) {
+({String pack, String name})? stickerPackAndNameFromRef(String text) {
   var t = text.trim();
   final prefixMatch = RegExp(r'^@[^:]+: ').firstMatch(t);
   if (prefixMatch != null) t = t.substring(prefixMatch.end);
-  const prefix = 'sticker:default:';
+  const prefix = 'sticker:';
   if (!t.startsWith(prefix)) return null;
-  final name = t.substring(prefix.length).trim();
-  return name.isEmpty ? null : name;
+  final rest = t.substring(prefix.length);
+  final sep = rest.indexOf(':');
+  if (sep <= 0) return null;
+  final pack = rest.substring(0, sep);
+  final name = rest.substring(sep + 1).trim();
+  if (name.isEmpty) return null;
+  if (pack != 'default' && pack != 'animated') return null;
+  return (pack: pack, name: name);
+}
+
+String? stickerNameFromRef(String text) {
+  return stickerPackAndNameFromRef(text)?.name;
 }
 
 /// Home inbox preview label for a message (v1.4.42): the text wins
@@ -45,7 +59,7 @@ String? stickerNameFromRef(String text) {
 /// media message shows its own kind label — "🎤 Voice message",
 /// "📷 Photo" — instead of the generic "New message" the inbox
 /// used to show for every media arrival. A sticker ref shows
-/// "Sticker", never the raw `sticker:default:<name>` text.
+/// "Sticker", never the raw `sticker:<pack>:<name>` text.
 /// [kind] is a [MessageKind] name or a mediaKind string
 /// ('image' | 'video' | 'voice' | 'document' | 'drawing' |
 /// 'sticker'). Same labels as the reply-quote media labels in

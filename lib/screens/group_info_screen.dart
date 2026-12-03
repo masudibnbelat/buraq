@@ -1,5 +1,4 @@
 // Location: lib/screens/group_info_screen.dart
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -8,14 +7,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
-import '../services/chat_store.dart';
+import '../services/chat_pins.dart';
 import '../services/friend_requests.dart';
 import '../services/group_meta.dart';
 import '../services/local_db.dart';
+import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 import 'group_call_screen.dart';
-import 'image_viewer.dart';
 
 /// Group profile page (v1.4.12): tap a group header to get here.
 /// Avatar + name + member count, members with roles, admin actions,
@@ -38,8 +37,9 @@ class GroupInfoScreen extends StatefulWidget {
 class _GroupInfoScreenState extends State<GroupInfoScreen>
     with SingleTickerProviderStateMixin {
   GroupMeta? _meta;
-  List<ChatMessage> _media = [];
-  bool _loadingMedia = true;
+
+  /// Pinned messages for this group (v1.6.23, multi-pin list).
+  ChatPins? _pins;
 
   // v1.4.16 — one short staggered entrance: avatar -> name -> count
   // -> action icons -> sections. 750ms total, ease-out, no looping.
@@ -99,28 +99,36 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   Future<void> _load() async {
     final meta = await GroupMeta.load(_groupId);
     await meta.ensureAdmins(widget.chat.members);
-    List<ChatMessage> media = [];
-    try {
-      final all = await ChatStore.instance.load(widget.chat.id);
-      media = all
-          .where(
-            (m) =>
-                (m.kind == MessageKind.image ||
-                    m.kind == MessageKind.video ||
-                    m.kind == MessageKind.document ||
-                    m.kind == MessageKind.drawing) &&
-                m.deletedBy == null,
-          )
-          .toList()
-          .reversed
-          .toList();
-    } catch (_) {}
+    final pins = await ChatPins.load(widget.chat.id, groupId: _groupId);
     if (!mounted) return;
     setState(() {
       _meta = meta;
-      _media = media;
-      _loadingMedia = false;
+      _pins = pins;
     });
+  }
+
+  /// Pinned-messages modal (v1.6.23): tap a pinned message to
+  /// jump to it in the chat — pop back with its id.
+  Future<void> _showPinned() async {
+    final jumpId = await showPinnedMessagesSheet(
+      context,
+      chatId: widget.chat.id,
+      groupId: _groupId,
+      isGroup: true,
+    );
+    if (mounted) {
+      final pins = await ChatPins.load(widget.chat.id, groupId: _groupId);
+      if (mounted) setState(() => _pins = pins);
+    }
+    if (jumpId != null && jumpId.isNotEmpty && mounted) {
+      Navigator.pop(context, jumpId);
+    }
+  }
+
+  /// Media-and-Files modal (v1.6.23): Photos | Videos |
+  /// Documents | Links for this group.
+  Future<void> _showMediaFiles() async {
+    await showMediaFilesSheet(context, chatId: widget.chat.id);
   }
 
   Future<void> _rename() async {
@@ -324,7 +332,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final pad = Responsive.horizontalPadding(context);
-    final pinned = _meta?.pinned;
+    final pinnedCount = _pins?.pins.length ?? 0;
     return Scaffold(
       appBar: AppBar(title: const Text('Group info')),
       body: ResponsiveCenter(
@@ -434,22 +442,20 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (pinned != null)
-                      Card(
-                        child: ListTile(
-                          leading: const Icon(Icons.push_pin_rounded),
-                          title: Text(pinned.text, maxLines: 2),
-                          subtitle: Text('Pinned by ${pinned.by}'),
-                          trailing: IconButton(
-                            icon: const Icon(Icons.close_rounded),
-                            tooltip: 'Unpin',
-                            onPressed: () async {
-                              await _meta!.setPinned(null);
-                              if (mounted) setState(() {});
-                            },
-                          ),
-                        ),
+                    // Pinned messages (v1.6.23): a row with the
+                    // count — tap opens the modal listing this
+                    // group's pins; tapping one jumps the chat to it.
+                    ListTile(
+                      leading: const Icon(Icons.push_pin_rounded),
+                      title: const Text('Pinned messages'),
+                      subtitle: Text(
+                        pinnedCount == 0
+                            ? 'No pinned messages'
+                            : '$pinnedCount pinned',
                       ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: _showPinned,
+                    ),
                     SwitchListTile(
                       title: const Text('Mute notifications'),
                       value: _meta?.muted ?? false,
@@ -471,68 +477,21 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                         onTap: _addMembers,
                       ),
                     const Divider(),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        'Media & files (${_media.length})',
-                        style: const TextStyle(fontWeight: FontWeight.bold),
+                    // Media and Files (v1.6.23): Photos | Videos |
+                    // Documents | Links for this group, grouped by
+                    // date — behind this card's modal now, instead
+                    // of the old inline grid.
+                    Card(
+                      child: ListTile(
+                        leading: const Icon(Icons.perm_media_rounded),
+                        title: const Text('Media and Files'),
+                        subtitle: const Text(
+                          'Photos, videos, documents & links',
+                        ),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: _showMediaFiles,
                       ),
                     ),
-                    if (_loadingMedia)
-                      const Center(child: CircularProgressIndicator())
-                    else if (_media.isEmpty)
-                      const Text('Nothing shared in this group yet.')
-                    else
-                      GridView.builder(
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: 3,
-                              crossAxisSpacing: 6,
-                              mainAxisSpacing: 6,
-                            ),
-                        itemCount: _media.length,
-                        itemBuilder: (context, i) {
-                          final m = _media[i];
-                          final path = m.filePath;
-                          final isImage =
-                              m.kind == MessageKind.image ||
-                              m.kind == MessageKind.drawing;
-                          return GestureDetector(
-                            onTap: path == null
-                                ? null
-                                : () => Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => MediaViewerScreen(
-                                        message: m,
-                                        onForward: () {},
-                                      ),
-                                    ),
-                                  ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(10),
-                              child: Container(
-                                color: scheme.surfaceContainerHigh,
-                                child:
-                                    isImage &&
-                                        path != null &&
-                                        File(path).existsSync()
-                                    ? Image.file(File(path), fit: BoxFit.cover)
-                                    : Center(
-                                        child: Icon(
-                                          m.kind == MessageKind.video
-                                              ? Icons.videocam_rounded
-                                              : Icons.insert_drive_file_rounded,
-                                          color: scheme.onSurfaceVariant,
-                                        ),
-                                      ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
                     const Divider(),
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -855,8 +814,7 @@ class _FriendPickDialogState extends State<FriendPickDialog> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: FilledButton(
-                      onPressed: () =>
-                          Navigator.pop(context, _picked.toList()),
+                      onPressed: () => Navigator.pop(context, _picked.toList()),
                       child: Text('Add (${_picked.length})'),
                     ),
                   ),
@@ -877,9 +835,7 @@ class _FriendPickDialogState extends State<FriendPickDialog> {
     final scheme = Theme.of(ctx).colorScheme;
     return PressScale(
       child: Material(
-        color: selected
-            ? scheme.primaryContainer
-            : scheme.surfaceContainerHigh,
+        color: selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(20),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -910,10 +866,7 @@ class _FriendPickDialogState extends State<FriendPickDialog> {
                     ),
                   ),
                 ),
-                Checkbox(
-                  value: selected,
-                  onChanged: (_) => _toggle(u),
-                ),
+                Checkbox(value: selected, onChanged: (_) => _toggle(u)),
               ],
             ),
           ),

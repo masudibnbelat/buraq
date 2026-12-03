@@ -8,6 +8,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../services/api_client.dart';
+import '../theme/app_theme.dart';
 import '../services/call_service.dart';
 import '../services/local_db.dart';
 import '../widgets/common.dart';
@@ -572,7 +573,7 @@ class _CallScreenState extends State<CallScreen>
     }
     await showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF242424),
+      backgroundColor: AppColors.sheetDark,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
@@ -859,7 +860,7 @@ class _CallScreenState extends State<CallScreen>
   static const _bgGradient = LinearGradient(
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
-    colors: [Color(0xFF1B1B1B), Color(0xFF101012)],
+    colors: [AppColors.pageDark, AppColors.gradientBlack],
   );
 
   @override
@@ -936,7 +937,7 @@ class _CallScreenState extends State<CallScreen>
             }
           },
           child: Scaffold(
-            backgroundColor: const Color(0xFF1B1B1B),
+            backgroundColor: AppColors.pageDark,
             // v1.6.6 (see the _callStatusBarStyle comment): the
             // AnnotatedRegion is what actually keeps the white
             // status-bar icons — it wins over the underlying
@@ -1328,7 +1329,7 @@ class _CallScreenState extends State<CallScreen>
   Widget _cameraOffTile({required Key key, required bool large}) {
     return Container(
       key: key,
-      color: const Color(0xFF2B2B2B),
+      color: AppColors.surfaceDark,
       child: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,

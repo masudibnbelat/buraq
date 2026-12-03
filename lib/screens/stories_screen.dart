@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/api_client.dart';
+import '../theme/app_theme.dart';
 import '../services/auth_service.dart';
 import '../services/friend_requests.dart';
 import '../services/media_convert.dart';
@@ -1113,7 +1114,7 @@ class _StoryRowState extends State<StoryRow> {
           decoration: const BoxDecoration(
             shape: BoxShape.circle,
             gradient: LinearGradient(
-              colors: [Color(0xFF0073E7), Color(0xFF00897B)],
+              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1168,7 +1169,7 @@ class _StoryRowState extends State<StoryRow> {
           decoration: const BoxDecoration(
             shape: BoxShape.circle,
             gradient: LinearGradient(
-              colors: [Color(0xFF0073E7), Color(0xFF00897B)],
+              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1742,7 +1743,7 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
         return Container(
           decoration: const BoxDecoration(
             gradient: LinearGradient(
-              colors: [Color(0xFF0073E7), Color(0xFF00897B)],
+              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1790,7 +1791,7 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
         return Container(
           decoration: const BoxDecoration(
             gradient: LinearGradient(
-              colors: [Color(0xFF0073E7), Color(0xFF00897B)],
+              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1983,7 +1984,7 @@ class _StoryViewerState extends State<_StoryViewer> {
             height: double.infinity,
             decoration: const BoxDecoration(
               gradient: LinearGradient(
-                colors: [Color(0xFF0073E7), Color(0xFF00897B)],
+                colors: [AppColors.appBlue, AppColors.storyGradientTeal],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
               ),
@@ -2242,7 +2243,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                 height: double.infinity,
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
-                    colors: [Color(0xFF0073E7), Color(0xFF00897B)],
+                    colors: [AppColors.appBlue, AppColors.storyGradientTeal],
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                   ),

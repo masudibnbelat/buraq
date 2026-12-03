@@ -298,10 +298,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       Text(
                         title,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.045),
-                            17.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
                           fontWeight: FontWeight.w600,
                           color: scheme.onSurface,
                         ),
@@ -310,10 +307,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       Text(
                         subtitle,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.036),
-                            14.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.036), 14.0),
                           color: scheme.onSurfaceVariant,
                         ),
                       ),
@@ -475,27 +469,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
       } on ApiException catch (e) {
         if (!e.isAvatarFormatRejected) rethrow;
-        debugPrint(
-          'Buraq: avatar WebP rejected by server, retrying as JPEG',
-        );
+        debugPrint('Buraq: avatar WebP rejected by server, retrying as JPEG');
         final jpeg = await MediaConvert.convertAvatarForUpload(
           bytes,
           webp: false,
         );
         if (jpeg == null) {
           if (!mounted) return;
-          showInfoSnack(
-            context,
-            'Could not read that photo. Try another one.',
-          );
+          showInfoSnack(context, 'Could not read that photo. Try another one.');
           return;
         }
         formatUsed = 'JPEG';
-        await ApiClient().uploadAvatar(
-          token,
-          jpeg.bytes,
-          jpeg.contentType,
-        );
+        await ApiClient().uploadAvatar(token, jpeg.bytes, jpeg.contentType);
       }
       debugPrint('Buraq: avatar uploaded as $formatUsed');
       if (!mounted) return;
@@ -853,182 +838,179 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: SlideFadeIn(
                 delay: const Duration(milliseconds: 40),
                 child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: scheme.outlineVariant,
-                        borderRadius: BorderRadius.circular(2),
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 40,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: scheme.outlineVariant,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Change username',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.onSurface,
+                    const SizedBox(height: 20),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Change username',
+                            style: TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.w700,
+                              color: scheme.onSurface,
+                            ),
                           ),
                         ),
-                      ),
-                      IconButton(
-                        icon: Icon(
-                          Icons.close_rounded,
-                          size: math.min(
-                            Responsive.wPct(ctx, 0.06),
-                            24.0,
+                        IconButton(
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                            color: scheme.onSurfaceVariant,
                           ),
-                          color: scheme.onSurfaceVariant,
+                          tooltip: 'Close',
+                          onPressed: () => Navigator.pop(sheetCtx),
                         ),
-                        tooltip: 'Close',
-                        onPressed: () => Navigator.pop(sheetCtx),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: ctrl,
-                    autofocus: true,
-                    maxLength: 32,
-                    style: TextStyle(
-                      fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
+                      ],
                     ),
-                    decoration: _editDecoration(
-                      ctx,
-                      'lowercase, 4-32 characters',
-                    ).copyWith(prefixText: '@ '),
-                    onChanged: (_) {
-                      timer?.cancel();
-                      timer = Timer(
-                        const Duration(milliseconds: 500),
-                        () => check(ctrl.text, setSheet),
-                      );
-                    },
-                  ),
-                  SizedBox(height: Responsive.hPct(ctx, 0.01)),
-                  statusRow(),
-                  SizedBox(height: Responsive.hPct(ctx, 0.022)),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      style: FilledButton.styleFrom(
-                        padding: EdgeInsets.symmetric(
-                          vertical: Responsive.hPct(ctx, 0.018),
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20),
-                        ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: ctrl,
+                      autofocus: true,
+                      maxLength: 32,
+                      style: TextStyle(
+                        fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
                       ),
-                      onPressed: !canSave
-                          ? null
-                          : () async {
-                              setSheet(() => saving = true);
-                              try {
-                                final saved = await ApiClient().setUsername(
-                                  token,
-                                  name,
-                                );
-                                await AuthService.instance.updateUsername(
-                                  saved,
-                                );
-                                ChatService.instance.updateUsername(saved);
-                                final prefs =
-                                    await SharedPreferences.getInstance();
-                                // Display name was just the old
-                                // username — follow the new one.
-                                final savedName = prefs.getString(
-                                  'display_name_v1',
-                                );
-                                if (savedName == null || savedName == old) {
-                                  await prefs.setString(
-                                    'display_name_v1',
+                      decoration: _editDecoration(
+                        ctx,
+                        'lowercase, 4-32 characters',
+                      ).copyWith(prefixText: '@ '),
+                      onChanged: (_) {
+                        timer?.cancel();
+                        timer = Timer(
+                          const Duration(milliseconds: 500),
+                          () => check(ctrl.text, setSheet),
+                        );
+                      },
+                    ),
+                    SizedBox(height: Responsive.hPct(ctx, 0.01)),
+                    statusRow(),
+                    SizedBox(height: Responsive.hPct(ctx, 0.022)),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton(
+                        style: FilledButton.styleFrom(
+                          padding: EdgeInsets.symmetric(
+                            vertical: Responsive.hPct(ctx, 0.018),
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                        ),
+                        onPressed: !canSave
+                            ? null
+                            : () async {
+                                setSheet(() => saving = true);
+                                try {
+                                  final saved = await ApiClient().setUsername(
+                                    token,
+                                    name,
+                                  );
+                                  await AuthService.instance.updateUsername(
                                     saved,
                                   );
-                                }
-                                if (!mounted) return;
-                                setState(() {
-                                  if (_displayName == old) {
-                                    _displayName = saved;
+                                  ChatService.instance.updateUsername(saved);
+                                  final prefs =
+                                      await SharedPreferences.getInstance();
+                                  // Display name was just the old
+                                  // username — follow the new one.
+                                  final savedName = prefs.getString(
+                                    'display_name_v1',
+                                  );
+                                  if (savedName == null || savedName == old) {
+                                    await prefs.setString(
+                                      'display_name_v1',
+                                      saved,
+                                    );
                                   }
-                                });
-                                if (sheetCtx.mounted) {
-                                  Navigator.pop(sheetCtx);
-                                }
-                                showInfoSnack(
-                                  context,
-                                  'Username changed to @$saved. Your old '
-                                  'invite link no longer works.',
-                                );
-                              } on ApiException catch (e) {
-                                if (!mounted) return;
-                                if (e.isAccountGone) {
+                                  if (!mounted) return;
+                                  setState(() {
+                                    if (_displayName == old) {
+                                      _displayName = saved;
+                                    }
+                                  });
                                   if (sheetCtx.mounted) {
                                     Navigator.pop(sheetCtx);
                                   }
-                                  await _handleAccountGone();
-                                } else {
-                                  setSheet(() {
-                                    saving = false;
-                                    status = 'error';
-                                    errorMsg = e.message;
-                                  });
+                                  showInfoSnack(
+                                    context,
+                                    'Username changed to @$saved. Your old '
+                                    'invite link no longer works.',
+                                  );
+                                } on ApiException catch (e) {
+                                  if (!mounted) return;
+                                  if (e.isAccountGone) {
+                                    if (sheetCtx.mounted) {
+                                      Navigator.pop(sheetCtx);
+                                    }
+                                    await _handleAccountGone();
+                                  } else {
+                                    setSheet(() {
+                                      saving = false;
+                                      status = 'error';
+                                      errorMsg = e.message;
+                                    });
+                                  }
                                 }
-                              }
-                            },
-                      child: saving
-                          ? SizedBox(
-                              width: statusIconSize,
-                              height: statusIconSize,
-                              child: const CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : Text(
-                              'Save username',
-                              style: TextStyle(
-                                fontSize: math.min(
-                                  Responsive.wPct(ctx, 0.042),
-                                  16.0,
+                              },
+                        child: saving
+                            ? SizedBox(
+                                width: statusIconSize,
+                                height: statusIconSize,
+                                child: const CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
                                 ),
-                                fontWeight: FontWeight.w600,
+                              )
+                            : Text(
+                                'Save username',
+                                style: TextStyle(
+                                  fontSize: math.min(
+                                    Responsive.wPct(ctx, 0.042),
+                                    16.0,
+                                  ),
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
-                            ),
-                    ),
-                  ),
-                  SizedBox(height: Responsive.hPct(ctx, 0.01)),
-                  Center(
-                    child: TextButton(
-                      onPressed: () => Navigator.pop(sheetCtx),
-                      style: TextButton.styleFrom(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: Responsive.wPct(ctx, 0.04),
-                          vertical: Responsive.hPct(ctx, 0.014),
-                        ),
                       ),
-                      child: Text(
-                        'Cancel',
-                        style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.042),
-                            16.0,
+                    ),
+                    SizedBox(height: Responsive.hPct(ctx, 0.01)),
+                    Center(
+                      child: TextButton(
+                        onPressed: () => Navigator.pop(sheetCtx),
+                        style: TextButton.styleFrom(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: Responsive.wPct(ctx, 0.04),
+                            vertical: Responsive.hPct(ctx, 0.014),
                           ),
-                          fontWeight: FontWeight.w600,
+                        ),
+                        child: Text(
+                          'Cancel',
+                          style: TextStyle(
+                            fontSize: math.min(
+                              Responsive.wPct(ctx, 0.042),
+                              16.0,
+                            ),
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
             ),
           );
         },
@@ -1080,10 +1062,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return InputDecoration(
       hintText: hint,
       hintStyle: TextStyle(
-        color: isDark ? const Color(0xFF9E9E9E) : const Color(0xFF848484),
+        color: isDark ? AppColors.hintDark : AppColors.hintLight,
       ),
       filled: true,
-      fillColor: isDark ? const Color(0xFF2B2B2B) : const Color(0xFFF6F6F6),
+      fillColor: isDark ? AppColors.surfaceDark : AppColors.surfaceLightLow,
       border: enabledBorder,
       enabledBorder: enabledBorder,
       focusedBorder: focusedBorder,

@@ -22,33 +22,46 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// [members.first] when the meta has no admin recorded yet.
 /// v1.4.14: admins can promote/demote other admins (setAdmin) and
 /// remove any member — always keeping at least one admin.
+/// One pinned message (v1.4.12, multi-pin v1.6.23): the [time] is
+/// the message's own time; [pinnedAt] is when the user pinned it
+/// (newest first in the list). Old JSON has no pinned_at_ms — it
+/// falls back to [time].
 class PinnedMessage {
   PinnedMessage({
     required this.messageId,
     required this.text,
     required this.by,
     required this.time,
-  });
+    DateTime? pinnedAt,
+  }) : pinnedAt = pinnedAt ?? time;
   final String messageId;
   final String text;
   final String by;
   final DateTime time;
+  final DateTime pinnedAt;
 
   Map<String, dynamic> toJson() => {
     'message_id': messageId,
     'text': text,
     'by': by,
     'time_ms': time.millisecondsSinceEpoch,
+    'pinned_at_ms': pinnedAt.millisecondsSinceEpoch,
   };
 
-  factory PinnedMessage.fromJson(Map<String, dynamic> m) => PinnedMessage(
-    messageId: m['message_id'] as String? ?? '',
-    text: m['text'] as String? ?? '',
-    by: m['by'] as String? ?? '',
-    time: DateTime.fromMillisecondsSinceEpoch(
+  factory PinnedMessage.fromJson(Map<String, dynamic> m) {
+    final time = DateTime.fromMillisecondsSinceEpoch(
       (m['time_ms'] as num?)?.toInt() ?? 0,
-    ),
-  );
+    );
+    return PinnedMessage(
+      messageId: m['message_id'] as String? ?? '',
+      text: m['text'] as String? ?? '',
+      by: m['by'] as String? ?? '',
+      time: time,
+      pinnedAt: DateTime.fromMillisecondsSinceEpoch(
+        (m['pinned_at_ms'] as num?)?.toInt() ?? time.millisecondsSinceEpoch,
+      ),
+    );
+  }
 }
 
 class GroupMeta {
@@ -69,6 +82,11 @@ class GroupMeta {
   /// username, keyed by username.
   Map<String, String> nicknames = {};
 
+  /// LEGACY single pin (v1.4.12): pins moved to [ChatPins]
+  /// (v1.6.23) — a per-chat LIST that also covers 1-1 chats.
+  /// This field survives only so the migration in
+  /// [ChatPins.load] can read the old value once and move it
+  /// into the list; nothing else should set it.
   PinnedMessage? pinned;
 
   /// True = no notifications for this group (Home gates on it).

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import '../theme/app_theme.dart';
 import 'responsive.dart';
 
 /// Shared lightweight widgets: avatar, empty state, section title.
@@ -96,8 +97,8 @@ class _UserAvatarState extends State<UserAvatar> {
           backgroundColor: showAnyImage
               ? widget.color
               : Theme.of(context).brightness == Brightness.dark
-              ? const Color(0xFF3D5A80)
-              : const Color(0xFF0073E7),
+              ? AppColors.avatarNoDpDark
+              : AppColors.appBlue,
           backgroundImage: showFile
               ? FileImage(widget.imageFile!)
               : showImage
@@ -173,7 +174,6 @@ class PresenceDot extends StatelessWidget {
   final double boxSize;
 
   /// WhatsApp-style online green (same as the chat header).
-  static const onlineGreen = Color(0xFF25D366);
 
   @override
   Widget build(BuildContext context) {
@@ -188,7 +188,9 @@ class PresenceDot extends StatelessWidget {
         width: dotSize,
         height: dotSize,
         decoration: BoxDecoration(
-          color: online ? onlineGreen : Colors.grey.withValues(alpha: 0.55),
+          color: online
+              ? AppColors.onlineGreen
+              : Colors.grey.withValues(alpha: 0.55),
           shape: BoxShape.circle,
           border: Border.all(
             color: Theme.of(context).scaffoldBackgroundColor,
@@ -225,7 +227,9 @@ class PresenceDot extends StatelessWidget {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: onlineGreen.withValues(alpha: 0.6 * (1 - t)),
+                      color: AppColors.onlineGreen.withValues(
+                        alpha: 0.6 * (1 - t),
+                      ),
                       width: 2,
                     ),
                   ),
@@ -350,7 +354,7 @@ class CurrentCallBanner extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           decoration: BoxDecoration(
-            color: const Color(0xFF1B7A3D),
+            color: AppColors.callChipGreen,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Row(
@@ -500,7 +504,7 @@ class _TopToastState extends State<_TopToast>
                   Icon(
                     Icons.check_circle_rounded,
                     size: math.min(Responsive.wPct(context, 0.055), 22.0),
-                    color: const Color(0xFF25D366),
+                    color: AppColors.onlineGreen,
                   ),
                   SizedBox(width: Responsive.wPct(context, 0.025)),
                   Flexible(

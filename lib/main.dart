@@ -580,7 +580,7 @@ class _LoadingApp extends StatelessWidget {
       title: 'buraq',
       debugShowCheckedModeBanner: false,
       home: Scaffold(
-        backgroundColor: const Color(0xFF1B1B1B),
+        backgroundColor: AppColors.pageDark,
         body: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -593,7 +593,7 @@ class _LoadingApp extends StatelessWidget {
                 height: 96,
               ),
               const SizedBox(height: 28),
-              const CircularProgressIndicator(color: Color(0xFF6191F3)),
+              const CircularProgressIndicator(color: AppColors.appBlueDark),
             ],
           ),
         ),

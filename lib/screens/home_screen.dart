@@ -1825,7 +1825,7 @@ class _ChatListPageState extends State<ChatListPage>
             style: FilledButton.styleFrom(
               // v1.6.13: dark red bg (was scheme.error bright red
               // 0xFFD32F2F); white label stays readable on it.
-              backgroundColor: const Color(0xFFB71C1C),
+              backgroundColor: AppColors.deleteRed,
             ),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Delete'),
@@ -2323,10 +2323,7 @@ class _ChatListPageState extends State<ChatListPage>
                       Text(
                         title,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.045),
-                            17.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
                           fontWeight: FontWeight.w600,
                           color: titleColor ?? scheme.onSurface,
                         ),
@@ -2335,10 +2332,7 @@ class _ChatListPageState extends State<ChatListPage>
                       Text(
                         subtitle,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.036),
-                            14.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.036), 14.0),
                           color: scheme.onSurfaceVariant,
                         ),
                       ),
@@ -2405,7 +2399,7 @@ class _ChatListPageState extends State<ChatListPage>
         tooltip: 'New chat or group',
         shape: const CircleBorder(),
         // Dark blue bg (v1.4.10, same as the filter pills).
-        backgroundColor: const Color(0xFF1D4ED8),
+        backgroundColor: AppColors.deepBlue,
         foregroundColor: Colors.white,
         onPressed: _showNewSheet,
         // + icon (was the old pen/edit icon). Rotates 45° into an
@@ -2949,9 +2943,9 @@ class _ChatListPageState extends State<ChatListPage>
         f == _InboxFilter.request &&
         FriendRequestStore.instance.incomingList.isNotEmpty;
     final bg = hasRequests
-        ? const Color(0xFFB45309)
+        ? AppColors.requestAmber
         : selected
-        ? const Color(0xFF1D4ED8)
+        ? AppColors.deepBlue
         : scheme.surfaceContainerHighest;
     return GestureDetector(
       onTap: () => _onFilterTap(f),
@@ -3021,7 +3015,7 @@ class _ChatListPageState extends State<ChatListPage>
             ),
             hintText: 'Search chats and usernames',
             hintStyle: TextStyle(
-              color: isDark ? const Color(0xFF9E9E9E) : const Color(0xFF848484),
+              color: isDark ? AppColors.hintDark : AppColors.hintLight,
               fontSize: hintSize,
             ),
             suffixIcon: value.text.isEmpty
@@ -3037,8 +3031,8 @@ class _ChatListPageState extends State<ChatListPage>
                   ),
             filled: true,
             fillColor: isDark
-                ? const Color(0xFF2B2B2B)
-                : const Color(0xFFF6F6F6),
+                ? AppColors.surfaceDark
+                : AppColors.surfaceLightLow,
             border: enabledBorder,
             enabledBorder: enabledBorder,
             focusedBorder: focusedBorder,
@@ -3206,8 +3200,10 @@ class _ChatListPageState extends State<ChatListPage>
               backgroundColor: scheme.primary,
               child: Text(
                 '${chat.unread}',
-                style:
-                    TextStyle(color: scheme.onPrimary, fontSize: badgeFontSize),
+                style: TextStyle(
+                  color: scheme.onPrimary,
+                  fontSize: badgeFontSize,
+                ),
               ),
             ),
           ],

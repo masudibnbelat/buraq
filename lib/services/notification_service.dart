@@ -8,6 +8,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 
 import '../config/api_config.dart';
+import '../theme/app_theme.dart';
 import '../models/models.dart';
 
 /// Local notifications for messages + incoming calls.
@@ -153,14 +154,14 @@ class NotificationService {
     AndroidNotificationAction(
       'answer_call',
       'Answer',
-      titleColor: Color(0xFF4CAF50),
+      titleColor: AppColors.answerGreen,
       showsUserInterface: true,
       cancelNotification: false,
     ),
     AndroidNotificationAction(
       'decline_call',
       'Decline',
-      titleColor: Color(0xFFF44336),
+      titleColor: AppColors.declineRed,
       showsUserInterface: true,
       cancelNotification: true,
     ),

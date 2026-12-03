@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/app_lock_service.dart';
+import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
 
 /// App-lock screens — password ONLY. No fingerprint, no phone lock,
@@ -461,7 +462,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
     // Off-black aurora: deep charcoal in dark (never pure black),
     // soft mist in light — with two faint primary glows.
     final gradientColors = isDark
-        ? const [Color(0xFF141416), Color(0xFF1B1B1B)]
+        ? const [AppColors.gradientCharcoal, AppColors.pageDark]
         : [scheme.surfaceContainerLow, scheme.surface];
     final iconSize = Responsive.wPct(context, 0.20).clamp(72.0, 88.0);
     return Scaffold(

@@ -19,6 +19,7 @@ import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
+import '../services/chat_pins.dart';
 import '../services/group_meta.dart';
 import '../services/share_service.dart';
 import '../services/chat_service.dart';
@@ -30,6 +31,7 @@ import '../services/media_convert.dart';
 import '../services/media_downloader.dart';
 import '../services/notification_service.dart';
 import '../theme/app_theme.dart';
+import '../utils/links.dart';
 import '../utils/time_format.dart';
 import '../models/models.dart';
 import '../widgets/common.dart';
@@ -55,8 +57,14 @@ import 'share_screen.dart';
 /// real yet — their buttons say "Coming soon", they never open a
 /// fake call screen.
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.chat});
+  const ChatScreen({super.key, required this.chat, this.initialJumpMessageId});
+
   final ChatItem chat;
+
+  /// Message to scroll to (and highlight) once history loads —
+  /// used when the profile's Pinned-messages modal returns here
+  /// from a profile opened outside this chat (v1.6.23).
+  final String? initialJumpMessageId;
 
   /// Per-chat display-name override, stored locally in
   /// SharedPreferences as '<prefix><username>'. Only this phone sees
@@ -211,6 +219,10 @@ class _ChatScreenState extends State<ChatScreen>
   /// Group meta (v1.4.12): nicknames, pinned message, mute. Loaded
   /// for group chats only.
   GroupMeta? _groupMeta;
+
+  /// Pinned messages for this chat (v1.6.23, multi-pin list —
+  /// 1-1 and groups). Loaded in [_loadPersisted].
+  ChatPins? _pins;
 
   /// Disappearing messages: seconds after a message is sent/received
   /// before it is deleted from this phone. 0 = Off. Stored per chat.
@@ -521,8 +533,7 @@ class _ChatScreenState extends State<ChatScreen>
   /// itself has no animation on its position or size.
   Widget _presenceDotWidget() {
     if (_isNote || _isGroup) return const SizedBox.shrink();
-    // WhatsApp-style online green.
-    const onlineGreen = Color(0xFF25D366);
+    // WhatsApp-style online green (AppColors.onlineGreen).
     const dotSize = 13.0;
     const boxSize = 25.0;
     // Centre of the dot inside the fixed box (the dot is pinned
@@ -537,7 +548,7 @@ class _ChatScreenState extends State<ChatScreen>
         height: dotSize,
         decoration: BoxDecoration(
           color: _peerOnline
-              ? onlineGreen
+              ? AppColors.onlineGreen
               : Colors.grey.withValues(alpha: 0.55),
           shape: BoxShape.circle,
           border: Border.all(
@@ -575,7 +586,9 @@ class _ChatScreenState extends State<ChatScreen>
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: onlineGreen.withValues(alpha: 0.6 * (1 - t)),
+                      color: AppColors.onlineGreen.withValues(
+                        alpha: 0.6 * (1 - t),
+                      ),
                       width: 2,
                     ),
                   ),
@@ -794,6 +807,9 @@ class _ChatScreenState extends State<ChatScreen>
     if (_isGroup && widget.chat.groupId != null) {
       _groupMeta = await GroupMeta.load(widget.chat.groupId!);
     }
+    // Pinned messages (v1.6.23): per-chat list; the first load
+    // for a group migrates the legacy single pin into it.
+    _pins = await ChatPins.load(widget.chat.id, groupId: widget.chat.groupId);
     var loaded = await ChatStore.instance.load(widget.chat.id);
     final total = await ChatStore.instance.count(widget.chat.id);
     if (loaded.isNotEmpty) {
@@ -851,6 +867,15 @@ class _ChatScreenState extends State<ChatScreen>
         if (m.mediaId != null && m.filePath == null) {
           _autoDownload(m);
         }
+      }
+      // Entry jump (v1.6.23): the profile's Pinned-messages
+      // modal asked for this message — land on it instead of
+      // the latest message.
+      final jumpId = widget.initialJumpMessageId;
+      if (jumpId != null && jumpId.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_jumpToMessage(jumpId));
+        });
       }
       return;
     }
@@ -1112,6 +1137,9 @@ class _ChatScreenState extends State<ChatScreen>
                 target.deletedBy = msg.fromUsername;
                 target.reactions.clear();
               });
+              // v1.6.23: a message the peer deleted drops out of
+              // the pinned list too — a tombstone never stays pinned.
+              unawaited(_pins?.unpin(target.id));
             } else {
               final newText = payload['text'] as String?;
               if (newText != null) {
@@ -1580,14 +1608,33 @@ class _ChatScreenState extends State<ChatScreen>
 
   /// Open this person's profile (same page as tapping the avatar
   /// or the name in the title). Groups and notes have no profile.
-  void _openProfile() {
+  /// v1.6.23: the profile may return a pinned message id (the
+  /// user tapped one in the Pinned-messages modal) — jump to it.
+  Future<void> _openProfile() async {
     if (_isGroup || _isNote) return;
-    Navigator.push(
+    final jumpId = await Navigator.push<String?>(
       context,
       MaterialPageRoute(
-        builder: (_) => ProfileScreen(username: widget.chat.username),
+        builder: (_) =>
+            ProfileScreen(username: widget.chat.username, fromChat: true),
       ),
     );
+    if (jumpId != null && jumpId.isNotEmpty && mounted) {
+      unawaited(_jumpToMessage(jumpId));
+    }
+  }
+
+  /// Open the group info page (v1.6.23: same pinned-jump return
+  /// as [_openProfile]).
+  Future<void> _openGroupInfo() async {
+    if (!_isGroup) return;
+    final jumpId = await Navigator.push<String?>(
+      context,
+      MaterialPageRoute(builder: (_) => GroupInfoScreen(chat: widget.chat)),
+    );
+    if (jumpId != null && jumpId.isNotEmpty && mounted) {
+      unawaited(_jumpToMessage(jumpId));
+    }
   }
 
   Future<void> _send({bool schedule = false, DateTime? when}) async {
@@ -2762,8 +2809,8 @@ class _ChatScreenState extends State<ChatScreen>
                       decoration: InputDecoration(
                         filled: true,
                         fillColor: isDark
-                            ? const Color(0xFF2B2B2B)
-                            : const Color(0xFFF6F6F6),
+                            ? AppColors.surfaceDark
+                            : AppColors.surfaceLightLow,
                         // v1.6.2: visible 1px outline — the borderless
                         // #F6F6F6 fill on a white sheet was invisible.
                         border: OutlineInputBorder(
@@ -2862,6 +2909,9 @@ class _ChatScreenState extends State<ChatScreen>
       _selected = null;
     });
     _persist();
+    // v1.6.23: a deleted message drops out of the pinned list
+    // too — a tombstone must never stay pinned.
+    unawaited(_pins?.unpin(m.id));
     _live?.send(
       toUsername: widget.chat.username,
       text: jsonEncode({'id': m.id}),
@@ -2884,6 +2934,8 @@ class _ChatScreenState extends State<ChatScreen>
       _selected = null;
     });
     await ChatStore.instance.deleteMessage(m.id);
+    // v1.6.23: a deleted message drops out of the pinned list too.
+    unawaited(_pins?.unpin(m.id));
     if (m.clientMsgId != null) {
       await LocalDb.instance.removeFromOutbox(m.clientMsgId!);
     }
@@ -2956,33 +3008,37 @@ class _ChatScreenState extends State<ChatScreen>
     if (mounted) showInfoSnack(context, 'Retrying…');
   }
 
-  /// Pin / unpin a message in a group (v1.4.12): the pinned message
-  /// shows in the banner at the top of the chat until unpinned.
-  /// Stored in GroupMeta (local, per group).
+  /// Pin / unpin a message (v1.4.12 groups, v1.6.23 also 1-1):
+  /// pins live in [ChatPins] — a per-chat list, newest first,
+  /// surviving restarts and updates. The group banner shows the
+  /// most recent pin until it is unpinned.
   Future<void> _togglePin(ChatMessage m) async {
-    if (!_isGroup || widget.chat.groupId == null) return;
-    final meta = await GroupMeta.load(widget.chat.groupId!);
-    final pinned = meta.pinned;
-    if (pinned != null && pinned.messageId == m.id) {
-      await meta.setPinned(null);
+    final pins = _pins ??= await ChatPins.load(
+      widget.chat.id,
+      groupId: widget.chat.groupId,
+    );
+    if (pins.isPinned(m.id)) {
+      await pins.unpin(m.id);
       if (mounted) showInfoSnack(context, 'Unpinned.');
     } else {
-      await meta.setPinned(
+      await pins.pin(
         PinnedMessage(
           messageId: m.id,
           // v1.4.42: media-kind label, never the raw kind name.
           text: previewLabelFor(m.text, m.mediaKind ?? m.kind.name),
-          by: m.isMine ? 'You' : _nicknameFor(_senderOf(m)),
+          by: m.isMine
+              ? 'You'
+              : _isGroup
+              ? _nicknameFor(_senderOf(m))
+              : (_displayName ?? widget.chat.username),
           time: m.time,
+          pinnedAt: DateTime.now(),
         ),
       );
       if (mounted) showInfoSnack(context, 'Pinned.');
     }
     if (mounted) {
-      setState(() {
-        _selected = null;
-        _groupMeta = meta;
-      });
+      setState(() => _selected = null);
     }
   }
 
@@ -3181,10 +3237,17 @@ class _ChatScreenState extends State<ChatScreen>
   /// Each pack is a tab in the panel; the built-in "Buraq Faces"
   /// pack ships as bundled PNG assets under
   /// assets/stickers/default/, so it works fully offline on both
-  /// phones. More packs plug in here as new entries.
+  /// phones. "Buraq Animated" (v1.6.22) is the second pack:
+  /// animated WebP faces in the same flat style, under
+  /// assets/stickers/animated/. More packs plug in here as new
+  /// entries — the record carries the ref pack id and the file
+  /// extension, so the picker, the ref and the render path all
+  /// follow the same record.
   static const _stickerPacks = [
     (
       name: 'Buraq Faces',
+      pack: 'default',
+      ext: 'png',
       stickers: <String>[
         'happy',
         'laugh',
@@ -3206,23 +3269,83 @@ class _ChatScreenState extends State<ChatScreen>
         'plead',
       ],
     ),
+    (
+      name: 'Buraq Animated',
+      pack: 'animated',
+      ext: 'webp',
+      stickers: <String>[
+        'happy',
+        'laugh',
+        'love',
+        'wow',
+        'cry',
+        'angry',
+        'party',
+        'sleepy',
+      ],
+    ),
   ];
 
-  static String _stickerAsset(String name) =>
-      'assets/stickers/default/$name.png';
+  /// The bundled asset for a sticker of a pack: default PNGs live
+  /// under assets/stickers/default/, animated WebP under
+  /// assets/stickers/animated/. Flutter's Image.asset animates
+  /// WebP natively, no extra dependency.
+  static String _stickerAsset(String pack, String name) {
+    final ext = pack == 'animated' ? 'webp' : 'png';
+    return 'assets/stickers/$pack/$name.$ext';
+  }
 
   /// A sticker reference, stored in the message text:
-  /// 'sticker:default:<name>'. Both phones have the bundled pack,
+  /// `sticker:PACK:NAME`. Both phones have the bundled packs,
   /// so the ref renders offline with no download.
-  static String _stickerRef(String name) => 'sticker:default:$name';
+  static String _stickerRef(String pack, String name) => 'sticker:$pack:$name';
 
-  /// The sticker name behind a ref, or null for old emoji
-  /// stickers (plain glyphs, rendered as big text as before).
-  /// Delegates to the shared helper in models.dart (v1.4.37),
-  /// which also strips a group '@sender: ' prefix — the old
-  /// local check failed on group stickers for exactly that
-  /// reason, so they rendered as raw "sticker:..." text.
-  static String? _stickerNameFromRef(String text) => stickerNameFromRef(text);
+  /// The (pack, name) behind a ref, or null for anything that is
+  /// not a sticker ref (v1.6.22). The render path needs the pack
+  /// to pick the right asset directory. Delegates to the shared
+  /// helper in models.dart (v1.4.37), which also strips a group
+  /// '@sender: ' prefix — the old local check failed on group
+  /// stickers for exactly that reason, so they rendered as raw
+  /// "sticker:..." text.
+  static ({String pack, String name})? _stickerRefParts(String text) =>
+      stickerPackAndNameFromRef(text);
+
+  /// The sticker image for a bubble (v1.6.22): the pack's bundled
+  /// asset, 140x140 like the static pack. If the animated asset
+  /// is missing (older APK, bad bundle), the SAME-NAMED static
+  /// face from the default pack renders instead — every animated
+  /// name exists there — and only if that is missing too does the
+  /// neutral placeholder icon show. A sticker NEVER falls through
+  /// to raw "sticker:..." text.
+  Widget _buildStickerImage(String pack, String name, Color fg) {
+    Widget placeholder() => Container(
+      width: 140,
+      height: 140,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: fg.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Icon(
+        Icons.emoji_emotions_rounded,
+        size: 56,
+        color: fg.withOpacity(0.5),
+      ),
+    );
+    return Image.asset(
+      _stickerAsset(pack, name),
+      width: 140,
+      height: 140,
+      errorBuilder: (_, __, ___) => pack == 'animated'
+          ? Image.asset(
+              _stickerAsset('default', name),
+              width: 140,
+              height: 140,
+              errorBuilder: (_, __, ___) => placeholder(),
+            )
+          : placeholder(),
+    );
+  }
 
   void _showStickerPicker() {
     FocusScope.of(context).unfocus();
@@ -3275,10 +3398,10 @@ class _ChatScreenState extends State<ChatScreen>
                         return GestureDetector(
                           onTap: () {
                             Navigator.pop(ctx);
-                            _sendSticker(_stickerRef(name));
+                            _sendSticker(_stickerRef(pack.pack, name));
                           },
                           child: Image.asset(
-                            _stickerAsset(name),
+                            _stickerAsset(pack.pack, name),
                             errorBuilder: (_, __, ___) => Center(
                               child: Text(
                                 name,
@@ -3606,7 +3729,7 @@ class _ChatScreenState extends State<ChatScreen>
   @override
   Widget build(BuildContext context) {
     final scheme = chatScheme(context);
-    final bubbleMine = scheme.primary;
+    final bubbleMine = AppColors.ownBubble;
     // v1.6.6: the seen marker is computed ONCE here (see
     // _lastReadMessageId) and handed to each bubble — never
     // re-scanned per bubble.
@@ -3627,8 +3750,8 @@ class _ChatScreenState extends State<ChatScreen>
       // Light mode: a light PURPLE chat background (v1.4.4) —
       // clearly purple, not white any more.
       backgroundColor: Theme.of(context).brightness == Brightness.dark
-          ? const Color(0xFF1B1B1B)
-          : const Color(0xFFE7DFF5),
+          ? AppColors.pageDark
+          : AppColors.chatBackgroundLight,
       appBar: AppBar(
         // Back button (48) + avatar (32/36) = 84 max. The old 72/88
         // was too narrow, so Flutter drew the red OVERFLOWED strip
@@ -3655,12 +3778,7 @@ class _ChatScreenState extends State<ChatScreen>
             ),
             if (_isGroup)
               GestureDetector(
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => GroupInfoScreen(chat: widget.chat),
-                  ),
-                ),
+                onTap: _openGroupInfo,
                 child: CircleAvatar(
                   radius: narrow ? 16 : 18,
                   backgroundColor: widget.chat.avatarColor,
@@ -3671,15 +3789,7 @@ class _ChatScreenState extends State<ChatScreen>
               GestureDetector(
                 // Tap the avatar to visit this person's profile.
                 // Notes have no username, groups have no profile.
-                onTap: _isNote
-                    ? null
-                    : () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) =>
-                              ProfileScreen(username: widget.chat.username),
-                        ),
-                      ),
+                onTap: _isNote ? null : _openProfile,
                 child: Stack(
                   clipBehavior: Clip.none,
                   children: [
@@ -3718,12 +3828,7 @@ class _ChatScreenState extends State<ChatScreen>
           onTap: _isNote
               ? null
               : _isGroup
-              ? () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => GroupInfoScreen(chat: widget.chat),
-                  ),
-                )
+              ? _openGroupInfo
               : _openProfile,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -3745,7 +3850,7 @@ class _ChatScreenState extends State<ChatScreen>
                     fontSize: 12,
                     color: _peerOnline
                         ? (Theme.of(context).brightness == Brightness.dark
-                              ? const Color(0xFF25D366)
+                              ? AppColors.onlineGreen
                               : Colors.green.shade700)
                         : Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
@@ -3816,10 +3921,11 @@ class _ChatScreenState extends State<ChatScreen>
       ),
       body: Column(
         children: [
-          // Pinned message (v1.4.12, groups): the pinned message
-          // stays at the top of the chat until unpinned. Tap the X
-          // to unpin.
-          if (_isGroup && _groupMeta?.pinned != null)
+          // Pinned message (v1.4.12, multi-pin v1.6.23, groups):
+          // the MOST RECENT pin stays at the top of the chat
+          // until unpinned. Tap it to jump to the message, X to
+          // unpin it.
+          if (_isGroup && _pins?.latest != null)
             Container(
               width: double.infinity,
               margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
@@ -3833,11 +3939,15 @@ class _ChatScreenState extends State<ChatScreen>
                   const Icon(Icons.push_pin_rounded, size: 16),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      '${_groupMeta!.pinned!.by}: ${_groupMeta!.pinned!.text}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 13),
+                    child: GestureDetector(
+                      onTap: () =>
+                          unawaited(_jumpToMessage(_pins!.latest!.messageId)),
+                      child: Text(
+                        '${_pins!.latest!.by}: ${_pins!.latest!.text}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13),
+                      ),
                     ),
                   ),
                   IconButton(
@@ -3845,8 +3955,9 @@ class _ChatScreenState extends State<ChatScreen>
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(),
                     onPressed: () async {
-                      if (widget.chat.groupId == null) return;
-                      await _groupMeta!.setPinned(null);
+                      final latest = _pins?.latest;
+                      if (latest == null) return;
+                      await _pins!.unpin(latest.messageId);
                       if (mounted) setState(() {});
                     },
                     tooltip: 'Unpin',
@@ -4096,7 +4207,7 @@ class _ChatScreenState extends State<ChatScreen>
                               color:
                                   Theme.of(context).brightness ==
                                       Brightness.dark
-                                  ? const Color(0xFF262626)
+                                  ? AppColors.otherBubbleDark
                                   : Theme.of(
                                       context,
                                     ).colorScheme.surfaceContainerHigh,
@@ -4332,14 +4443,14 @@ class _ChatScreenState extends State<ChatScreen>
     final deleteStyle = FilledButton.styleFrom(
       // v1.6.13: dark red bg (was scheme.error bright red 0xFFD32F2F);
       // white icon + label (scheme.onError) stays readable on it.
-      backgroundColor: const Color(0xFFB71C1C),
+      backgroundColor: AppColors.deleteRed,
       foregroundColor: scheme.onError,
       padding: pillPadding,
       shape: pillShape,
     );
     // Green for Edit / Copy: green bg, white icon + label.
     final editStyle = FilledButton.styleFrom(
-      backgroundColor: const Color(0xFF388E3C),
+      backgroundColor: AppColors.actionGreen,
       foregroundColor: Colors.white,
       padding: pillPadding,
       shape: pillShape,
@@ -4368,7 +4479,47 @@ class _ChatScreenState extends State<ChatScreen>
                 Responsive.hPct(context, 0.008),
               ),
               child: Row(
+                // v1.6.23 order: Pin | Delete | Edit | Copy — Pin
+                // FIRST, in 1-1 chats and groups alike (was
+                // group-only and last). Pin toggles: the label
+                // reads Unpin on a message that is already pinned.
                 children: [
+                  Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: Responsive.wPct(context, 0.01),
+                      ),
+                      child: FilledButton.icon(
+                        onPressed: () => _togglePin(m),
+                        icon: Icon(Icons.push_pin_rounded, size: pillIconSize),
+                        label: Text(
+                          _pins?.isPinned(m.id) == true ? 'Unpin' : 'Pin',
+                          style: TextStyle(fontSize: pillLabelSize),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        style: editStyle,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: Responsive.wPct(context, 0.01),
+                      ),
+                      child: FilledButton.icon(
+                        onPressed: () => _showDeleteOptions(m),
+                        icon: Icon(Icons.delete_rounded, size: pillIconSize),
+                        label: Text(
+                          'Delete',
+                          style: TextStyle(fontSize: pillLabelSize),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        style: deleteStyle,
+                      ),
+                    ),
+                  ),
                   if (canEdit)
                     Expanded(
                       child: Padding(
@@ -4388,24 +4539,6 @@ class _ChatScreenState extends State<ChatScreen>
                         ),
                       ),
                     ),
-                  Expanded(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: Responsive.wPct(context, 0.01),
-                      ),
-                      child: FilledButton.icon(
-                        onPressed: () => _showDeleteOptions(m),
-                        icon: Icon(Icons.delete_rounded, size: pillIconSize),
-                        label: Text(
-                          'Delete',
-                          style: TextStyle(fontSize: pillLabelSize),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        style: deleteStyle,
-                      ),
-                    ),
-                  ),
                   if (m.kind == MessageKind.text && m.text.isNotEmpty)
                     Expanded(
                       child: Padding(
@@ -4417,28 +4550,6 @@ class _ChatScreenState extends State<ChatScreen>
                           icon: Icon(Icons.copy_rounded, size: pillIconSize),
                           label: Text(
                             'Copy',
-                            style: TextStyle(fontSize: pillLabelSize),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          style: editStyle,
-                        ),
-                      ),
-                    ),
-                  if (_isGroup)
-                    Expanded(
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: Responsive.wPct(context, 0.01),
-                        ),
-                        child: FilledButton.icon(
-                          onPressed: () => _togglePin(m),
-                          icon: Icon(
-                            Icons.push_pin_rounded,
-                            size: pillIconSize,
-                          ),
-                          label: Text(
-                            'Pin',
                             style: TextStyle(fontSize: pillLabelSize),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -4719,19 +4830,38 @@ class _ChatScreenState extends State<ChatScreen>
   Color _quoteNameColor(bool senderIsMine) => senderIsMine
       ? Theme.of(context).colorScheme.primary
       : Theme.of(context).brightness == Brightness.dark
-      ? const Color(0xFF66BB6A)
-      : const Color(0xFF166534);
+      ? AppColors.quoteGreenDark
+      : AppColors.quoteGreenLight;
 
   /// Tap a quote -> scroll to the original message (v1.4.30). The
-  /// original may not be loaded (pagination cap) — then a plain
-  /// note says so instead of jumping nowhere.
-  void _jumpToMessage(String id) {
-    final ctx = _bubbleKeys[id]?.currentContext;
-    if (ctx == null) {
-      showInfoSnack(
-        context,
-        'Original message is not loaded — tap "Load earlier messages".',
+  /// original may not be loaded (pagination cap) — v1.6.23 pages
+  /// older history in until it is found (bounded, newest page
+  /// first), so a pinned message deep in the chat still lands;
+  /// only when the whole history is exhausted does the note
+  /// appear instead of jumping nowhere.
+  Future<void> _jumpToMessage(String id) async {
+    var ctx = _bubbleKeys[id]?.currentContext;
+    var attempts = 0;
+    while (ctx == null &&
+        _messages.isNotEmpty &&
+        _messages.length < _totalCount &&
+        attempts < 10) {
+      attempts++;
+      final older = await ChatStore.instance.loadPage(
+        widget.chat.id,
+        _messages.first.time,
       );
+      if (older.isEmpty) break;
+      if (!mounted) return;
+      setState(() => _messages = [...older, ..._messages]);
+      // Let the new bubbles mount before re-checking the key.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      ctx = _bubbleKeys[id]?.currentContext;
+    }
+    if (ctx == null) {
+      if (mounted) {
+        showInfoSnack(context, 'That message is not in this chat any more.');
+      }
       return;
     }
     unawaited(
@@ -4966,14 +5096,12 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
-  /// URLs in message text (v1.6.20): http(s) links and bare www.
-  /// links. Trailing punctuation (.,;:!? and unmatched closers)
-  /// belongs to the sentence, not the link.
-  static final _urlRegex = RegExp(
-    r'(https?://[^\s<>]+|www\.[^\s<>]+)',
-    caseSensitive: false,
-  );
-
+  /// URLs in message text (v1.6.20): the shared [urlRegex] in
+  /// lib/utils/links.dart — one regex for the chat and the
+  /// Media & Files links tab. Trailing punctuation (.,;:!?
+  /// and unmatched closers) belongs to the sentence, not the
+  /// link (see [extractUrls]).
+  ///
   /// Open a link in the phone's DEFAULT browser (v1.6.20):
   /// externalApplication, never an in-app webview. Nothing is
   /// fetched or previewed — the tap just hands the URL to the OS.
@@ -4999,7 +5127,7 @@ class _ChatScreenState extends State<ChatScreen>
   List<TextSpan> _linkifiedSpans(String text, TextStyle base, Color linkColor) {
     final spans = <TextSpan>[];
     var pos = 0;
-    for (final match in _urlRegex.allMatches(text)) {
+    for (final match in urlRegex.allMatches(text)) {
       var url = match.group(0)!;
       // Strip trailing punctuation / unmatched closers from the URL.
       var stripped = 0;
@@ -5027,6 +5155,11 @@ class _ChatScreenState extends State<ChatScreen>
           style: base.copyWith(
             color: linkColor,
             decoration: TextDecoration.underline,
+            // v1.6.21: the underline MUST be the same colour as the
+            // link text — without an explicit decorationColor the
+            // renderer falls back to the ambient text colour, so the
+            // underline came out a different colour from the link.
+            decorationColor: linkColor,
           ),
           recognizer: _linkRecognizers.putIfAbsent(url, () {
             final r = TapGestureRecognizer();
@@ -5112,17 +5245,18 @@ class _ChatScreenState extends State<ChatScreen>
     final hasReply = m.replyTo != null || m.replyKind != null;
     // Stickers have no bubble — the sticker image sits on the
     // chat background, like other messengers. Big emoji too.
-    // Own bubble (v1.4.34): the flat primary blue was harsh
-    // ("blue color o baje") — deepened 12% towards black so it
-    // reads calmer and more professional, light (#275ED1) and
-    // dark (#5580D6), white text contrast 5.8:1 / 3.9:1.
-    final ownBubbleBg = Color.lerp(bubbleMine, Colors.black, 0.12)!;
+    // Own bubble (v1.6.21): the user-picked #2D36EF, rendered
+    // EXACTLY in both themes (AppColors.ownBubble). The old 1.4.34
+    // rule deepened the blue 12% towards black — that lerp is gone:
+    // the rendered bubble background IS #2D36EF, white text on it
+    // (contrast 7.3:1).
+    final ownBubbleBg = bubbleMine;
     final bg = m.kind == MessageKind.sticker || isBigEmoji
         ? Colors.transparent
         : m.isMine
         ? ownBubbleBg
         : Theme.of(context).brightness == Brightness.dark
-        ? const Color(0xFF262626)
+        ? AppColors.otherBubbleDark
         : Theme.of(context).colorScheme.surfaceContainerHighest;
     final fg = m.isMine
         ? Theme.of(context).colorScheme.onPrimary
@@ -5148,7 +5282,7 @@ class _ChatScreenState extends State<ChatScreen>
                 color: m.isMine
                     ? bubbleMine.withValues(alpha: 0.35)
                     : Theme.of(context).brightness == Brightness.dark
-                    ? const Color(0xFF262626)
+                    ? AppColors.otherBubbleDark
                     : Theme.of(context).colorScheme.surfaceContainerHighest,
                 borderRadius: BorderRadius.circular(16),
               ),
@@ -5504,32 +5638,19 @@ class _ChatScreenState extends State<ChatScreen>
                             // shows a placeholder icon, never the raw
                             // "sticker:..." ref (the bug the user
                             // filmed). The text, not the kind flag,
-                            // decides: _stickerNameFromRef checks the
-                            // ref in the text itself.
-                            if (_stickerNameFromRef(_emojiOnlySource(m)) !=
-                                null)
+                            // decides: _stickerRefParts checks the
+                            // ref in the text itself. Animated
+                            // stickers (v1.6.22) fall back to the
+                            // same-named static face when their
+                            // asset is missing.
+                            if (_stickerRefParts(_emojiOnlySource(m))
+                                case final refParts?)
                               Padding(
                                 padding: const EdgeInsets.only(top: 2),
-                                child: Image.asset(
-                                  _stickerAsset(
-                                    _stickerNameFromRef(_emojiOnlySource(m))!,
-                                  ),
-                                  width: 140,
-                                  height: 140,
-                                  errorBuilder: (_, __, ___) => Container(
-                                    width: 140,
-                                    height: 140,
-                                    alignment: Alignment.center,
-                                    decoration: BoxDecoration(
-                                      color: fg.withOpacity(0.12),
-                                      borderRadius: BorderRadius.circular(16),
-                                    ),
-                                    child: Icon(
-                                      Icons.emoji_emotions_rounded,
-                                      size: 56,
-                                      color: fg.withOpacity(0.5),
-                                    ),
-                                  ),
+                                child: _buildStickerImage(
+                                  refParts.pack,
+                                  refParts.name,
+                                  fg,
                                 ),
                               )
                             else if (m.kind == MessageKind.sticker)
@@ -5580,7 +5701,7 @@ class _ChatScreenState extends State<ChatScreen>
                                       // would be invisible).
                                       m.isMine
                                           ? Colors.white
-                                          : const Color(0xFF0073E7),
+                                          : AppColors.appBlue,
                                     ),
                                   ),
                                 ),
@@ -5669,7 +5790,7 @@ class _ChatScreenState extends State<ChatScreen>
                                       ? ownBubbleBg
                                       : Theme.of(context).brightness ==
                                             Brightness.dark
-                                      ? const Color(0xFF262626)
+                                      ? AppColors.otherBubbleDark
                                       : Theme.of(
                                           context,
                                         ).colorScheme.surfaceContainerHighest,
@@ -5712,31 +5833,40 @@ class _ChatScreenState extends State<ChatScreen>
                             // bottom-LEFT under the text, which the user
                             // rejected. The full timestamp still expands
                             // below on tap.
-                            Row(
-                              mainAxisSize: MainAxisSize.max,
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              children: [
-                                if (m.edited)
+                            // v1.6.21: min-size + Align(right) — the
+                            // old max-size Row forced the whole bubble
+                            // to bubbleMaxWidth even for a one-word
+                            // message (the 1.6.18 right-align fix
+                            // stretched every short bubble full-row).
+                            // The footer must sit bottom-right WITHOUT
+                            // deciding the bubble's width.
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (m.edited)
+                                    Text(
+                                      'Edited',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: fg.withOpacity(0.7),
+                                      ),
+                                    ),
+                                  if (m.edited) const SizedBox(width: 4),
                                   Text(
-                                    'Edited',
+                                    TimeFormat.clockLabel(m.time),
                                     style: TextStyle(
                                       fontSize: 11,
-                                      color: fg.withOpacity(0.7),
+                                      color: fg.withValues(alpha: 0.7),
                                     ),
                                   ),
-                                if (m.edited) const SizedBox(width: 4),
-                                Text(
-                                  TimeFormat.clockLabel(m.time),
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: fg.withValues(alpha: 0.7),
-                                  ),
-                                ),
-                                if (m.isMine) ...[
-                                  const SizedBox(width: 4),
-                                  _tickIcon(m),
+                                  if (m.isMine) ...[
+                                    const SizedBox(width: 4),
+                                    _tickIcon(m),
+                                  ],
                                 ],
-                              ],
+                              ),
                             ),
                           // Full timestamp, shown only after a tap, with a
                           // subtle expand animation. Tap again to hide.
@@ -5747,18 +5877,23 @@ class _ChatScreenState extends State<ChatScreen>
                             child: showTimestamp
                                 ? Padding(
                                     padding: const EdgeInsets.only(top: 4),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.max,
-                                      mainAxisAlignment: MainAxisAlignment.end,
-                                      children: [
-                                        Text(
-                                          _fullTimestamp(m.time),
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: fg.withValues(alpha: 0.7),
+                                    // v1.6.21: min-size + Align(right),
+                                    // same as the footer — a max-size
+                                    // Row here stretched the bubble too.
+                                    child: Align(
+                                      alignment: Alignment.centerRight,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            _fullTimestamp(m.time),
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: fg.withValues(alpha: 0.7),
+                                            ),
                                           ),
-                                        ),
-                                      ],
+                                        ],
+                                      ),
                                     ),
                                   )
                                 : const SizedBox.shrink(),
@@ -5879,7 +6014,7 @@ class _ChatScreenState extends State<ChatScreen>
   /// Never a timer, never a guess.
   Widget _tickIcon(ChatMessage m) {
     // White 55% reads as grey on the blue bubble.
-    const greyTick = Color(0x8CFFFFFF);
+    const greyTick = AppColors.tickSentGrey;
     switch (m.status) {
       case MessageStatus.pending:
         return const Icon(Icons.schedule_rounded, size: 14, color: greyTick);
@@ -6139,7 +6274,7 @@ class _TypingBubbleState extends State<_TypingBubble>
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final bg = Theme.of(context).brightness == Brightness.dark
-        ? const Color(0xFF262626)
+        ? AppColors.otherBubbleDark
         : scheme.surfaceContainerHighest;
     return Align(
       alignment: Alignment.centerLeft,
@@ -6497,9 +6632,7 @@ class _ForwardSheetState extends State<_ForwardSheet> {
                   ),
                   hintText: 'Search chats',
                   hintStyle: TextStyle(
-                    color: isDark
-                        ? const Color(0xFF9E9E9E)
-                        : const Color(0xFF848484),
+                    color: isDark ? AppColors.hintDark : AppColors.hintLight,
                     fontSize: hintSize,
                   ),
                   suffixIcon: _query.isEmpty
@@ -6521,8 +6654,8 @@ class _ForwardSheetState extends State<_ForwardSheet> {
                         ),
                   filled: true,
                   fillColor: isDark
-                      ? const Color(0xFF2B2B2B)
-                      : const Color(0xFFF6F6F6),
+                      ? AppColors.surfaceDark
+                      : AppColors.surfaceLightLow,
                   // v1.6.2: visible 1px outline — the borderless
                   // #F6F6F6 fill on a white sheet was invisible.
                   border: OutlineInputBorder(
@@ -6633,9 +6766,7 @@ class _DeleteOptionsSheet extends StatelessWidget {
     final isFullDanger = fullDanger && enabled;
     final card = Material(
       // v1.6.13: dark red 0xFFB71C1C (was scheme.error 0xFFD32F2F).
-      color: isFullDanger
-          ? const Color(0xFFB71C1C)
-          : scheme.surfaceContainerHigh,
+      color: isFullDanger ? AppColors.deleteRed : scheme.surfaceContainerHigh,
       borderRadius: BorderRadius.circular(20),
       clipBehavior: Clip.antiAlias,
       child: InkWell(

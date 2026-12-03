@@ -11,7 +11,9 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/call_service.dart';
+import '../services/chat_pins.dart';
 import '../services/chat_service.dart';
+import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
 import 'calls_screen.dart';
@@ -36,8 +38,14 @@ import 'chat_screen.dart';
 /// The server profile has no bio field, so About is hidden for
 /// visitors. Open it by tapping a chat header avatar.
 class ProfileScreen extends StatefulWidget {
-  const ProfileScreen({super.key, this.username});
+  const ProfileScreen({super.key, this.username, this.fromChat = false});
   final String? username;
+
+  /// True when opened from a chat (v1.6.23): tapping a pinned
+  /// message pops back to that chat with the message id, so the
+  /// chat can scroll to it. Otherwise the chat opens fresh with
+  /// the jump instead.
+  final bool fromChat;
 
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
@@ -63,6 +71,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   /// Disappearing-timer changes arriving from the peer (v1.6.0).
   StreamSubscription<Map<String, dynamic>>? _disappearingSub;
+
+  /// Pinned-message count for the Pinned messages row (v1.6.23).
+  /// -1 = still loading (the row shows no subtitle until then).
+  int _pinnedCount = -1;
 
   String get _chatId => 'live-$_username';
 
@@ -129,6 +141,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       if (!mounted || e['chatId'] != _chatId) return;
       setState(() => _disappearingSecs = e['seconds'] as int? ?? 0);
     });
+    _loadPinnedCount();
   }
 
   @override
@@ -420,8 +433,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: FilledButton(
-                        onPressed: () =>
-                            Navigator.pop(ctx, ctrl.text.trim()),
+                        onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
                         child: const Text('Save'),
                       ),
                     ),
@@ -452,15 +464,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// the same tile as home_screen _newSheetTile / stories
   /// _addSheetTile, so every sheet in the app matches.
   Widget _sheetHandle(BuildContext ctx) => Center(
-        child: Container(
-          width: 40,
-          height: 4,
-          decoration: BoxDecoration(
-            color: Theme.of(ctx).colorScheme.outlineVariant,
-            borderRadius: BorderRadius.circular(2),
-          ),
-        ),
-      );
+    child: Container(
+      width: 40,
+      height: 4,
+      decoration: BoxDecoration(
+        color: Theme.of(ctx).colorScheme.outlineVariant,
+        borderRadius: BorderRadius.circular(2),
+      ),
+    ),
+  );
 
   Widget _sheetHeader(BuildContext ctx, String title, String subtitle) {
     final scheme = Theme.of(ctx).colorScheme;
@@ -478,10 +490,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         const SizedBox(height: 4),
         Text(
           subtitle,
-          style: TextStyle(
-            fontSize: 14,
-            color: scheme.onSurfaceVariant,
-          ),
+          style: TextStyle(fontSize: 14, color: scheme.onSurfaceVariant),
         ),
       ],
     );
@@ -502,8 +511,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
     return PressScale(
       child: Material(
-        color:
-            selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
+        color: selected ? scheme.primaryContainer : scheme.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(20),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -536,10 +544,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       Text(
                         title,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.045),
-                            17.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
                           fontWeight: FontWeight.w600,
                           color: scheme.onSurface,
                         ),
@@ -548,10 +553,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       Text(
                         subtitle,
                         style: TextStyle(
-                          fontSize: math.min(
-                            Responsive.wPct(ctx, 0.036),
-                            14.0,
-                          ),
+                          fontSize: math.min(Responsive.wPct(ctx, 0.036), 14.0),
                           color: scheme.onSurfaceVariant,
                         ),
                       ),
@@ -751,9 +753,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     value: unit,
                     isExpanded: true,
                     items: units
-                        .map(
-                          (u) => DropdownMenuItem(value: u, child: Text(u)),
-                        )
+                        .map((u) => DropdownMenuItem(value: u, child: Text(u)))
                         .toList(),
                     onChanged: (v) =>
                         setDialogState(() => unit = v ?? 'Minutes'),
@@ -828,6 +828,51 @@ class _ProfileScreenState extends State<ProfileScreen> {
       context,
       MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
     );
+  }
+
+  /// Pinned-message count for the Pinned messages row (v1.6.23).
+  /// Own profile has no chat, so the row stays hidden there.
+  Future<void> _loadPinnedCount() async {
+    if (_isMine) return;
+    final pins = await ChatPins.load(_chatId);
+    if (mounted) setState(() => _pinnedCount = pins.pins.length);
+  }
+
+  /// Pinned-messages modal (v1.6.23): tap a pinned message to
+  /// jump to it in the chat. From a chat, pop back with the id;
+  /// from anywhere else, open the chat and land on it there.
+  Future<void> _showPinned() async {
+    final jumpId = await showPinnedMessagesSheet(
+      context,
+      chatId: _chatId,
+      isGroup: false,
+    );
+    await _loadPinnedCount();
+    if (jumpId == null || jumpId.isEmpty || !mounted) return;
+    if (widget.fromChat) {
+      Navigator.pop(context, jumpId);
+    } else {
+      final chat = ChatItem(
+        id: _chatId,
+        name: _shownName,
+        username: _username,
+        lastMessage: '',
+        time: DateTime.now(),
+        avatarColor: Colors.teal,
+      );
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ChatScreen(chat: chat, initialJumpMessageId: jumpId),
+        ),
+      );
+    }
+  }
+
+  /// Media-and-Files modal (v1.6.23): Photos | Videos |
+  /// Documents | Links for this chat.
+  Future<void> _showMediaFiles() async {
+    await showMediaFilesSheet(context, chatId: _chatId);
   }
 
   /// QR code modal (v1.1.35): the QR code is no longer inline on
@@ -1112,6 +1157,34 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 title: const Text('Delete message'),
                 subtitle: Text(_disappearingLabel),
                 onTap: _showDisappearing,
+              ),
+              // Pinned messages (v1.6.23): tap to open the modal
+              // listing this chat's pins; tapping one jumps the
+              // chat to it.
+              ListTile(
+                leading: const Icon(Icons.push_pin_rounded),
+                title: const Text('Pinned messages'),
+                subtitle: _pinnedCount < 0
+                    ? null
+                    : Text(
+                        _pinnedCount == 0
+                            ? 'No pinned messages'
+                            : '$_pinnedCount pinned',
+                      ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: _showPinned,
+              ),
+              const SizedBox(height: 8),
+              // Media and Files (v1.6.23): Photos | Videos |
+              // Documents | Links for this chat, grouped by date.
+              Card(
+                child: ListTile(
+                  leading: const Icon(Icons.perm_media_rounded),
+                  title: const Text('Media and Files'),
+                  subtitle: const Text('Photos, videos, documents & links'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: _showMediaFiles,
+                ),
               ),
             ],
             if (_isMine) ...[
