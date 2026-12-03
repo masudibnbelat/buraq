@@ -5711,28 +5711,31 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   /// The tick for one of my messages (v1.6.6 redesign, v1.6.9
-  /// SVG rebuild, Signal-style). The three states are
-  /// unmistakable at a glance — different COUNT and different
-  /// WEIGHT + COLOUR:
-  ///   sent      = 1 check, thin outline, grey,
-  ///   delivered = 2 checks, thin outline, grey,
-  ///   read      = 2 checks, BOLD + WHITE (Signal's filled
-  ///   checks on the blue bubble).
-  /// The old version painted the checks with CustomPaint: the
-  /// second check was shifted only 5 units over an 8.5-wide
-  /// check (60% overlap) and the read state used a 3x stroke,
-  /// so at 12-16 px the pair merged into one blob and read
-  /// looked like delivered. The SVG pair in assets/ticks/ has
-  /// a real gap between the two checks and never overlaps.
-  /// White is the seen colour: the app blue #0073E7 painted ON
-  /// the blue own-bubble is ~1.5:1 and invisible (v1.4.43
-  /// measured it), and the 1.6.6 pale sky-blue #BFE0FF still
-  /// read as "just another grey-blue" next to delivered — white
-  /// filled checks cannot be mistaken for grey outlines. Grey
-  /// is a fixed white 55% — never the bubble foreground — so
-  /// sent and delivered look the same in light and dark mode.
-  /// Driven ONLY by [MessageStatus] — server ack / delivered /
-  /// read frames. Never a timer, never a guess.
+  /// SVG rebuild, v1.6.15 circle-badge redesign). The three
+  /// states are unmistakable at a glance — different COUNT and
+  /// different STYLE, and every check sits inside its own
+  /// circle, the design the user showed:
+  ///   sent      = 1 check inside 1 circle, thin outline, grey,
+  ///   delivered = 2 checks, each inside its own circle, two
+  ///               overlapping outline circles, grey,
+  ///   read      = 2 checks, each inside its own circle, two
+  ///               overlapping circles FILLED solid white with
+  ///               the checks in app blue #0073E7 inside.
+  /// The 1.6.9 plain checks were NOT what the user wanted — he
+  /// circled them and asked for the circled-badge design
+  /// instead. White is the seen disc colour: the app blue
+  /// #0073E7 painted ON the blue own-bubble is ~1.5:1 and
+  /// invisible (v1.4.43 measured it), and the 1.6.6 pale
+  /// sky-blue #BFE0FF still read as "just another grey-blue"
+  /// next to delivered — solid white discs with blue checks
+  /// cannot be mistaken for grey outlines. Grey is a fixed
+  /// white 55% — never the bubble foreground — so sent and
+  /// delivered look the same in light and dark mode. The read
+  /// SVG carries its own colours and is rendered WITHOUT a
+  /// colorFilter (a srcIn filter would flatten the white discs
+  /// and the blue checks into one colour). Driven ONLY by
+  /// [MessageStatus] — server ack / delivered / read frames.
+  /// Never a timer, never a guess.
   Widget _tickIcon(ChatMessage m) {
     // White 55% reads as grey on the blue bubble.
     const greyTick = Color(0x8CFFFFFF);
@@ -5754,9 +5757,11 @@ class _ChatScreenState extends State<ChatScreen>
           color: greyTick,
         );
       case MessageStatus.read:
+        // No colour: the filled SVG carries its own colours
+        // (white discs, blue checks) — a srcIn filter would
+        // flatten both into one colour.
         return const _TickSvg(
           asset: 'assets/ticks/tick_double_filled.svg',
-          color: Colors.white,
         );
     }
   }
@@ -5819,24 +5824,28 @@ class _ChatScreenState extends State<ChatScreen>
   }
 }
 
-/// One Signal-style tick icon, drawn from an SVG asset (v1.6.9,
-/// replacing the old CustomPaint _CheckTicks — its overlapping
-/// pair merged into one blob at 12-16 px). The SVG paths use
+/// One circle-badge tick icon, drawn from an SVG asset
+/// (v1.6.9, redesigned v1.6.15 — every check sits inside its
+/// own circle, the design the user showed). The SVG paths use
 /// `currentColor`; the colour comes from here via [colorFilter],
-/// so sent/delivered stay grey and read is solid white. Fixed
-/// 16 px height for all three states, so the tick never jumps
-/// size when a message is read.
+/// so sent/delivered stay grey. Pass no [color] for SVGs that
+/// carry their own colours (the read state's white discs +
+/// blue checks) — then no filter is applied. Fixed 16 px
+/// height for all three states, so the tick never jumps size
+/// when a message is read.
 class _TickSvg extends StatelessWidget {
-  const _TickSvg({required this.asset, required this.color});
+  const _TickSvg({required this.asset, this.color});
   final String asset;
-  final Color color;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
+    final color = this.color;
     return SvgPicture.asset(
       asset,
       height: 16,
-      colorFilter: ColorFilter.mode(color, BlendMode.srcIn),
+      colorFilter:
+          color == null ? null : ColorFilter.mode(color, BlendMode.srcIn),
     );
   }
 }

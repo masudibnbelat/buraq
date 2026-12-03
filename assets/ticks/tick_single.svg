@@ -1,6 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none">
-  <!-- Buraq tick: sent (Signal-style single check, outline only).
-       Thin round stroke; colour comes from `currentColor` via
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <!-- Buraq tick: sent (v1.6.15 circle-badge redesign).
+       ONE badge copied EXACTLY from the icon the user sent
+       (Gemini ring + check, indigo #5754E1): a thick ring
+       with a bold check inside it. Measured off his image
+       (2048px, outer R=940): ring thickness 0.170 of R,
+       check stroke 0.22 of R, check vertex (-0.117, +0.163)R
+       from the centre, arms ~30 deg from vertical, check
+       bbox 0.90R wide x 0.77R tall, centred on the ring.
+       Here R=7.4 units: ring r=6.77 stroke 1.26, check
+       stroke 1.63. Colour comes from `currentColor` via
        SvgPicture's colorFilter in chat_screen.dart. -->
-  <path d="M2 6.2 L4.8 9.4 L10 2.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="8" cy="8" r="6.77" stroke="currentColor" stroke-width="1.26"/>
+  <path d="M5.34 8.07 L7.13 9.21 L10.52 5.96" stroke="currentColor" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
