@@ -39,9 +39,8 @@ class _QrModal extends StatelessWidget {
   Future<void> _copyLink(BuildContext context) async {
     await Clipboard.setData(ClipboardData(text: _inviteLink));
     if (!context.mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Invite link copied')));
+    // v1.6.1: copy feedback is the themed TOP toast.
+    showTopToast(context, 'Invite link copied');
   }
 
   void _shareLink() {
@@ -295,9 +294,8 @@ class _InviteSheetState extends State<InviteSheet> {
                     InkWell(
                       onTap: () {
                         Clipboard.setData(ClipboardData(text: _inviteLink));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Invite link copied')),
-                        );
+                        // v1.6.1: copy feedback is the themed TOP toast.
+                        showTopToast(context, 'Invite link copied');
                       },
                       borderRadius: BorderRadius.circular(8),
                       child: Icon(

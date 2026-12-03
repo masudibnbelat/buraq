@@ -391,6 +391,137 @@ void showInfoSnack(BuildContext context, String message) {
   );
 }
 
+/// Themed top toast (v1.6.1, copy feedback only): a floating pill
+/// that slides down from the top (under the status bar / SafeArea)
+/// and slides back up after ~2 s. Overlay-based, so it works
+/// above bottom sheets and the keyboard — the old bottom SnackBar
+/// sat under the selection bar / composer and looked like a black
+/// slab. Theme-aware surface + onSurface text, green check icon,
+/// % sizes, side margins like a modern toast. Only the COPY
+/// toasts use this — every other SnackBar stays as it is.
+void showTopToast(BuildContext context, String message) {
+  final overlay = Overlay.of(context);
+  late final OverlayEntry entry;
+  entry = OverlayEntry(
+    builder: (_) => _TopToast(
+      message: message,
+      onDone: () {
+        if (entry.mounted) entry.remove();
+      },
+    ),
+  );
+  overlay.insert(entry);
+}
+
+class _TopToast extends StatefulWidget {
+  const _TopToast({required this.message, required this.onDone});
+  final String message;
+  final VoidCallback onDone;
+
+  @override
+  State<_TopToast> createState() => _TopToastState();
+}
+
+class _TopToastState extends State<_TopToast>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 250),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.forward();
+    // Dismiss after ~2 s: reverse first, then remove the entry.
+    Future.delayed(const Duration(milliseconds: 2000), () async {
+      if (!mounted) return;
+      await _ctrl.reverse();
+      if (mounted) widget.onDone();
+    });
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Positioned(
+      top: MediaQuery.of(context).padding.top +
+          Responsive.hPct(context, 0.012),
+      left: Responsive.wPct(context, 0.05),
+      right: Responsive.wPct(context, 0.05),
+      child: SafeArea(
+        bottom: false,
+        child: AnimatedBuilder(
+          animation: _ctrl,
+          builder: (context, child) {
+            final t = Curves.easeOut.transform(_ctrl.value);
+            return Opacity(
+              opacity: t,
+              child: Transform.translate(
+                offset: Offset(0, -Responsive.hPct(context, 0.05) * (1 - t)),
+                child: child,
+              ),
+            );
+          },
+          child: Material(
+            color: Colors.transparent,
+            child: Container(
+              padding: EdgeInsets.symmetric(
+                horizontal: Responsive.wPct(context, 0.04),
+                vertical: Responsive.hPct(context, 0.016),
+              ),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHigh,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: scheme.outlineVariant, width: 1),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.18),
+                    blurRadius: 12,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.check_circle_rounded,
+                    size: math.min(Responsive.wPct(context, 0.055), 22.0),
+                    color: const Color(0xFF25D366),
+                  ),
+                  SizedBox(width: Responsive.wPct(context, 0.025)),
+                  Flexible(
+                    child: Text(
+                      widget.message,
+                      style: TextStyle(
+                        color: scheme.onSurface,
+                        fontWeight: FontWeight.w600,
+                        fontSize: math.min(
+                          Responsive.wPct(context, 0.042),
+                          16.0,
+                        ),
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 Future<void> showInfoDialog(BuildContext context, String title, String body) {
   return showDialog<void>(
     context: context,
@@ -405,6 +536,40 @@ Future<void> showInfoDialog(BuildContext context, String title, String body) {
       ],
     ),
   );
+}
+
+/// Quick press feedback (v1.6.1): scales the child to 0.97 while
+/// pressed, back on release — light (one 120 ms AnimatedScale, no
+/// controller), used by the Forward / chat-menu / delete sheets so
+/// a tap feels alive on top of the InkWell ripple. [enabled] false
+/// returns the child untouched (disabled rows must not react).
+class PressScale extends StatefulWidget {
+  const PressScale({super.key, required this.child, this.enabled = true});
+  final Widget child;
+  final bool enabled;
+
+  @override
+  State<PressScale> createState() => _PressScaleState();
+}
+
+class _PressScaleState extends State<PressScale> {
+  var _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) return widget.child;
+    return GestureDetector(
+      onTapDown: (_) => setState(() => _pressed = true),
+      onTapUp: (_) => setState(() => _pressed = false),
+      onTapCancel: () => setState(() => _pressed = false),
+      child: AnimatedScale(
+        scale: _pressed ? 0.97 : 1,
+        duration: const Duration(milliseconds: 120),
+        curve: Curves.easeOut,
+        child: widget.child,
+      ),
+    );
+  }
 }
 
 /// Staggered entrance (v1.4.5): fades in and slides up a little,

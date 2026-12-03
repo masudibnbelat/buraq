@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -369,32 +370,83 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// Edit my display name (server — everyone sees it).
+  ///
+  /// Editor (v1.6.1): modern bottom sheet, same shell as About
+  /// — rounded top, drag handle, theme-aware grey field, counter
+  /// 9/32, Cancel + filled app-blue Save. Save pops the trimmed
+  /// text (empty = no-op, as before); the server save below is
+  /// unchanged.
   Future<void> _editDisplayName() async {
     final token = AuthService.instance.token;
     if (token == null || _me.isEmpty) return;
     final ctrl = TextEditingController(text: _displayName);
-    final result = await showDialog<String?>(
+    final result = await showModalBottomSheet<String?>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Display name'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 32,
-          decoration: const InputDecoration(hintText: 'Your name'),
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => _EditSheetShell(
+        title: 'Display name',
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              maxLength: 32,
+              style: TextStyle(
+                fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
+              ),
+              decoration: _editDecoration(ctx, 'Your name'),
+            ),
+            SizedBox(height: Responsive.hPct(ctx, 0.02)),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: Responsive.wPct(ctx, 0.04),
+                      vertical: Responsive.hPct(ctx, 0.014),
+                    ),
+                  ),
+                  child: Text(
+                    'Cancel',
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(ctx, 0.042), 16.0),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.02)),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+                  style: FilledButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: Responsive.wPct(ctx, 0.06),
+                      vertical: Responsive.hPct(ctx, 0.016),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                  ),
+                  child: Text(
+                    'Save',
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(ctx, 0.042), 16.0),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
+    ctrl.dispose();
     if (result == null || result.isEmpty || !mounted) return;
     try {
       final saved = await ApiClient().setDisplayName(token, result);
@@ -469,53 +521,71 @@ class _SettingsScreenState extends State<SettingsScreen> {
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
       builder: (sheetCtx) => StatefulBuilder(
         builder: (ctx, setSheet) {
           final scheme = Theme.of(ctx).colorScheme;
           final name = ctrl.text.trim().toLowerCase();
           final canSave = status == 'available' && !saving;
+          // v1.6.1: % sizes — status icons ~20, status text 14
+          // on a 360px phone; validation + availability logic
+          // below is untouched.
+          final statusIconSize = math.min(Responsive.wPct(ctx, 0.05), 20.0);
+          final statusTextSize = math.min(Responsive.wPct(ctx, 0.038), 14.0);
           Widget statusRow() {
             switch (status) {
               case 'checking':
                 return Row(
                   children: [
-                    const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
+                    SizedBox(
+                      width: statusIconSize,
+                      height: statusIconSize,
+                      child: const CircularProgressIndicator(strokeWidth: 2),
                     ),
-                    const SizedBox(width: 8),
+                    SizedBox(width: Responsive.wPct(ctx, 0.02)),
                     Text(
                       'Checking…',
-                      style: TextStyle(color: scheme.onSurfaceVariant),
+                      style: TextStyle(
+                        color: scheme.onSurfaceVariant,
+                        fontSize: statusTextSize,
+                      ),
                     ),
                   ],
                 );
               case 'available':
                 return Row(
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.check_circle_rounded,
-                      size: 18,
+                      size: statusIconSize,
                       color: Colors.green,
                     ),
-                    const SizedBox(width: 8),
+                    SizedBox(width: Responsive.wPct(ctx, 0.02)),
                     Text(
                       '@$name is available',
-                      style: const TextStyle(color: Colors.green),
+                      style: TextStyle(
+                        color: Colors.green,
+                        fontSize: statusTextSize,
+                      ),
                     ),
                   ],
                 );
               case 'taken':
                 return Row(
                   children: [
-                    Icon(Icons.cancel_rounded, size: 18, color: scheme.error),
-                    const SizedBox(width: 8),
+                    Icon(
+                      Icons.cancel_rounded,
+                      size: statusIconSize,
+                      color: scheme.error,
+                    ),
+                    SizedBox(width: Responsive.wPct(ctx, 0.02)),
                     Text(
                       '@$name is taken',
-                      style: TextStyle(color: scheme.error),
+                      style: TextStyle(
+                        color: scheme.error,
+                        fontSize: statusTextSize,
+                      ),
                     ),
                   ],
                 );
@@ -523,14 +593,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 return Text(
                   '4-32 characters, start with a letter, lowercase '
                   'letters, digits, dot and underscore only.',
-                  style: TextStyle(color: scheme.error),
+                  style: TextStyle(
+                    color: scheme.error,
+                    fontSize: statusTextSize,
+                  ),
                 );
               case 'error':
-                return Text(errorMsg, style: TextStyle(color: scheme.error));
+                return Text(
+                  errorMsg,
+                  style: TextStyle(
+                    color: scheme.error,
+                    fontSize: statusTextSize,
+                  ),
+                );
               default: // current
                 return Text(
                   'This is your current username.',
-                  style: TextStyle(color: scheme.onSurfaceVariant),
+                  style: TextStyle(
+                    color: scheme.onSurfaceVariant,
+                    fontSize: statusTextSize,
+                  ),
                 );
             }
           }
@@ -539,34 +621,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Padding(
               padding: EdgeInsets.fromLTRB(
                 Responsive.wPct(ctx, 0.05),
-                12,
+                Responsive.hPct(ctx, 0.012),
                 Responsive.wPct(ctx, 0.05),
-                MediaQuery.of(ctx).viewInsets.bottom + 20,
+                MediaQuery.of(ctx).viewInsets.bottom +
+                    Responsive.hPct(ctx, 0.025),
               ),
-              child: Column(
+              child: SlideFadeIn(
+                delay: const Duration(milliseconds: 40),
+                child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Center(
                     child: Container(
-                      width: 40,
-                      height: 4,
+                      width: math.min(Responsive.wPct(ctx, 0.11), 40.0),
+                      height: math.max(
+                        Responsive.hPct(ctx, 0.006),
+                        4.0,
+                      ),
                       decoration: BoxDecoration(
                         color: scheme.outlineVariant,
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),
-                  const SizedBox(height: 16),
-                  const Text(
+                  SizedBox(height: Responsive.hPct(ctx, 0.018)),
+                  Text(
                     'Change username',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(ctx, 0.05), 20.0),
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
-                  const SizedBox(height: 16),
+                  SizedBox(height: Responsive.hPct(ctx, 0.018)),
                   TextField(
                     controller: ctrl,
                     autofocus: true,
                     maxLength: 32,
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
+                    ),
                     decoration: _editDecoration(
                       ctx,
                       'lowercase, 4-32 characters',
@@ -579,12 +673,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       );
                     },
                   ),
-                  const SizedBox(height: 8),
+                  SizedBox(height: Responsive.hPct(ctx, 0.01)),
                   statusRow(),
-                  const SizedBox(height: 20),
+                  SizedBox(height: Responsive.hPct(ctx, 0.022)),
                   SizedBox(
                     width: double.infinity,
                     child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        padding: EdgeInsets.symmetric(
+                          vertical: Responsive.hPct(ctx, 0.018),
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                      ),
                       onPressed: !canSave
                           ? null
                           : () async {
@@ -642,26 +744,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               }
                             },
                       child: saving
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
+                          ? SizedBox(
+                              width: statusIconSize,
+                              height: statusIconSize,
+                              child: const CircularProgressIndicator(
                                 strokeWidth: 2,
                                 color: Colors.white,
                               ),
                             )
-                          : const Text('Save username'),
+                          : Text(
+                              'Save username',
+                              style: TextStyle(
+                                fontSize: math.min(
+                                  Responsive.wPct(ctx, 0.042),
+                                  16.0,
+                                ),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  SizedBox(height: Responsive.hPct(ctx, 0.01)),
                   Center(
                     child: TextButton(
                       onPressed: () => Navigator.pop(sheetCtx),
-                      child: const Text('Cancel'),
+                      style: TextButton.styleFrom(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: Responsive.wPct(ctx, 0.04),
+                          vertical: Responsive.hPct(ctx, 0.014),
+                        ),
+                      ),
+                      child: Text(
+                        'Cancel',
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.042),
+                            16.0,
+                          ),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
                   ),
                 ],
               ),
+            ),
             ),
           );
         },
@@ -691,21 +818,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (mounted) showInfoSnack(context, 'Bio updated.');
   }
 
-  /// Edit dialog input — the same light outline border the
-  /// outlined buttons have, primary ring on focus. Mirrors the
-  /// Profile screen's _askEdit exactly.
+  /// Edit field (v1.6.1): theme-aware grey filled pill, same as
+  /// the Forward / Edit-message sheets — light #F6F6F6, dark
+  /// #2B2B2B, no border, radius 20. Shared by About, Display
+  /// name and Change username. Mirrors the Profile screen's
+  /// _askEdit exactly in behaviour (hint + maxLength counter).
   InputDecoration _editDecoration(BuildContext context, String hint) {
     final scheme = Theme.of(context).colorScheme;
-    OutlineInputBorder border(Color color, [double width = 1]) =>
-        OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: BorderSide(color: color, width: width),
-        );
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    const radius = BorderRadius.all(Radius.circular(20));
+    const noBorder = OutlineInputBorder(
+      borderRadius: radius,
+      borderSide: BorderSide.none,
+    );
     return InputDecoration(
       hintText: hint,
-      border: border(scheme.outlineVariant),
-      enabledBorder: border(scheme.outlineVariant),
-      focusedBorder: border(scheme.primary, 1.5),
+      hintStyle: TextStyle(
+        color: isDark ? const Color(0xFF9E9E9E) : const Color(0xFF848484),
+      ),
+      filled: true,
+      fillColor: isDark ? const Color(0xFF2B2B2B) : const Color(0xFFF6F6F6),
+      border: noBorder,
+      enabledBorder: noBorder,
+      focusedBorder: noBorder,
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: Responsive.wPct(context, 0.04),
+        vertical: Responsive.hPct(context, 0.018),
+      ),
+      counterStyle: TextStyle(
+        color: scheme.onSurfaceVariant,
+        fontSize: math.min(Responsive.wPct(context, 0.033), 13.0),
+      ),
     );
   }
 
@@ -718,27 +861,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
     int maxLines = 1,
   }) async {
     final ctrl = TextEditingController(text: initial);
-    final result = await showDialog<String?>(
+    // v1.6.1: bottom sheet instead of the bare AlertDialog —
+    // same shell as Display name. Counter (0/140 for About)
+    // comes from maxLength, as before.
+    final result = await showModalBottomSheet<String?>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: maxLength,
-          maxLines: maxLines,
-          decoration: _editDecoration(ctx, hint),
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => _EditSheetShell(
+        title: title,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              maxLength: maxLength,
+              maxLines: maxLines,
+              minLines: maxLines > 1 ? maxLines : null,
+              style: TextStyle(
+                fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
+              ),
+              decoration: _editDecoration(ctx, hint),
+            ),
+            SizedBox(height: Responsive.hPct(ctx, 0.02)),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  style: TextButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: Responsive.wPct(ctx, 0.04),
+                      vertical: Responsive.hPct(ctx, 0.014),
+                    ),
+                  ),
+                  child: Text(
+                    'Cancel',
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(ctx, 0.042), 16.0),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.02)),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+                  style: FilledButton.styleFrom(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: Responsive.wPct(ctx, 0.06),
+                      vertical: Responsive.hPct(ctx, 0.016),
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                  ),
+                  child: Text(
+                    'Save',
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(ctx, 0.042), 16.0),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
     ctrl.dispose();
@@ -1429,6 +1620,83 @@ class _EntranceState extends State<_Entrance>
     return FadeTransition(
       opacity: _opacity,
       child: SlideTransition(position: _slide, child: widget.child),
+    );
+  }
+}
+
+/// Shared bottom-sheet shell (v1.6.1) for the profile edit
+/// dialogs (About, Display name) — rounded top, drag handle,
+/// title + close, staggered fade-in. Callers supply the field +
+/// buttons as [child]; the sheet pops [String] results via
+/// Navigator.pop, exactly like the old AlertDialogs did.
+class _EditSheetShell extends StatelessWidget {
+  const _EditSheetShell({required this.title, required this.child});
+  final String title;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom,
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            Responsive.wPct(context, 0.05),
+            Responsive.hPct(context, 0.012),
+            Responsive.wPct(context, 0.05),
+            Responsive.hPct(context, 0.025),
+          ),
+          child: SlideFadeIn(
+            delay: const Duration(milliseconds: 40),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: math.min(Responsive.wPct(context, 0.11), 40.0),
+                  height: math.max(Responsive.hPct(context, 0.006), 4.0),
+                  decoration: BoxDecoration(
+                    color: scheme.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                SizedBox(height: Responsive.hPct(context, 0.018)),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(context, 0.05),
+                            20.0,
+                          ),
+                          fontWeight: FontWeight.bold,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: math.min(Responsive.wPct(context, 0.06), 24.0),
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      tooltip: 'Close',
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                  ],
+                ),
+                SizedBox(height: Responsive.hPct(context, 0.012)),
+                child,
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

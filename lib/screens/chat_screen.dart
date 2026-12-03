@@ -2552,42 +2552,188 @@ class _ChatScreenState extends State<ChatScreen>
   /// The new text is also sent to the other phone as an 'edit'
   /// envelope, so both sides see the edit (1-1 chats; groups and
   /// Note to self stay local-only, as before).
+  ///
+  /// Editor (v1.6.1): a modern bottom sheet instead of the bare
+  /// AlertDialog — rounded top, drag handle, theme-aware grey
+  /// text field, Cancel text button + filled app-blue Save.
+  /// Autofocus, Cancel discards, Save saves — behaviour unchanged.
   void _editMessage(ChatMessage m) {
     if (!m.isMine || m.kind != MessageKind.text) return;
     final ctrl = TextEditingController(text: m.text);
-    showDialog<void>(
+    void save(BuildContext ctx) {
+      final newText = ctrl.text.trim();
+      if (newText.isEmpty) return;
+      setState(() {
+        m.text = newText;
+        m.edited = true;
+        _selected = null;
+      });
+      _persist();
+      if (!_isGroup && !_isNote) {
+        _live?.send(
+          toUsername: widget.chat.username,
+          text: jsonEncode({'id': m.id, 'text': newText}),
+          kind: 'edit',
+        );
+      }
+      Navigator.pop(ctx);
+    }
+
+    showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Edit message'),
-        content: TextField(controller: ctrl, autofocus: true, maxLines: 4),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final newText = ctrl.text.trim();
-              if (newText.isEmpty) return;
-              setState(() {
-                m.text = newText;
-                m.edited = true;
-                _selected = null;
-              });
-              _persist();
-              if (!_isGroup && !_isNote) {
-                _live?.send(
-                  toUsername: widget.chat.username,
-                  text: jsonEncode({'id': m.id, 'text': newText}),
-                  kind: 'edit',
-                );
-              }
-              Navigator.pop(ctx);
-            },
-            child: const Text('Save'),
-          ),
-        ],
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        final isDark = Theme.of(ctx).brightness == Brightness.dark;
+        // v1.6.1: % sizes — on a 360px phone: title 20, field
+        // text 17, buttons 15.
+        final titleSize = math.min(Responsive.wPct(ctx, 0.05), 20.0);
+        final fieldSize = math.min(Responsive.wPct(ctx, 0.045), 17.0);
+        final buttonSize = math.min(Responsive.wPct(ctx, 0.042), 16.0);
+        return Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(ctx).viewInsets.bottom,
+          ),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                Responsive.wPct(ctx, 0.05),
+                Responsive.hPct(ctx, 0.012),
+                Responsive.wPct(ctx, 0.05),
+                Responsive.hPct(ctx, 0.025),
+              ),
+              child: SlideFadeIn(
+                delay: const Duration(milliseconds: 40),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: math.min(Responsive.wPct(ctx, 0.11), 40.0),
+                      height: math.max(Responsive.hPct(ctx, 0.006), 4.0),
+                      decoration: BoxDecoration(
+                        color: scheme.outlineVariant,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    SizedBox(height: Responsive.hPct(ctx, 0.018)),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Edit message',
+                            style: TextStyle(
+                              fontSize: titleSize,
+                              fontWeight: FontWeight.bold,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: math.min(
+                              Responsive.wPct(ctx, 0.06),
+                              24.0,
+                            ),
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          tooltip: 'Cancel',
+                          onPressed: () => Navigator.pop(ctx),
+                        ),
+                      ],
+                    ),
+                    SizedBox(height: Responsive.hPct(ctx, 0.012)),
+                    TextField(
+                      controller: ctrl,
+                      autofocus: true,
+                      maxLines: 4,
+                      minLines: 3,
+                      style: TextStyle(
+                        fontSize: fieldSize,
+                        color: scheme.onSurface,
+                      ),
+                      decoration: InputDecoration(
+                        filled: true,
+                        fillColor: isDark
+                            ? const Color(0xFF2B2B2B)
+                            : const Color(0xFFF6F6F6),
+                        border: const OutlineInputBorder(
+                          borderRadius: BorderRadius.all(
+                            Radius.circular(20),
+                          ),
+                          borderSide: BorderSide.none,
+                        ),
+                        enabledBorder: const OutlineInputBorder(
+                          borderRadius: BorderRadius.all(
+                            Radius.circular(20),
+                          ),
+                          borderSide: BorderSide.none,
+                        ),
+                        focusedBorder: const OutlineInputBorder(
+                          borderRadius: BorderRadius.all(
+                            Radius.circular(20),
+                          ),
+                          borderSide: BorderSide.none,
+                        ),
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: Responsive.wPct(ctx, 0.04),
+                          vertical: Responsive.hPct(ctx, 0.018),
+                        ),
+                      ),
+                    ),
+                    SizedBox(height: Responsive.hPct(ctx, 0.02)),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          style: TextButton.styleFrom(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: Responsive.wPct(ctx, 0.04),
+                              vertical: Responsive.hPct(ctx, 0.014),
+                            ),
+                          ),
+                          child: Text(
+                            'Cancel',
+                            style: TextStyle(
+                              fontSize: buttonSize,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        SizedBox(width: Responsive.wPct(ctx, 0.02)),
+                        FilledButton(
+                          onPressed: () => save(ctx),
+                          style: FilledButton.styleFrom(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: Responsive.wPct(ctx, 0.06),
+                              vertical: Responsive.hPct(ctx, 0.016),
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                          ),
+                          child: Text(
+                            'Save',
+                            style: TextStyle(
+                              fontSize: buttonSize,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -2671,7 +2817,9 @@ class _ChatScreenState extends State<ChatScreen>
     await Clipboard.setData(ClipboardData(text: m.text));
     if (mounted) {
       setState(() => _selected = null);
-      showInfoSnack(context, 'Copied.');
+      // v1.6.1: copy feedback is the themed TOP toast, not the
+      // bottom black SnackBar.
+      showTopToast(context, 'Copied.');
     }
   }
 
@@ -2758,28 +2906,50 @@ class _ChatScreenState extends State<ChatScreen>
   /// (live socket / offline outbox, same as a normal message) and
   /// saved in that chat's local history, so it is there when that
   /// chat is opened. Stickers forward as stickers.
+  ///
+  /// Picker (v1.6.1): a modern bottom sheet, not the bare centered
+  /// SimpleDialog — preview card of what is being forwarded, live
+  /// search, big home-style avatar rows with real photos, rows
+  /// staggering in. The SEND below is untouched.
   Future<void> _forwardMessage(ChatMessage m) async {
     await FriendRequestStore.instance.load();
-    final targets = <(String, String)>[
-      ('Note to self', 'note-to-self'),
-      for (final u in FriendRequestStore.instance.accepted) ('@$u', 'live-$u'),
+    final usernames = <String>[
+      ...FriendRequestStore.instance.accepted,
       for (final u in FriendRequestStore.instance.outgoingPending)
-        if (!FriendRequestStore.instance.accepted.contains(u))
-          ('@$u', 'live-$u'),
+        if (!FriendRequestStore.instance.accepted.contains(u)) u,
+    ];
+    // Display-name overrides (same prefs key Home uses) + cached
+    // profiles + saved avatar files, all local — one batch, so the
+    // sheet opens with real names and photos, never initials-only
+    // while a photo exists.
+    final prefs = await SharedPreferences.getInstance();
+    final profiles = await LocalDb.instance.getAllProfiles();
+    final paths = await Future.wait(
+      usernames.map((u) => AvatarCache.instance.localPath(u)),
+    );
+    String displayName(String u) =>
+        prefs.getString('${ChatScreen.displayNameKeyPrefix}$u') ?? u;
+    final targets = <_ForwardTarget>[
+      const _ForwardTarget(name: 'Note to self', username: '', id: 'note-to-self'),
+      for (var i = 0; i < usernames.length; i++)
+        _ForwardTarget(
+          name: displayName(usernames[i]),
+          username: usernames[i],
+          id: 'live-${usernames[i]}',
+          imageUrl: (profiles[usernames[i]]?.hasAvatar ?? false)
+              ? ApiClient().avatarUrl(usernames[i])
+              : null,
+          imageFile: paths[i] != null ? File(paths[i]!) : null,
+        ),
     ];
     if (!mounted) return;
-    final picked = await showDialog<String?>(
+    final picked = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('Forward to'),
-        children: [
-          for (final (name, id) in targets)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, id),
-              child: Text(name),
-            ),
-        ],
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
+      builder: (ctx) => _ForwardSheet(message: m, targets: targets),
     );
     if (picked == null || !mounted) return;
     final isSticker = m.kind == MessageKind.sticker;
@@ -4010,16 +4180,30 @@ class _ChatScreenState extends State<ChatScreen>
   Widget _selectionBar(ColorScheme scheme) {
     final m = _selected!;
     final canEdit = m.isMine && m.kind == MessageKind.text;
+    // v1.6.1: % sizes + pill shape, matching the new sheets — on
+    // a 360px phone: icon 20, label 14, vertical padding ~13.
+    // Colours/roles unchanged: Edit + Copy green, Delete red.
+    final pillIconSize = math.min(Responsive.wPct(context, 0.055), 22.0);
+    final pillLabelSize = math.min(Responsive.wPct(context, 0.038), 14.0);
+    final pillPadding = EdgeInsets.symmetric(
+      horizontal: Responsive.wPct(context, 0.02),
+      vertical: Responsive.hPct(context, 0.018),
+    );
+    final pillShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(20),
+    );
     final deleteStyle = FilledButton.styleFrom(
       backgroundColor: scheme.error,
       foregroundColor: scheme.onError,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+      padding: pillPadding,
+      shape: pillShape,
     );
     // Green for Edit / Copy: green bg, white icon + label.
     final editStyle = FilledButton.styleFrom(
       backgroundColor: const Color(0xFF388E3C),
       foregroundColor: Colors.white,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+      padding: pillPadding,
+      shape: pillShape,
     );
     return SafeArea(
       child: TweenAnimationBuilder<double>(
@@ -4038,18 +4222,29 @@ class _ChatScreenState extends State<ChatScreen>
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 800),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+              padding: EdgeInsets.fromLTRB(
+                Responsive.wPct(context, 0.02),
+                Responsive.hPct(context, 0.003),
+                Responsive.wPct(context, 0.02),
+                Responsive.hPct(context, 0.008),
+              ),
               child: Row(
                 children: [
                   if (canEdit)
                     Expanded(
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: Responsive.wPct(context, 0.01),
+                        ),
                         child: FilledButton.icon(
                           onPressed: () => _editMessage(m),
-                          icon: const Icon(Icons.edit_rounded, size: 18),
-                          label: const Text(
+                          icon: Icon(
+                            Icons.edit_rounded,
+                            size: pillIconSize,
+                          ),
+                          label: Text(
                             'Edit',
+                            style: TextStyle(fontSize: pillLabelSize),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -4059,13 +4254,18 @@ class _ChatScreenState extends State<ChatScreen>
                     ),
                   Expanded(
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      padding: EdgeInsets.symmetric(
+                        horizontal: Responsive.wPct(context, 0.01),
+                      ),
                       child: FilledButton.icon(
                         onPressed: () => _showDeleteOptions(m),
-                        icon: const Icon(Icons.delete_rounded, size: 18),
-                        label: const Text(
+                        icon: Icon(
+                          Icons.delete_rounded,
+                          size: pillIconSize,
+                        ),
+                        label: Text(
                           'Delete',
-                          style: TextStyle(fontSize: 12),
+                          style: TextStyle(fontSize: pillLabelSize),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -4076,13 +4276,18 @@ class _ChatScreenState extends State<ChatScreen>
                   if (m.kind == MessageKind.text && m.text.isNotEmpty)
                     Expanded(
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: Responsive.wPct(context, 0.01),
+                        ),
                         child: FilledButton.icon(
                           onPressed: () => _copyMessage(m),
-                          icon: const Icon(Icons.copy_rounded, size: 18),
-                          label: const Text(
+                          icon: Icon(
+                            Icons.copy_rounded,
+                            size: pillIconSize,
+                          ),
+                          label: Text(
                             'Copy',
-                            style: TextStyle(fontSize: 12),
+                            style: TextStyle(fontSize: pillLabelSize),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -4093,13 +4298,18 @@ class _ChatScreenState extends State<ChatScreen>
                   if (_isGroup)
                     Expanded(
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        padding: EdgeInsets.symmetric(
+                          horizontal: Responsive.wPct(context, 0.01),
+                        ),
                         child: FilledButton.icon(
                           onPressed: () => _togglePin(m),
-                          icon: const Icon(Icons.push_pin_rounded, size: 18),
-                          label: const Text(
+                          icon: Icon(
+                            Icons.push_pin_rounded,
+                            size: pillIconSize,
+                          ),
+                          label: Text(
                             'Pin',
-                            style: TextStyle(fontSize: 12),
+                            style: TextStyle(fontSize: pillLabelSize),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -5752,99 +5962,469 @@ class _AttachmentTile {
   final VoidCallback onTap;
 }
 
-/// Delete chooser sheet (v1.4.24): exactly two rows — "Delete
-/// for everyone" and "Delete for me". The bottom sheet itself
-/// slides up (and back down on dismiss) via showModalBottomSheet;
-/// the two rows stagger in on top of that — each fades + slides
-/// up slightly, the second ~120ms after the first (one 300ms
-/// ease-out controller, Interval per row). Short and simple, no
-/// heavy motion, and the tap itself is never delayed: the row
-/// pops its result the moment it is tapped.
-class _DeleteOptionsSheet extends StatefulWidget {
+/// One forward target (v1.6.1): display name + username + chat id
+/// + avatar photo (URL/file) resolved before the sheet opens, so
+/// rows never flash from initial-letter to photo.
+class _ForwardTarget {
+  const _ForwardTarget({
+    required this.name,
+    required this.username,
+    required this.id,
+    this.imageUrl,
+    this.imageFile,
+  });
+  final String name;
+  final String username;
+  final String id;
+  final String? imageUrl;
+  final File? imageFile;
+}
+
+/// Forward picker sheet (v1.6.1): rounded top, drag handle,
+/// "Forward to" + close, a preview card of WHAT is being
+/// forwarded, a Signal-style search pill, then big home-style
+/// avatar rows (Note to self first, then contacts) with a send
+/// arrow. Rows stagger in with SlideFadeIn and shrink slightly
+/// on press (PressScale + InkWell ripple). Tapping a row pops
+/// its chat id at once — the send itself lives in
+/// [_ChatScreenState._forwardMessage] and is unchanged.
+class _ForwardSheet extends StatefulWidget {
+  const _ForwardSheet({required this.message, required this.targets});
+  final ChatMessage message;
+  final List<_ForwardTarget> targets;
+
+  @override
+  State<_ForwardSheet> createState() => _ForwardSheetState();
+}
+
+class _ForwardSheetState extends State<_ForwardSheet> {
+  final _searchCtrl = TextEditingController();
+  var _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  bool _matches(_ForwardTarget t) {
+    if (_query.isEmpty) return true;
+    final q = _query.toLowerCase();
+    return t.name.toLowerCase().contains(q) ||
+        t.username.toLowerCase().contains(q);
+  }
+
+  /// Thumbnail for the preview card: the real local image for
+  /// image / video / drawing, else a kind icon in a tinted tile.
+  Widget _previewThumb(ColorScheme scheme, double size) {
+    final m = widget.message;
+    final hasThumb =
+        (m.kind == MessageKind.image ||
+                m.kind == MessageKind.video ||
+                m.kind == MessageKind.drawing) &&
+            m.filePath != null &&
+            File(m.filePath!).existsSync();
+    if (hasThumb) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Image.file(
+          File(m.filePath!),
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+        ),
+      );
+    }
+    final icon = switch (m.kind) {
+      MessageKind.image => Icons.photo_rounded,
+      MessageKind.video => Icons.videocam_rounded,
+      MessageKind.voice => Icons.mic_rounded,
+      MessageKind.document => Icons.description_rounded,
+      MessageKind.sticker => Icons.emoji_emotions_rounded,
+      MessageKind.drawing => Icons.brush_rounded,
+      _ => Icons.chat_bubble_rounded,
+    };
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: scheme.primaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Icon(
+        icon,
+        size: size * 0.55,
+        color: scheme.onPrimaryContainer,
+      ),
+    );
+  }
+
+  Widget _targetRow(_ForwardTarget t, double avatarRadius, double nameSize,
+      double subSize, double sendSize) {
+    final scheme = Theme.of(context).colorScheme;
+    return PressScale(
+      child: Material(
+        color: Colors.transparent,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => Navigator.pop(context, t.id),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(context, 0.04),
+              vertical: Responsive.hPct(context, 0.012),
+            ),
+            child: Row(
+              children: [
+                UserAvatar(
+                  name: t.name,
+                  color: Colors.teal,
+                  radius: avatarRadius,
+                  imageUrl: t.imageUrl,
+                  imageFile: t.imageFile,
+                ),
+                SizedBox(width: Responsive.wPct(context, 0.035)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        t.name,
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: scheme.onSurface,
+                          fontSize: nameSize,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        t.username.isEmpty
+                            ? 'Your private notes'
+                            : '@${t.username}',
+                        style: TextStyle(
+                          color: scheme.onSurfaceVariant,
+                          fontSize: subSize,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.send_rounded,
+                  size: sendSize,
+                  color: scheme.primary,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    // v1.6.1: % sizes, same scale as the v1.6.0 home tiles — on a
+    // 360px phone: avatar radius ~29 (Ø ~58), name 18, subtitle
+    // 15, title 20, hint 16, thumb ~50.
+    final avatarRadius = math.min(Responsive.wPct(context, 0.08), 34.0);
+    final nameSize = math.min(Responsive.wPct(context, 0.05), 20.0);
+    final subSize = math.min(Responsive.wPct(context, 0.042), 17.0);
+    final titleSize = math.min(Responsive.wPct(context, 0.055), 22.0);
+    final hintSize = math.min(Responsive.wPct(context, 0.045), 17.0);
+    final thumbSize = math.min(Responsive.wPct(context, 0.14), 56.0);
+    final filtered = widget.targets.where(_matches).toList();
+    final previewText = previewLabelFor(
+      widget.message.text,
+      widget.message.mediaKind ?? widget.message.kind.name,
+    );
+    return DraggableScrollableSheet(
+      initialChildSize: 0.75,
+      minChildSize: 0.5,
+      maxChildSize: 0.95,
+      expand: false,
+      builder: (ctx, scrollController) => SafeArea(
+        top: false,
+        child: Column(
+          children: [
+            SizedBox(height: Responsive.hPct(context, 0.012)),
+            Container(
+              width: math.min(Responsive.wPct(context, 0.11), 40.0),
+              height: math.max(Responsive.hPct(context, 0.006), 4.0),
+              decoration: BoxDecoration(
+                color: scheme.outlineVariant,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                Responsive.wPct(context, 0.05),
+                Responsive.hPct(context, 0.015),
+                Responsive.wPct(context, 0.02),
+                Responsive.hPct(context, 0.008),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Forward to',
+                      style: TextStyle(
+                        fontSize: titleSize,
+                        fontWeight: FontWeight.bold,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: math.min(Responsive.wPct(context, 0.06), 24.0),
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    tooltip: 'Close',
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+            ),
+            // Preview card: what is being forwarded.
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: Responsive.wPct(context, 0.05),
+              ),
+              child: Container(
+                width: double.infinity,
+                padding: EdgeInsets.all(Responsive.wPct(context, 0.03)),
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Row(
+                  children: [
+                    _previewThumb(scheme, thumbSize),
+                    SizedBox(width: Responsive.wPct(context, 0.03)),
+                    Expanded(
+                      child: Text(
+                        previewText,
+                        style: TextStyle(
+                          fontSize: subSize,
+                          color: scheme.onSurface,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.015)),
+            // Search pill (same Signal-style grey pill as Home).
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: Responsive.wPct(context, 0.05),
+              ),
+              child: TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(
+                  () => _query = v.trim().toLowerCase().replaceFirst(
+                    RegExp(r'^@'),
+                    '',
+                  ),
+                ),
+                decoration: InputDecoration(
+                  prefixIcon: Icon(
+                    Icons.search_rounded,
+                    size: math.min(Responsive.wPct(context, 0.055), 24.0),
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  hintText: 'Search chats',
+                  hintStyle: TextStyle(
+                    color: isDark
+                        ? const Color(0xFF9E9E9E)
+                        : const Color(0xFF848484),
+                    fontSize: hintSize,
+                  ),
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: math.min(
+                              Responsive.wPct(context, 0.055),
+                              20.0,
+                            ),
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          tooltip: 'Clear search',
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _query = '');
+                          },
+                        ),
+                  filled: true,
+                  fillColor: isDark
+                      ? const Color(0xFF2B2B2B)
+                      : const Color(0xFFF6F6F6),
+                  border: const OutlineInputBorder(
+                    borderRadius: BorderRadius.all(Radius.circular(24)),
+                    borderSide: BorderSide.none,
+                  ),
+                  enabledBorder: const OutlineInputBorder(
+                    borderRadius: BorderRadius.all(Radius.circular(24)),
+                    borderSide: BorderSide.none,
+                  ),
+                  focusedBorder: const OutlineInputBorder(
+                    borderRadius: BorderRadius.all(Radius.circular(24)),
+                    borderSide: BorderSide.none,
+                  ),
+                  isDense: true,
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: Responsive.wPct(context, 0.04),
+                    vertical: Responsive.hPct(context, 0.018),
+                  ),
+                ),
+              ),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.01)),
+            Expanded(
+              child: filtered.isEmpty
+                  ? Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        Responsive.wPct(context, 0.05),
+                        Responsive.hPct(context, 0.03),
+                        Responsive.wPct(context, 0.05),
+                        0,
+                      ),
+                      child: Text(
+                        _query.isEmpty
+                            ? 'No chats yet.'
+                            : "No chats found for '@$_query'.",
+                        style: TextStyle(
+                          fontSize: subSize,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    )
+                  : ListView.builder(
+                      controller: scrollController,
+                      padding: EdgeInsets.only(
+                        bottom: Responsive.hPct(context, 0.02),
+                      ),
+                      itemCount: filtered.length,
+                      itemBuilder: (c, i) => SlideFadeIn(
+                        delay: Duration(
+                          milliseconds: 40 + (i > 8 ? 8 : i) * 40,
+                        ),
+                        child: _targetRow(
+                          filtered[i],
+                          avatarRadius,
+                          nameSize,
+                          subSize,
+                          math.min(Responsive.wPct(context, 0.055), 22.0),
+                        ),
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Delete chooser sheet (v1.4.24, restyled v1.6.1): exactly two
+/// rows — "Delete for everyone" and "Delete for me". The bottom
+/// sheet itself slides up (and back down on dismiss) via
+/// showModalBottomSheet; the two rows stagger in with SlideFadeIn,
+/// each a modern card with a tinted rounded icon tile, % sizes.
+/// Delete for everyone is red when enabled; when disabled it is
+/// greyed out, not tappable, with its explanation — behaviour
+/// unchanged, only the look.
+class _DeleteOptionsSheet extends StatelessWidget {
   const _DeleteOptionsSheet({required this.canDeleteBoth});
 
   final bool canDeleteBoth;
 
-  @override
-  State<_DeleteOptionsSheet> createState() => _DeleteOptionsSheetState();
-}
-
-class _DeleteOptionsSheetState extends State<_DeleteOptionsSheet>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 300),
-    )..forward();
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  Widget _staggeredRow(int index, Widget child) {
-    final start = 0.1 + index * 0.2;
-    final interval = Interval(
-      start,
-      (start + 0.55).clamp(0.0, 1.0),
-      curve: Curves.easeOut,
-    );
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (ctx, _) {
-        final t = interval.transform(_controller.value);
-        return Opacity(
-          opacity: t,
-          child: Transform.translate(
-            offset: Offset(0, 12 * (1 - t)),
-            child: child,
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _option({
+  Widget _option(
+    BuildContext context, {
     required IconData icon,
     required Color iconColor,
+    required Color tileColor,
     required String title,
     required String subtitle,
     required bool enabled,
+    required bool dangerTitle,
     required VoidCallback? onTap,
   }) {
     final scheme = Theme.of(context).colorScheme;
-    return Opacity(
-      opacity: enabled ? 1 : 0.45,
-      child: ListTile(
+    // v1.6.1: % sizes — on a 360px phone: tile ~48, icon 24,
+    // title 17, subtitle 14, row padding 16 vertical.
+    final tileSize = math.min(Responsive.wPct(context, 0.13), 52.0);
+    final iconSize = math.min(Responsive.wPct(context, 0.067), 26.0);
+    final titleSize = math.min(Responsive.wPct(context, 0.045), 17.0);
+    final subSize = math.min(Responsive.wPct(context, 0.036), 14.0);
+    final card = Material(
+      color: scheme.surfaceContainerHigh,
+      borderRadius: BorderRadius.circular(20),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
         onTap: onTap,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        leading: Container(
-          width: 44,
-          height: 44,
-          decoration: BoxDecoration(
-            color: iconColor.withValues(alpha: 0.12),
-            shape: BoxShape.circle,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: Responsive.wPct(context, 0.04),
+            vertical: Responsive.hPct(context, 0.018),
           ),
-          child: Icon(icon, color: iconColor, size: 22),
-        ),
-        title: Text(
-          title,
-          style: TextStyle(
-            fontWeight: FontWeight.w600,
-            color: scheme.onSurface,
+          child: Row(
+            children: [
+              Container(
+                width: tileSize,
+                height: tileSize,
+                decoration: BoxDecoration(
+                  color: tileColor,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Icon(icon, color: iconColor, size: iconSize),
+              ),
+              SizedBox(width: Responsive.wPct(context, 0.035)),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: titleSize,
+                        color: dangerTitle && enabled
+                            ? scheme.error
+                            : scheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: subSize,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
-        ),
-        subtitle: Text(
-          subtitle,
-          style: TextStyle(color: scheme.onSurfaceVariant),
         ),
       ),
+    );
+    return Opacity(
+      opacity: enabled ? 1 : 0.45,
+      child: PressScale(enabled: enabled, child: card),
     );
   }
 
@@ -5854,55 +6434,71 @@ class _DeleteOptionsSheetState extends State<_DeleteOptionsSheet>
     return Container(
       decoration: BoxDecoration(
         color: scheme.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      padding: const EdgeInsets.fromLTRB(8, 8, 8, 20),
+      padding: EdgeInsets.fromLTRB(
+        Responsive.wPct(context, 0.05),
+        Responsive.hPct(context, 0.012),
+        Responsive.wPct(context, 0.05),
+        Responsive.hPct(context, 0.025),
+      ),
       child: SafeArea(
         top: false,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 40,
-              height: 4,
-              margin: const EdgeInsets.only(bottom: 12),
+              width: math.min(Responsive.wPct(context, 0.11), 40.0),
+              height: math.max(Responsive.hPct(context, 0.006), 4.0),
               decoration: BoxDecoration(
                 color: scheme.outlineVariant,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
+            SizedBox(height: Responsive.hPct(context, 0.018)),
             Text(
               'Delete message',
               style: TextStyle(
-                fontSize: 17,
+                fontSize: math.min(Responsive.wPct(context, 0.05), 20.0),
                 fontWeight: FontWeight.w700,
                 color: scheme.onSurface,
               ),
             ),
-            const SizedBox(height: 8),
-            _staggeredRow(
-              0,
-              _option(
+            SizedBox(height: Responsive.hPct(context, 0.016)),
+            SlideFadeIn(
+              delay: const Duration(milliseconds: 40),
+              child: _option(
+                context,
                 icon: Icons.delete_forever_rounded,
-                iconColor: scheme.error,
+                iconColor: canDeleteBoth
+                    ? scheme.error
+                    : scheme.onSurfaceVariant,
+                tileColor: canDeleteBoth
+                    ? scheme.errorContainer
+                    : scheme.surfaceContainerHighest,
                 title: 'Delete for everyone',
-                subtitle: widget.canDeleteBoth
+                subtitle: canDeleteBoth
                     ? 'This message will be removed for everyone.'
                     : 'Only your own 1-1 messages can be deleted for everyone.',
-                enabled: widget.canDeleteBoth,
-                onTap: widget.canDeleteBoth
+                enabled: canDeleteBoth,
+                dangerTitle: true,
+                onTap: canDeleteBoth
                     ? () => Navigator.pop(context, 'everyone')
                     : null,
               ),
             ),
-            _staggeredRow(
-              1,
-              _option(
+            SizedBox(height: Responsive.hPct(context, 0.012)),
+            SlideFadeIn(
+              delay: const Duration(milliseconds: 120),
+              child: _option(
+                context,
                 icon: Icons.delete_outline_rounded,
                 iconColor: scheme.onSurfaceVariant,
+                tileColor: scheme.surfaceContainerHighest,
                 title: 'Delete for me',
                 subtitle: 'This message will be removed for you only.',
                 enabled: true,
+                dangerTitle: false,
                 onTap: () => Navigator.pop(context, 'me'),
               ),
             ),

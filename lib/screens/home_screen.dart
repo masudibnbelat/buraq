@@ -1689,63 +1689,115 @@ class _ChatListPageState extends State<ChatListPage>
     }
   }
 
+  /// Long-press chat menu (v1.6.1, restyled like the Forward
+  /// sheet): rounded-top sheet + drag handle, each action a modern
+  /// tile with a tinted rounded icon tile, rows staggering in with
+  /// SlideFadeIn, Delete as the red danger row. What each action
+  /// DOES is unchanged (pin / archive / hide / delete, same
+  /// handlers as before).
   void _showChatMenu(ChatItem chat) {
     final pinned = _pinnedIds.contains(chat.id);
     final archived = _archivedIds.contains(chat.id);
     final hidden = _hiddenIds.contains(chat.id);
+    final scheme = Theme.of(context).colorScheme;
     showModalBottomSheet<void>(
       context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(
-                pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
+        top: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            Responsive.wPct(ctx, 0.05),
+            Responsive.hPct(ctx, 0.012),
+            Responsive.wPct(ctx, 0.05),
+            Responsive.hPct(ctx, 0.025),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: math.min(Responsive.wPct(ctx, 0.11), 40.0),
+                height: math.max(Responsive.hPct(ctx, 0.006), 4.0),
+                decoration: BoxDecoration(
+                  color: scheme.outlineVariant,
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
-              title: Text(pinned ? 'Unpin chat' : 'Pin chat'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _togglePin(chat);
-              },
-            ),
-            ListTile(
-              leading: Icon(
-                archived ? Icons.unarchive_rounded : Icons.archive_rounded,
+              SizedBox(height: Responsive.hPct(ctx, 0.018)),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 40),
+                child: _newSheetTile(
+                  ctx,
+                  icon: pinned
+                      ? Icons.push_pin_outlined
+                      : Icons.push_pin_rounded,
+                  title: pinned ? 'Unpin chat' : 'Pin chat',
+                  subtitle: pinned
+                      ? 'Remove this chat from Pinned'
+                      : 'Keep this chat at the top',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _togglePin(chat);
+                  },
+                ),
               ),
-              title: Text(archived ? 'Unarchive chat' : 'Archive chat'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _toggleArchive(chat);
-              },
-            ),
-            ListTile(
-              leading: Icon(
-                hidden
-                    ? Icons.visibility_rounded
-                    : Icons.visibility_off_rounded,
+              SizedBox(height: Responsive.hPct(ctx, 0.012)),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 80),
+                child: _newSheetTile(
+                  ctx,
+                  icon: archived
+                      ? Icons.unarchive_rounded
+                      : Icons.archive_rounded,
+                  title: archived ? 'Unarchive chat' : 'Archive chat',
+                  subtitle: archived
+                      ? 'Move this chat back to the list'
+                      : 'Move this chat to Archived',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _toggleArchive(chat);
+                  },
+                ),
               ),
-              title: Text(hidden ? 'Unhide chat' : 'Hide chat'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _toggleHidden(chat);
-              },
-            ),
-            ListTile(
-              leading: Icon(
-                Icons.delete_outline_rounded,
-                color: Theme.of(ctx).colorScheme.error,
+              SizedBox(height: Responsive.hPct(ctx, 0.012)),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 120),
+                child: _newSheetTile(
+                  ctx,
+                  icon: hidden
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_rounded,
+                  title: hidden ? 'Unhide chat' : 'Hide chat',
+                  subtitle: hidden
+                      ? 'Show this chat in the main list'
+                      : 'Hide this chat from the main list',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _toggleHidden(chat);
+                  },
+                ),
               ),
-              title: Text(
-                'Delete chat',
-                style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+              SizedBox(height: Responsive.hPct(ctx, 0.012)),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 160),
+                child: _newSheetTile(
+                  ctx,
+                  icon: Icons.delete_outline_rounded,
+                  title: 'Delete chat',
+                  subtitle: 'Delete messages on this phone',
+                  titleColor: scheme.error,
+                  iconTileColor: scheme.errorContainer,
+                  iconColor: scheme.error,
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _confirmDeleteChat(chat);
+                  },
+                ),
               ),
-              onTap: () {
-                Navigator.pop(ctx);
-                _confirmDeleteChat(chat);
-              },
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -2215,60 +2267,89 @@ class _ChatListPageState extends State<ChatListPage>
     });
   }
 
-  /// One big tile in the New chat / New group sheet: a
-  /// blue-tinted rounded icon tile, title + subtitle, chevron.
+  /// One big tile in the New chat / New group sheet (and the
+  /// long-press chat menu, v1.6.1): a tinted rounded icon tile,
+  /// title + subtitle, chevron. % sizes — on a 360px phone the
+  /// tile is ~48, icon 24, title 17, subtitle 14, as before.
+  /// [titleColor]/[iconTileColor]/[iconColor] override the
+  /// defaults for danger rows (Delete); unset = the normal blue
+  /// tile + onSurface title.
   Widget _newSheetTile(
     BuildContext ctx, {
     required IconData icon,
     required String title,
     required String subtitle,
     required VoidCallback onTap,
+    Color? titleColor,
+    Color? iconTileColor,
+    Color? iconColor,
   }) {
     final scheme = Theme.of(ctx).colorScheme;
-    return Material(
-      color: scheme.surfaceContainerHigh,
-      borderRadius: BorderRadius.circular(20),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-          child: Row(
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: scheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(16),
+    final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
+    return PressScale(
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(ctx, 0.04),
+              vertical: Responsive.hPct(ctx, 0.018),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: tileSize,
+                  height: tileSize,
+                  decoration: BoxDecoration(
+                    color: iconTileColor ?? scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: math.min(Responsive.wPct(ctx, 0.067), 26.0),
+                    color: iconColor ?? scheme.onPrimaryContainer,
+                  ),
                 ),
-                child: Icon(icon, size: 24, color: scheme.onPrimaryContainer),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
+                SizedBox(width: Responsive.wPct(ctx, 0.035)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.045),
+                            17.0,
+                          ),
+                          fontWeight: FontWeight.w600,
+                          color: titleColor ?? scheme.onSurface,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: scheme.onSurfaceVariant,
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(ctx, 0.036),
+                            14.0,
+                          ),
+                          color: scheme.onSurfaceVariant,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant),
-            ],
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                  color: scheme.onSurfaceVariant,
+                ),
+              ],
+            ),
           ),
         ),
       ),
