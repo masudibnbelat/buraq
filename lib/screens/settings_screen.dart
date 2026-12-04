@@ -21,6 +21,7 @@ import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
 import 'avatar_viewer.dart';
 import 'invite_sheet.dart';
+import 'linked_devices_sheet.dart';
 import 'media_gallery_panel.dart';
 import 'update_screen.dart';
 
@@ -28,7 +29,7 @@ import 'update_screen.dart';
 /// top — big round photo, display name, @username stacked
 /// vertically on the page background (no cramped card around
 /// them) — then the remaining rows grouped into clean rounded
-/// cards: Appearance, Chat, About, Account. No descriptions
+/// cards: Appearance, Chat, Devices (v1.7.4), About, Account. No descriptions
 /// under the rows except short subtitles where they help. All
 /// sizes are % of the screen so the layout never breaks. The QR
 /// code button lives in the top corner; the theme is a "Dark
@@ -140,7 +141,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// Developer website (v1.6.8, replaces the v1.4.5 contact
+  /// Developer Contact (v1.6.8, replaces the v1.4.5 contact
   /// card — no email address anywhere on this screen any more): opens
   /// the developer's site in the phone's DEFAULT browser
   /// (externalApplication, never an in-app webview — same
@@ -163,6 +164,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (_) {
       if (mounted) showInfoSnack(context, 'Could not open the website.');
     }
+  }
+
+  /// Tap the "Link a device" card (v1.7.4): opens the Linked
+  /// devices modal — Add new device (scanner) on top, the
+  /// device list below. The list is the local record (this
+  /// phone + codes scanned on it); see linked_devices.dart.
+  Future<void> _openLinkedDevices() async {
+    await showLinkedDevicesSheet(context);
   }
 
   /// Tap the About card: re-check, then open the update dialog
@@ -1262,10 +1271,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   // v1.7.1: label top padding 2.8% -> 1.4% of height (dead-space
   // cut); label style itself unchanged.
+  // v1.7.3: top 1.4% -> 1.0% — the @username -> APPEARANCE gap
+  // was header bottom padding + label top padding + the
+  // username row's own slack stacked together.
   Widget _sectionLabel(String text) => Padding(
     padding: EdgeInsets.fromLTRB(
       Responsive.wPct(context, 0.05),
-      Responsive.hPct(context, 0.014),
+      Responsive.hPct(context, 0.01),
       Responsive.wPct(context, 0.05),
       Responsive.hPct(context, 0.008),
     ),
@@ -1290,6 +1302,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final avatarUrl = _hasAvatar ? ApiClient().avatarUrl(_me) : null;
     return Scaffold(
       appBar: AppBar(
+        // v1.7.3: toolbarHeight 56 -> 48 — the default 56px bar
+        // holds ~14px of blank below the centred title, which
+        // read as dead space between "Settings" and the DP.
+        // 48px still fits the 20px title + QR action.
+        toolbarHeight: 48,
         title: const Text('Settings'),
         actions: [
           // QR code in the top corner (v1.1.23) — opens the small
@@ -1326,9 +1343,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   // v1.7.1: header top 3.0% -> 1.5%, bottom
                   // 2.0% -> 1.0% of height (dead-space cut; the
                   // DP itself is untouched — still big, centred).
-                  Responsive.hPct(context, 0.015),
+                  // v1.7.3: top 1.5% -> 0.8%, bottom 1.0% -> 0.6%
+                  // — the user's screenshot marked both as dead
+                  // space. See the investigation note in the
+                  // v1.7.3 report: the AppBar (now 48px) and the
+                  // pens' hit-target rows were the other half
+                  // of the marked gaps, not just this padding.
+                  Responsive.hPct(context, 0.008),
                   Responsive.horizontalPadding(context),
-                  Responsive.hPct(context, 0.01),
+                  Responsive.hPct(context, 0.006),
                 ),
                 child: Column(
                   children: [
@@ -1379,7 +1402,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ],
                     ),
                     // v1.7.1: DP -> name gap 1.8% -> 0.9% of height.
-                    SizedBox(height: Responsive.hPct(context, 0.009)),
+                    // v1.7.3: 0.9% -> 0.5%.
+                    SizedBox(height: Responsive.hPct(context, 0.005)),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
@@ -1402,9 +1426,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           icon: const Icon(Icons.edit_rounded, size: 18),
                           tooltip: 'Change display name',
                           padding: EdgeInsets.zero,
+                          // v1.7.3: min 36 -> 32 — the 36px pen
+                          // put ~5px of blank above/below the
+                          // 22px name text, which read as dead
+                          // space between DP and name and between
+                          // name and @username. 32px is still a
+                          // full tap target; the username pen
+                          // was already 32 and is unchanged.
                           constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
+                            minWidth: 32,
+                            minHeight: 32,
                           ),
                           onPressed: _editDisplayName,
                         ),
@@ -1526,9 +1557,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
               ],
             ),
-            _sectionLabel('About'),
+            // Devices (v1.7.4): "Link a device" opens the
+            // Linked devices modal — Add new device (scanner)
+            // on top, the list of logged-in devices below.
+            // Its own group after Chat, before About.
+            _sectionLabel('Devices'),
             _group(
               index: 3,
+              children: [
+                _row(
+                  icon: Icons.devices_rounded,
+                  title: 'Link a device',
+                  subtitle: 'See where you\'re logged in',
+                  trailing: Icon(
+                    Icons.chevron_right_rounded,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  onTap: _openLinkedDevices,
+                ),
+              ],
+            ),
+            _sectionLabel('About'),
+            _group(
+              index: 4,
               children: [
                 // Live update-status row (v1.1.22, v1.1.25,
                 // v1.1.35, v1.4.4): the real Buraq app icon left,
@@ -1651,12 +1702,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                 ),
-                // Developer website (v1.6.8): replaces the
-                // v1.4.5 contact card — replaced v1.6.8. Tap opens
+                // Developer Contact (v1.6.8, renamed v1.7.3;
+                // the globe icon became the </> code icon):
+                // replaces the v1.4.5 contact card. Tap opens
                 // the site in the default browser.
                 _row(
-                  icon: Icons.public_rounded,
-                  title: 'Developer website',
+                  icon: Icons.code_rounded,
+                  title: 'Developer Contact',
                   subtitle: 'masudibnbelat.vercel.app',
                   trailing: Icon(
                     Icons.open_in_new_rounded,
@@ -1669,7 +1721,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             _sectionLabel('Account'),
             _group(
-              index: 4,
+              index: 5,
               children: [
                 _row(
                   icon: Icons.logout_rounded,
