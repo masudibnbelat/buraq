@@ -2669,7 +2669,7 @@ class _ChatListPageState extends State<ChatListPage>
         tooltip: 'New chat or group',
         shape: const CircleBorder(),
         // Dark blue bg (v1.4.10, same as the filter pills).
-        backgroundColor: AppColors.deepBlue,
+        backgroundColor: AppColors.ownBubble,
         foregroundColor: Colors.white,
         onPressed: _showNewSheet,
         // + icon (was the old pen/edit icon). Rotates 45° into an
@@ -3215,7 +3215,7 @@ class _ChatListPageState extends State<ChatListPage>
     final bg = hasRequests
         ? AppColors.requestAmber
         : selected
-        ? AppColors.deepBlue
+        ? AppColors.ownBubble
         : scheme.surfaceContainerHighest;
     return GestureDetector(
       onTap: () => _onFilterTap(f),

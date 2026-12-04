@@ -541,7 +541,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               strokeCap: StrokeCap.round,
               backgroundColor: scheme.surfaceContainerHighest,
               valueColor: const AlwaysStoppedAnimation<Color>(
-                AppColors.appBlue,
+                AppColors.ownBubble,
               ),
             ),
           ),

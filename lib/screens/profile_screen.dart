@@ -35,8 +35,9 @@ import 'chat_screen.dart';
 /// Username card (the @username is already under the name), Log out
 /// and the App card (both live in Settings).
 ///
-/// The server profile has no bio field, so About is hidden for
-/// visitors. Open it by tapping a chat header avatar.
+/// Bio removed in v1.6.8: it was local-only (the server profile
+/// has no bio field), so nobody else could ever see it. Open it by
+/// tapping a chat header avatar.
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key, this.username, this.fromChat = false});
   final String? username;
@@ -53,9 +54,7 @@ class ProfileScreen extends StatefulWidget {
 
 class _ProfileScreenState extends State<ProfileScreen> {
   static const _displayNameKey = 'display_name_v1';
-  static const _bioKey = 'profile_bio_v1';
   String _displayName = '';
-  String _bio = '';
   bool _loading = false;
 
   /// Visitor-only local rename (same prefs key as the chat 3-dot
@@ -153,13 +152,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _loadOwnProfile() async {
     final prefs = await SharedPreferences.getInstance();
     final savedName = prefs.getString(_displayNameKey);
-    final savedBio = prefs.getString(_bioKey);
     if (!mounted) return;
     setState(() {
       if (savedName != null && savedName.trim().isNotEmpty) {
         _displayName = savedName;
       }
-      if (savedBio != null) _bio = savedBio;
     });
     // Server is the source of truth for the name everyone else
     // sees — refresh the local cache from it, so a name changed on
@@ -305,72 +302,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
             : 'Saved on this phone only (server unreachable).',
       );
     }
-  }
-
-  /// Username change: server-enforced rule (4-32 chars, lowercase
-  /// letters/digits/dot/underscore, must start with a letter — same
-  /// as registration). The token stays valid (it carries the user
-  /// id); the stored identity and the live socket follow the new
-  /// name. Old invite links stop working.
-  Future<void> _editUsername() async {
-    final result = await _askEdit(
-      context,
-      title: 'Username',
-      initial: _username,
-      hint: 'lowercase, 4-32 characters',
-      maxLength: 32,
-    );
-    if (result == null || result.isEmpty || !mounted) return;
-    final name = result.trim().toLowerCase();
-    if (name.length < 4 || !RegExp(r'^[a-z][a-z0-9._]*$').hasMatch(name)) {
-      showInfoSnack(
-        context,
-        'Username must be 4-32 characters, start with a letter, '
-        'lowercase letters, digits, dot and underscore only.',
-      );
-      return;
-    }
-    final token = AuthService.instance.token;
-    if (token == null) return;
-    final old = _username;
-    try {
-      final saved = await ApiClient().setUsername(token, name);
-      await AuthService.instance.updateUsername(saved);
-      ChatService.instance.updateUsername(saved);
-      final prefs = await SharedPreferences.getInstance();
-      // Display name was just the old username — follow the new one.
-      final savedName = prefs.getString(_displayNameKey);
-      if (savedName == null || savedName == old) {
-        await prefs.setString(_displayNameKey, saved);
-      }
-      if (!mounted) return;
-      setState(() {
-        if (_displayName == old) _displayName = saved;
-      });
-      showInfoSnack(
-        context,
-        'Username changed to @$saved. Your old invite link no longer works.',
-      );
-    } on ApiException catch (e) {
-      if (mounted) showInfoSnack(context, e.message);
-    }
-  }
-
-  /// Bio is local-only: the server profile has no bio field.
-  Future<void> _editBio() async {
-    final result = await _askEdit(
-      context,
-      title: 'About',
-      initial: _bio,
-      hint: 'Write something about yourself',
-      maxLength: 140,
-      maxLines: 3,
-    );
-    if (result == null || !mounted) return;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_bioKey, result);
-    if (mounted) setState(() => _bio = result);
-    if (mounted) showInfoSnack(context, 'Bio updated.');
   }
 
   /// Rename this person on this phone only (visitor profiles).
@@ -888,18 +819,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                _shownName,
-                style: const TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 4),
+              // v1.6.9: username ONLY above the QR — the display
+              // name is gone (the header already shows it, and the
+              // QR is what carries the username).
               Text(
                 '@$_username',
                 style: TextStyle(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(context).colorScheme.onSurface,
                 ),
               ),
               const SizedBox(height: 16),
@@ -1077,33 +1005,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           style: Theme.of(context).textTheme.headlineSmall,
                           overflow: TextOverflow.ellipsis,
                         ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        '@$username',
-                        style: TextStyle(color: scheme.onSurfaceVariant),
-                      ),
-                      if (_isMine) ...[
-                        const SizedBox(width: 2),
-                        InkWell(
-                          onTap: _editUsername,
-                          borderRadius: BorderRadius.circular(12),
-                          child: Padding(
-                            padding: const EdgeInsets.all(4),
-                            child: Icon(
-                              Icons.edit_outlined,
-                              size: 14,
-                              color: scheme.onSurfaceVariant.withValues(
-                                alpha: 0.7,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
                   // Message / Audio / Video — visitor profiles only.
                   if (!_isMine) ...[
                     SizedBox(height: Responsive.heightOf(context) * 0.02),
@@ -1201,28 +1102,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     icon: const Icon(Icons.edit_outlined, size: 20),
                     tooltip: 'Edit name',
                     onPressed: _editName,
-                  ),
-                ],
-              ),
-              const SectionTitle('About'),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: _bio.isEmpty
-                        ? Text(
-                            'Add a bio',
-                            style: TextStyle(
-                              color: scheme.onSurfaceVariant,
-                              fontSize: 16,
-                            ),
-                          )
-                        : Text(_bio, style: const TextStyle(fontSize: 16)),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.edit_outlined, size: 20),
-                    tooltip: 'Edit bio',
-                    onPressed: _editBio,
                   ),
                 ],
               ),

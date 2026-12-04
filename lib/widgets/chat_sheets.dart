@@ -8,7 +8,6 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/models.dart';
 import '../services/chat_pins.dart';
 import '../services/local_db.dart';
-import '../theme/app_theme.dart';
 import '../utils/links.dart';
 import 'common.dart';
 import 'responsive.dart';
@@ -263,13 +262,13 @@ class _PinnedListState extends State<_PinnedList> {
                       width: 40,
                       height: 40,
                       decoration: BoxDecoration(
-                        color: AppColors.appBlue.withValues(alpha: 0.14),
+                        color: scheme.primary.withValues(alpha: 0.14),
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Icon(
                         Icons.push_pin_rounded,
                         size: 20,
-                        color: AppColors.appBlue,
+                        color: scheme.primary,
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -450,9 +449,9 @@ class _MediaFilesSheetState extends State<_MediaFilesSheet>
           controller: _tabController,
           isScrollable: true,
           tabAlignment: TabAlignment.start,
-          labelColor: AppColors.appBlue,
+          labelColor: scheme.primary,
           unselectedLabelColor: scheme.onSurfaceVariant,
-          indicatorColor: AppColors.appBlue,
+          indicatorColor: scheme.primary,
           tabs: [
             for (final t in _tabs) Tab(icon: Icon(t.$3, size: 20), text: t.$2),
           ],
@@ -618,13 +617,13 @@ class _MediaFilesSheetState extends State<_MediaFilesSheet>
           width: 48,
           height: 48,
           decoration: BoxDecoration(
-            color: AppColors.appBlue.withValues(alpha: 0.14),
+            color: scheme.primary.withValues(alpha: 0.14),
             borderRadius: BorderRadius.circular(10),
           ),
           child: Icon(
             Icons.description_rounded,
             size: 24,
-            color: AppColors.appBlue,
+            color: scheme.primary,
           ),
         ),
         title: Text(
@@ -650,20 +649,16 @@ class _MediaFilesSheetState extends State<_MediaFilesSheet>
               width: 48,
               height: 48,
               decoration: BoxDecoration(
-                color: AppColors.appBlue.withValues(alpha: 0.14),
+                color: scheme.primary.withValues(alpha: 0.14),
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: Icon(
-                Icons.link_rounded,
-                size: 24,
-                color: AppColors.appBlue,
-              ),
+              child: Icon(Icons.link_rounded, size: 24, color: scheme.primary),
             ),
             title: Text(
               url,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: AppColors.appBlue),
+              style: TextStyle(color: scheme.primary),
             ),
             subtitle: Text(
               m.text,

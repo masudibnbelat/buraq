@@ -98,7 +98,7 @@ class _UserAvatarState extends State<UserAvatar> {
               ? widget.color
               : Theme.of(context).brightness == Brightness.dark
               ? AppColors.avatarNoDpDark
-              : AppColors.appBlue,
+              : AppColors.ownBubble,
           backgroundImage: showFile
               ? FileImage(widget.imageFile!)
               : showImage

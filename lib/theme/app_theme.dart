@@ -37,16 +37,18 @@ class ThemeSettings {
 /// [appBlue]) — they are separate names so they can diverge later.
 class AppColors {
   // -- Brand ---------------------------------------------------------
-  /// App blue — light-theme primary, incoming link colour, story ring
-  /// start, update progress ring, no-DP avatar (light).
+  /// App blue — kept for the few places the deep blue cannot go
+  /// (v1.6.9: no longer the light primary — [ownBubble] is).
   static const Color appBlue = Color(0xFF0073E7);
 
   /// App blue lifted for dark surfaces (dark-theme primary, splash
   /// spinner).
   static const Color appBlueDark = Color(0xFF6191F3);
 
-  /// Seen-tick blue — the checks inside the filled tick discs.
-  static const Color tickBlue = Color(0xFF0073E7);
+  /// Seen-tick blue — the checks inside the filled tick discs
+  /// (v1.6.9: the same deep blue as [ownBubble]; on the white
+  /// discs it reads 7.3:1, as readable as the old #0073E7).
+  static const Color tickBlue = Color(0xFF2D36EF);
 
   /// Sent / delivered tick grey — white at 55% opacity.
   static const Color tickSentGrey = Color(0x8CFFFFFF);
@@ -60,8 +62,9 @@ class AppColors {
   /// gone for the own bubble.
   static const Color ownBubble = Color(0xFF2D36EF);
 
-  /// Dark blue (the pre-1.4.5 primary) — New-chat FAB + selected
-  /// inbox filter pill.
+  /// Dark blue (the pre-1.4.5 primary) — kept for reference only
+  /// (v1.6.9: the FAB + filter pills now use [ownBubble] instead,
+  /// so there is one deep blue in the UI).
   static const Color deepBlue = Color(0xFF1D4ED8);
 
   /// Amber filter pill when a filter has pending requests.
@@ -266,18 +269,20 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
     final seed = seedOverride ?? value.seed;
     // SIGNAL LIGHT — exact, no fromSeed tinting (fromSeed made every
     // surface blue-grey). Page #FFFFFF, search/cards #F6F6F6,
-    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #0073E7
-    // (v1.4.5: was #1D4ED8).
+    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #2D36EF
+    // (v1.6.9: the ONE deep blue — AppColors.ownBubble — is the
+    // light-theme primary now, so every scheme.primary accent in
+    // light mode is the same deep blue as the own bubbles).
     final scheme = ColorScheme.light(
-      primary: AppColors.appBlue,
+      primary: AppColors.ownBubble,
       onPrimary: Colors.white,
       primaryContainer: AppColors.primaryContainerLight,
       onPrimaryContainer: AppColors.onPrimaryContainerLight,
-      secondary: AppColors.appBlue,
+      secondary: AppColors.ownBubble,
       onSecondary: Colors.white,
       secondaryContainer: AppColors.surfaceLightHigh,
       onSecondaryContainer: AppColors.textDark,
-      tertiary: AppColors.appBlue,
+      tertiary: AppColors.ownBubble,
       tertiaryContainer: AppColors.primaryContainerLight,
       onTertiaryContainer: AppColors.onPrimaryContainerLight,
       error: AppColors.errorLight,
@@ -383,7 +388,7 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
         centerTitle: false,
       ),
       // Signal blue FAB with a white + in both themes (dark uses the
-      // lifted #6191F3 from the scheme, light #0073E7).
+      // lifted #6191F3 from the scheme, light the deep blue #2D36EF).
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: scheme.primary,
         foregroundColor: Colors.white,

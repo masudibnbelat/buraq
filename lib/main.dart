@@ -618,7 +618,7 @@ class _LoadingApp extends StatelessWidget {
               ),
               const SizedBox(height: 28),
               CircularProgressIndicator(
-                color: isDark ? AppColors.appBlueDark : AppColors.appBlue,
+                color: isDark ? AppColors.appBlueDark : AppColors.ownBubble,
               ),
             ],
           ),

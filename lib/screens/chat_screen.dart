@@ -4529,8 +4529,8 @@ class _ChatScreenState extends State<ChatScreen>
     // is also wrapped in a scale-down FittedBox below, so no
     // label can ever truncate again.
     final pillPadding = EdgeInsets.symmetric(
-      horizontal: Responsive.wPct(context, 0.01),
-      vertical: Responsive.hPct(context, 0.018),
+      horizontal: Responsive.wPct(context, 0.015),
+      vertical: Responsive.hPct(context, 0.02),
     );
     final pillShape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(20),
@@ -4543,7 +4543,7 @@ class _ChatScreenState extends State<ChatScreen>
       padding: pillPadding,
       shape: pillShape,
       // v1.6.7: no minimum width (see below).
-      minimumSize: const Size(0, 40),
+      minimumSize: const Size(0, 44),
     );
     // Green for Edit only: green bg, white icon + label.
     final editStyle = FilledButton.styleFrom(
@@ -4553,17 +4553,26 @@ class _ChatScreenState extends State<ChatScreen>
       shape: pillShape,
       // v1.6.7: no minimum width — each button sizes to its own
       // label (see the Row below), it must never be stretched.
-      minimumSize: const Size(0, 40),
+      minimumSize: const Size(0, 44),
     );
-    // Theme style for Pin / Copy (v1.6.7): the theme's raised
-    // surface + onSurface text — readable in light and dark,
-    // never green/red/colourful, never blending into the bg.
+    // Theme style for Pin / Copy (v1.6.7, contrast fixed v1.6.9):
+    // the theme's HIGHEST surface + onSurface text — v1.6.7 used
+    // surfaceContainerHigh, which on the dark chat background
+    // (#1B1B1B page, #333333 pill) nearly blended into the bar
+    // behind it (the user's "agula ki korcen?" screenshot).
+    // Highest surface (#3B3B3B dark / #E3E3E3 light) plus a real
+    // outline border lifts the pill clearly off the background
+    // in both themes — still theme-coloured, never green/red.
+    // Pills are also a touch taller (44) so they stop looking
+    // cramped and small.
     final themeStyle = FilledButton.styleFrom(
-      backgroundColor: scheme.surfaceContainerHigh,
+      backgroundColor: scheme.surfaceContainerHighest,
       foregroundColor: scheme.onSurface,
       padding: pillPadding,
-      shape: pillShape,
-      minimumSize: const Size(0, 40),
+      shape: pillShape.copyWith(
+        side: BorderSide(color: scheme.outline, width: 1),
+      ),
+      minimumSize: const Size(0, 44),
     );
     return SafeArea(
       child: TweenAnimationBuilder<double>(
@@ -5838,7 +5847,9 @@ class _ChatScreenState extends State<ChatScreen>
                                         // would be invisible).
                                         m.isMine
                                             ? Colors.white
-                                            : AppColors.appBlue,
+                                            : Theme.of(
+                                                context,
+                                              ).colorScheme.primary,
                                       ),
                                     ),
                                   ),

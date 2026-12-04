@@ -1135,7 +1135,7 @@ class _StoryRowState extends State<StoryRow> {
           decoration: const BoxDecoration(
             shape: BoxShape.circle,
             gradient: LinearGradient(
-              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
+              colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1190,7 +1190,7 @@ class _StoryRowState extends State<StoryRow> {
           decoration: const BoxDecoration(
             shape: BoxShape.circle,
             gradient: LinearGradient(
-              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
+              colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1764,7 +1764,7 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
         return Container(
           decoration: const BoxDecoration(
             gradient: LinearGradient(
-              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
+              colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -1812,7 +1812,7 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
         return Container(
           decoration: const BoxDecoration(
             gradient: LinearGradient(
-              colors: [AppColors.appBlue, AppColors.storyGradientTeal],
+              colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
@@ -2005,7 +2005,7 @@ class _StoryViewerState extends State<_StoryViewer> {
             height: double.infinity,
             decoration: const BoxDecoration(
               gradient: LinearGradient(
-                colors: [AppColors.appBlue, AppColors.storyGradientTeal],
+                colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
               ),
@@ -2264,7 +2264,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                 height: double.infinity,
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
-                    colors: [AppColors.appBlue, AppColors.storyGradientTeal],
+                    colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                   ),

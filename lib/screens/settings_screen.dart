@@ -23,12 +23,16 @@ import 'invite_sheet.dart';
 import 'media_gallery_panel.dart';
 import 'update_screen.dart';
 
-/// Settings, redesigned: big profile header on top (photo, name,
-/// username), then the necessary settings only, each in a card.
-/// No descriptions under the rows — titles only. All sizes are %
-/// of the screen so the layout never breaks. The QR code button
-/// lives in the top corner; the theme is a "Dark mode" card below
-/// the profile header (v1.1.23).
+/// Settings, redesigned (v1.6.8): a centred profile header on
+/// top — big round photo, display name, @username stacked
+/// vertically on the page background (no cramped card around
+/// them) — then the remaining rows grouped into clean rounded
+/// cards: Appearance, Chat, About, Account. No descriptions
+/// under the rows except short subtitles where they help. All
+/// sizes are % of the screen so the layout never breaks. The QR
+/// code button lives in the top corner; the theme is a "Dark
+/// mode" row in the Appearance group. Developer contact is a
+/// website link, not an email (v1.6.8).
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     super.key,
@@ -64,12 +68,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _displayName = '';
   bool _hasAvatar = false;
   bool _uploadingAvatar = false;
-
-  /// About / bio — local-only, SAME storage as the Profile screen
-  /// (v1.1.23): prefs key 'profile_bio_v1'. The server profile has
-  /// no bio field, so there is no API call for this.
-  static const _bioKey = 'profile_bio_v1';
-  String _bio = '';
 
   String get _me => AuthService.instance.username ?? '';
 
@@ -128,16 +126,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
-  /// Developer contact (v1.4.5): opens the mail app addressed to
-  /// the developer; falls back to a snackbar when no mail app can
-  /// handle it.
-  Future<void> _contactDeveloper() async {
-    final uri = Uri(scheme: 'mailto', path: 'masudibnbelat@gmail.com');
-    if (!await launchUrl(uri)) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not open the mail app')),
-      );
+  /// Developer website (v1.6.8, replaces the v1.4.5 contact
+  /// card — no email address anywhere on this screen any more): opens
+  /// the developer's site in the phone's DEFAULT browser
+  /// (externalApplication, never an in-app webview — same
+  /// pattern as link taps in chat_screen.dart). Nothing is
+  /// fetched or previewed; the tap just hands the URL to the
+  /// OS. A failed open shows a snackbar, never a crash and
+  /// never silent nothing.
+  static final _developerWebsite = Uri.parse(
+    'https://masudibnbelat.vercel.app',
+  );
+
+  Future<void> _openDeveloperWebsite() async {
+    try {
+      if (!await launchUrl(
+        _developerWebsite,
+        mode: LaunchMode.externalApplication,
+      )) {
+        if (mounted) showInfoSnack(context, 'Could not open the website.');
+      }
+    } catch (_) {
+      if (mounted) showInfoSnack(context, 'Could not open the website.');
     }
   }
 
@@ -160,8 +170,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (local != null && local.isNotEmpty && mounted) {
       setState(() => _displayName = local);
     }
-    final savedBio = prefs.getString(_bioKey);
-    if (savedBio != null && mounted) setState(() => _bio = savedBio);
     try {
       final profile = await ApiClient().getProfile(_me);
       if (!mounted) return;
@@ -1021,25 +1029,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ctrl.dispose();
   }
 
-  /// Bio is local-only: the server profile has no bio field.
-  /// Same dialog + same prefs key as the Profile screen's
-  /// _editBio — do not invent a new About field or API.
-  Future<void> _editBio() async {
-    final result = await _askEdit(
-      context,
-      title: 'About',
-      initial: _bio,
-      hint: 'Write something about yourself',
-      maxLength: 140,
-      maxLines: 3,
-    );
-    if (result == null || !mounted) return;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_bioKey, result);
-    if (mounted) setState(() => _bio = result);
-    if (mounted) showInfoSnack(context, 'Bio updated.');
-  }
-
   /// Edit field (v1.6.1, border fixed v1.6.2): theme-aware grey
   /// filled pill, same as the Forward / Edit-message sheets —
   /// light #F6F6F6, dark #2B2B2B, radius 20. Shared by About,
@@ -1078,90 +1067,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
         fontSize: math.min(Responsive.wPct(context, 0.033), 13.0),
       ),
     );
-  }
-
-  Future<String?> _askEdit(
-    BuildContext context, {
-    required String title,
-    required String initial,
-    required String hint,
-    int maxLength = 32,
-    int maxLines = 1,
-  }) async {
-    final ctrl = TextEditingController(text: initial);
-    // v1.6.1: bottom sheet instead of the bare AlertDialog —
-    // same shell as Display name. Counter (0/140 for About)
-    // comes from maxLength, as before.
-    final result = await showModalBottomSheet<String?>(
-      context: context,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-      ),
-      builder: (ctx) => _EditSheetShell(
-        title: title,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: ctrl,
-              autofocus: true,
-              maxLength: maxLength,
-              maxLines: maxLines,
-              minLines: maxLines > 1 ? maxLines : null,
-              style: TextStyle(
-                fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
-              ),
-              decoration: _editDecoration(ctx, hint),
-            ),
-            SizedBox(height: Responsive.hPct(ctx, 0.02)),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  style: TextButton.styleFrom(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: Responsive.wPct(ctx, 0.04),
-                      vertical: Responsive.hPct(ctx, 0.014),
-                    ),
-                  ),
-                  child: Text(
-                    'Cancel',
-                    style: TextStyle(
-                      fontSize: math.min(Responsive.wPct(ctx, 0.042), 16.0),
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                SizedBox(width: Responsive.wPct(ctx, 0.02)),
-                FilledButton(
-                  onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-                  style: FilledButton.styleFrom(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: Responsive.wPct(ctx, 0.06),
-                      vertical: Responsive.hPct(ctx, 0.016),
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                  ),
-                  child: Text(
-                    'Save',
-                    style: TextStyle(
-                      fontSize: math.min(Responsive.wPct(ctx, 0.042), 16.0),
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-    ctrl.dispose();
-    return result;
   }
 
   /// App-lock delay: how long after leaving the app before it locks.
@@ -1246,23 +1151,115 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// One modern settings row: big tinted icon + title + trailing
-  /// control. Titles only, no subtitles. Taller than before, with a
-  /// staggered fade-and-slide entrance (see _Entrance).
+  /// One settings row (v1.6.8): a soft tinted rounded-square
+  /// icon tile + title (+ short subtitle when given) + trailing
+  /// control. Rows are NOT cards themselves any more — they live
+  /// inside a [_group] card, separated by hairline dividers, so
+  /// the page reads as grouped sections instead of a stack of
+  /// identical boxes. The icon tile is the same primary tint for
+  /// every row (theme-aware via the ColorScheme); [danger] gives
+  /// the Log out row an error-tinted tile + error title instead
+  /// of a random red. Sizes are % of the screen, capped.
   Widget _row({
     required IconData icon,
     required String title,
-    required int index,
+    String? subtitle,
     Widget? trailing,
     VoidCallback? onTap,
-    Color? titleColor,
+    bool danger = false,
   }) {
     final scheme = Theme.of(context).colorScheme;
-    final pad = Responsive.horizontalPadding(context);
     final iconSize = Responsive.wPct(
       context,
       0.13,
     ).clamp(48.0, 56.0).toDouble();
+    final titleSize = math.min(Responsive.wPct(context, 0.045), 17.0);
+    final subtitleSize = math.min(Responsive.wPct(context, 0.036), 14.0);
+    final tileColor = danger ? scheme.errorContainer : scheme.primaryContainer;
+    final tileIconColor = danger
+        ? scheme.onErrorContainer
+        : scheme.onPrimaryContainer;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: Responsive.wPct(context, 0.04),
+          vertical: Responsive.hPct(context, 0.018),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: iconSize,
+              height: iconSize,
+              decoration: BoxDecoration(
+                color: tileColor,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Icon(icon, size: iconSize * 0.52, color: tileIconColor),
+            ),
+            SizedBox(width: Responsive.wPct(context, 0.035)),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: titleSize,
+                      fontWeight: FontWeight.w600,
+                      color: danger ? scheme.error : scheme.onSurface,
+                    ),
+                  ),
+                  if (subtitle != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: subtitleSize,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (trailing != null) ...[
+              SizedBox(width: Responsive.wPct(context, 0.02)),
+              trailing,
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// One grouped card (v1.6.8): the rows of a section in a
+  /// single rounded card, separated by hairline dividers that
+  /// start after the icon tile (not edge to edge). The whole
+  /// group shares one staggered entrance.
+  Widget _group({required int index, required List<Widget> children}) {
+    final scheme = Theme.of(context).colorScheme;
+    final pad = Responsive.horizontalPadding(context);
+    final dividerIndent =
+        Responsive.wPct(context, 0.04) +
+        Responsive.wPct(context, 0.13).clamp(48.0, 56.0).toDouble() +
+        Responsive.wPct(context, 0.035);
+    final rows = <Widget>[];
+    for (var i = 0; i < children.length; i++) {
+      rows.add(children[i]);
+      if (i < children.length - 1) {
+        rows.add(
+          Divider(
+            height: 1,
+            thickness: 1,
+            indent: dividerIndent,
+            endIndent: Responsive.wPct(context, 0.04),
+            color: scheme.outlineVariant.withValues(alpha: 0.5),
+          ),
+        );
+      }
+    }
     return _Entrance(
       index: index,
       child: Card(
@@ -1272,45 +1269,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           pad,
           Responsive.hPct(context, 0.012),
         ),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(18),
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: Responsive.wPct(context, 0.04),
-              vertical: Responsive.hPct(context, 0.02),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: iconSize,
-                  height: iconSize,
-                  decoration: BoxDecoration(
-                    color: scheme.primaryContainer,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: Icon(
-                    icon,
-                    size: iconSize * 0.52,
-                    color: scheme.onPrimaryContainer,
-                  ),
-                ),
-                SizedBox(width: Responsive.wPct(context, 0.035)),
-                Expanded(
-                  child: Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: titleColor ?? scheme.onSurface,
-                    ),
-                  ),
-                ),
-                if (trailing != null) trailing,
-              ],
-            ),
-          ),
-        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(mainAxisSize: MainAxisSize.min, children: rows),
       ),
     );
   }
@@ -1318,7 +1278,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget _sectionLabel(String text) => Padding(
     padding: EdgeInsets.fromLTRB(
       Responsive.wPct(context, 0.05),
-      Responsive.hPct(context, 0.025),
+      Responsive.hPct(context, 0.028),
       Responsive.wPct(context, 0.05),
       Responsive.hPct(context, 0.008),
     ),
@@ -1328,7 +1288,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         fontSize: 12,
         fontWeight: FontWeight.bold,
         letterSpacing: 1.2,
-        color: Theme.of(context).colorScheme.primary,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
       ),
     ),
   );
@@ -1338,8 +1298,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final scheme = Theme.of(context).colorScheme;
     final avatarRadius = Responsive.wPct(
       context,
-      0.13,
-    ).clamp(48.0, 64.0).toDouble();
+      0.27,
+    ).clamp(84.0, 112.0).toDouble();
     final avatarUrl = _hasAvatar ? ApiClient().avatarUrl(_me) : null;
     return Scaffold(
       appBar: AppBar(
@@ -1361,306 +1321,241 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: ListView(
           controller: _scroll,
           children: [
-            // Big profile header: photo (tap to view full screen,
-            // with Save / Delete there; the camera badge still
-            // changes it), name + pen, username. The photo and name
-            // live on the server — every
-            // Profile header, WhatsApp/Telegram-style (v1.1.22):
-            // LARGE avatar left, display name (bold) + @username
-            // middle. Tapping the avatar opens the full-screen
-            // viewer (v1.1.24); the camera badge keeps the existing
-            // change flow — the two are separate hit targets. The
-            // pen still edits the display name — inline, right here
-            // in Settings. The
-            // header does NOT navigate anywhere any more (v1.1.23):
-            // ProfileScreen is reached from chat header avatars.
-            // The QR button used to live here; it is in the top
-            // corner now. No phone-number line: Buraq accounts have
-            // no number.
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                Responsive.horizontalPadding(context),
-                Responsive.hPct(context, 0.015),
-                Responsive.horizontalPadding(context),
-                Responsive.hPct(context, 0.01),
-              ),
-              child: Card(
-                clipBehavior: Clip.antiAlias,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: Responsive.wPct(context, 0.04),
-                    vertical: Responsive.hPct(context, 0.016),
-                  ),
-                  child: Row(
-                    children: [
-                      Stack(
-                        alignment: Alignment.bottomRight,
-                        children: [
-                          GestureDetector(
-                            onTap: _uploadingAvatar ? null : _openAvatarViewer,
-                            child: _uploadingAvatar
-                                ? CircleAvatar(
-                                    radius: avatarRadius,
-                                    child: const CircularProgressIndicator(),
-                                  )
-                                : UserAvatar(
-                                    name: _displayName.isEmpty
-                                        ? _me
-                                        : _displayName,
-                                    color: scheme.primary,
-                                    radius: avatarRadius,
-                                    imageUrl: avatarUrl,
-                                  ),
-                          ),
-                          // Camera badge — its OWN hit target
-                          // (v1.1.24): tapping it still changes the
-                          // photo (_changeAvatar). It sits on top of
-                          // the avatar in the Stack, so its tap wins
-                          // the gesture arena and the viewer tap
-                          // below never fires with it.
-                          GestureDetector(
-                            onTap: _uploadingAvatar ? null : _changeAvatar,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: scheme.primary,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: scheme.surface,
-                                  width: 2,
-                                ),
-                              ),
-                              padding: const EdgeInsets.all(5),
-                              child: Icon(
-                                Icons.camera_alt_rounded,
-                                size: 14,
-                                color: scheme.onPrimary,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      SizedBox(width: Responsive.wPct(context, 0.035)),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Row(
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    _displayName.isEmpty ? _me : _displayName,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .titleLarge
-                                        ?.copyWith(fontWeight: FontWeight.bold),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                IconButton(
-                                  icon: const Icon(
-                                    Icons.edit_rounded,
-                                    size: 18,
-                                  ),
-                                  tooltip: 'Change display name',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 36,
-                                    minHeight: 36,
-                                  ),
-                                  onPressed: _editDisplayName,
-                                ),
-                              ],
-                            ),
-                            Row(
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    '@$_me',
-                                    style: TextStyle(
-                                      color: scheme.onSurfaceVariant,
-                                      fontSize: 13,
-                                    ),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                // Username pen (v1.4.22): opens the
-                                // change-username sheet with live
-                                // availability. The display-name pen
-                                // above edits the name, this one
-                                // edits @username itself.
-                                IconButton(
-                                  icon: const Icon(
-                                    Icons.edit_outlined,
-                                    size: 16,
-                                  ),
-                                  tooltip: 'Change username',
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 32,
-                                    minHeight: 32,
-                                  ),
-                                  onPressed: _editUsername,
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            // About (bio) row (v1.1.23): shows the bio — or
-            // 'Add a bio' when empty — with a pen. Tapping edits
-            // it right here in Settings (same dialog + storage as
-            // the Profile screen).
+            // Centred profile header (v1.6.8): big round photo
+            // on top centre, display name under it, @username
+            // under that — on the page background, no cramped
+            // card box around them. No bio: removed in v1.6.8,
+            // it was local-only and nobody else could ever see
+            // it. Tapping the photo opens the full-screen viewer
+            // (v1.1.24); the camera badge keeps the existing
+            // change flow — the two are separate hit targets.
+            // The pens edit the display name / @username inline.
+            // No phone-number line: Buraq accounts have no number.
             _Entrance(
               index: 0,
-              child: Card(
-                margin: EdgeInsets.fromLTRB(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
                   Responsive.horizontalPadding(context),
-                  0,
+                  Responsive.hPct(context, 0.03),
                   Responsive.horizontalPadding(context),
-                  Responsive.hPct(context, 0.012),
+                  Responsive.hPct(context, 0.02),
                 ),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  onTap: _editBio,
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: Responsive.wPct(context, 0.04),
-                      vertical: Responsive.hPct(context, 0.016),
-                    ),
-                    child: Row(
+                child: Column(
+                  children: [
+                    Stack(
+                      alignment: Alignment.bottomRight,
                       children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                'About',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: scheme.onSurfaceVariant,
+                        GestureDetector(
+                          onTap: _uploadingAvatar ? null : _openAvatarViewer,
+                          child: _uploadingAvatar
+                              ? CircleAvatar(
+                                  radius: avatarRadius,
+                                  child: const CircularProgressIndicator(),
+                                )
+                              : UserAvatar(
+                                  name: _displayName.isEmpty
+                                      ? _me
+                                      : _displayName,
+                                  color: scheme.primary,
+                                  radius: avatarRadius,
+                                  imageUrl: avatarUrl,
                                 ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                _bio.isEmpty ? 'Add a bio' : _bio,
-                                style: TextStyle(
-                                  fontSize: 15,
-                                  color: _bio.isEmpty
-                                      ? scheme.onSurfaceVariant
-                                      : scheme.onSurface,
-                                ),
-                              ),
-                            ],
-                          ),
                         ),
-                        Icon(
-                          Icons.edit_outlined,
-                          size: 18,
-                          color: scheme.onSurfaceVariant,
+                        // Camera badge — its OWN hit target
+                        // (v1.1.24): tapping it still changes the
+                        // photo (_changeAvatar). It sits on top of
+                        // the avatar in the Stack, so its tap wins
+                        // the gesture arena and the viewer tap
+                        // below never fires with it.
+                        GestureDetector(
+                          onTap: _uploadingAvatar ? null : _changeAvatar,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: scheme.primary,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: scheme.surface,
+                                width: 3,
+                              ),
+                            ),
+                            padding: const EdgeInsets.all(8),
+                            child: Icon(
+                              Icons.camera_alt_rounded,
+                              size: 20,
+                              color: scheme.onPrimary,
+                            ),
+                          ),
                         ),
                       ],
                     ),
-                  ),
+                    SizedBox(height: Responsive.hPct(context, 0.018)),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            _displayName.isEmpty ? _me : _displayName,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: math.min(
+                                Responsive.wPct(context, 0.06),
+                                22.0,
+                              ),
+                              fontWeight: FontWeight.bold,
+                              color: scheme.onSurface,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.edit_rounded, size: 18),
+                          tooltip: 'Change display name',
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
+                          onPressed: _editDisplayName,
+                        ),
+                      ],
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            '@$_me',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: math.min(
+                                Responsive.wPct(context, 0.042),
+                                16.0,
+                              ),
+                              color: scheme.onSurfaceVariant,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        // Username pen (v1.4.22): opens the
+                        // change-username sheet with live
+                        // availability. The display-name pen
+                        // above edits the name, this one edits
+                        // @username itself.
+                        IconButton(
+                          icon: const Icon(Icons.edit_outlined, size: 16),
+                          tooltip: 'Change username',
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 32,
+                            minHeight: 32,
+                          ),
+                          onPressed: _editUsername,
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ),
-            // Dark mode card (v1.1.23): the theme toggle moved out
-            // of the top corner into a card, first in the list.
-            // Same code path as the old AppBar button —
-            // themeController.setMode — the Switch (and tapping the
-            // row) just flips it.
-            _row(
+            _sectionLabel('Appearance'),
+            _group(
               index: 1,
-              icon: Icons.dark_mode_rounded,
-              title: 'Dark mode',
-              trailing: ValueListenableBuilder<ThemeSettings>(
-                valueListenable: widget.themeController,
-                builder: (context, settings, _) {
-                  final isDark =
-                      Theme.of(context).brightness == Brightness.dark;
-                  return Switch(
-                    value: isDark,
-                    onChanged: (v) => widget.themeController.setMode(
-                      v ? AppThemeMode.dark : AppThemeMode.light,
-                    ),
-                  );
-                },
-              ),
-              onTap: () {
-                final isDark = Theme.of(context).brightness == Brightness.dark;
-                widget.themeController.setMode(
-                  isDark ? AppThemeMode.light : AppThemeMode.dark,
-                );
-              },
-            ),
-            _sectionLabel('Account'),
-            _row(
-              index: 2,
-              icon: Icons.logout_rounded,
-              title: 'Log out',
-              titleColor: scheme.error,
-              onTap: _confirmLogout,
+              children: [
+                // Dark mode (v1.1.23): the theme toggle as a row
+                // in the Appearance group. Same code path as the
+                // old AppBar button — themeController.setMode —
+                // the Switch (and tapping the row) just flips it.
+                _row(
+                  icon: Icons.dark_mode_rounded,
+                  title: 'Dark mode',
+                  subtitle: 'Light or dark theme',
+                  trailing: ValueListenableBuilder<ThemeSettings>(
+                    valueListenable: widget.themeController,
+                    builder: (context, settings, _) {
+                      final isDark =
+                          Theme.of(context).brightness == Brightness.dark;
+                      return Switch(
+                        value: isDark,
+                        onChanged: (v) => widget.themeController.setMode(
+                          v ? AppThemeMode.dark : AppThemeMode.light,
+                        ),
+                      );
+                    },
+                  ),
+                  onTap: () {
+                    final isDark =
+                        Theme.of(context).brightness == Brightness.dark;
+                    widget.themeController.setMode(
+                      isDark ? AppThemeMode.light : AppThemeMode.dark,
+                    );
+                  },
+                ),
+              ],
             ),
             _sectionLabel('Chat'),
-            _row(
-              index: 3,
-              icon: Icons.lock_rounded,
-              title: 'App lock',
-              trailing: Switch(value: _appLock, onChanged: _onAppLockToggle),
-            ),
-            if (_appLock)
-              _row(
-                index: 5,
-                icon: Icons.timer_rounded,
-                title: 'Lock after',
-                trailing: Text(
-                  AppLockService.delayLabel(
-                    AppLockService.instance.lockDelaySeconds,
+            _group(
+              index: 2,
+              children: [
+                _row(
+                  icon: Icons.lock_rounded,
+                  title: 'App lock',
+                  subtitle: 'Lock Buraq with a password',
+                  trailing: Switch(
+                    value: _appLock,
+                    onChanged: _onAppLockToggle,
                   ),
                 ),
-                onTap: _pickLockDelay,
-              ),
-            if (_appLock)
-              _row(
-                index: 6,
-                icon: Icons.password_rounded,
-                title: 'Change app-lock password',
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: _changeAppLockPassword,
-              ),
+                if (_appLock)
+                  _row(
+                    icon: Icons.timer_rounded,
+                    title: 'Lock after',
+                    trailing: Text(
+                      AppLockService.delayLabel(
+                        AppLockService.instance.lockDelaySeconds,
+                      ),
+                      style: TextStyle(
+                        fontSize: math.min(
+                          Responsive.wPct(context, 0.038),
+                          14.0,
+                        ),
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    onTap: _pickLockDelay,
+                  ),
+                if (_appLock)
+                  _row(
+                    icon: Icons.password_rounded,
+                    title: 'Change app-lock password',
+                    trailing: Icon(
+                      Icons.chevron_right_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    onTap: _changeAppLockPassword,
+                  ),
+              ],
+            ),
             _sectionLabel('About'),
-            // Live update-status card (v1.1.22, v1.1.25, v1.1.35,
-            // v1.4.4): the real Buraq app icon left, the app name
-            // in the middle, live status on the right — "Checking
-            // update…" + spinner only while a check is running,
-            // GREEN tick + "Latest version vX" when up to date,
-            // RED new version when an update exists, chevron when
-            // unknown. Checks automatically when Settings opens;
-            // tapping re-checks and opens the update dialog ONLY
-            // when an update is available — never when up to date.
-            _Entrance(
-              index: 7,
-              child: Card(
-                margin: EdgeInsets.fromLTRB(
-                  Responsive.horizontalPadding(context),
-                  0,
-                  Responsive.horizontalPadding(context),
-                  Responsive.hPct(context, 0.012),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
+            _group(
+              index: 3,
+              children: [
+                // Live update-status row (v1.1.22, v1.1.25,
+                // v1.1.35, v1.4.4): the real Buraq app icon left,
+                // the app name + version in the middle, live
+                // status on the right — "Checking update…" +
+                // spinner only while a check is running, GREEN
+                // tick + "Latest version" when up to date, app
+                // blue "Update available" when an update exists,
+                // chevron when unknown. Checks automatically
+                // when Settings opens; tapping re-checks and
+                // opens the update dialog ONLY when an update is
+                // available — never when up to date.
+                InkWell(
                   onTap: _openUpdateSheet,
                   child: Padding(
                     padding: EdgeInsets.symmetric(
                       horizontal: Responsive.wPct(context, 0.04),
-                      vertical: Responsive.hPct(context, 0.016),
+                      vertical: Responsive.hPct(context, 0.018),
                     ),
                     child: Row(
                       children: [
@@ -1763,28 +1658,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                 ),
-              ),
+                // Developer website (v1.6.8): replaces the
+                // v1.4.5 contact card — replaced v1.6.8. Tap opens
+                // the site in the default browser.
+                _row(
+                  icon: Icons.public_rounded,
+                  title: 'Developer website',
+                  subtitle: 'masudibnbelat.vercel.app',
+                  trailing: Icon(
+                    Icons.open_in_new_rounded,
+                    size: 20,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  onTap: _openDeveloperWebsite,
+                ),
+              ],
             ),
-            // Developer contact (v1.4.5): email only — tap opens
-            // the mail app to masudibnbelat@gmail.com.
-            _Entrance(
-              index: 8,
-              child: Card(
-                margin: EdgeInsets.fromLTRB(
-                  Responsive.horizontalPadding(context),
-                  0,
-                  Responsive.horizontalPadding(context),
-                  Responsive.hPct(context, 0.012),
+            _sectionLabel('Account'),
+            _group(
+              index: 4,
+              children: [
+                _row(
+                  icon: Icons.logout_rounded,
+                  title: 'Log out',
+                  subtitle: 'Sign out of Buraq on this phone',
+                  danger: true,
+                  onTap: _confirmLogout,
                 ),
-                clipBehavior: Clip.antiAlias,
-                child: ListTile(
-                  leading: const Icon(Icons.mail_rounded),
-                  title: const Text('Contact developer'),
-                  subtitle: const Text('masudibnbelat@gmail.com'),
-                  trailing: const Icon(Icons.open_in_new_rounded, size: 20),
-                  onTap: _contactDeveloper,
-                ),
-              ),
+              ],
             ),
             SizedBox(height: Responsive.hPct(context, 0.03)),
           ],
