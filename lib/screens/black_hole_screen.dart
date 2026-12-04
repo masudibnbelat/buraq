@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/black_hole_service.dart';
+import '../services/recovery_words.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
@@ -22,11 +23,12 @@ import 'app_lock_screen.dart';
 /// separate from the app lock (different service, different
 /// store — see [BlackHoleService]). Its settings live ONLY on
 /// this page (Change PIN, behind the settings icon) — nowhere
-/// else in the app. Forgot PIN (v1.8.7): the gate offers it in
-/// unlock mode — the account's 12-word recovery phrase,
-/// verified on the server by a verify-only endpoint, then a
-/// new PIN. Never the password-recovery endpoint: that one
-/// queues a new account password.
+/// else in the app. Forgot PIN (v1.8.7, words since v1.8.8):
+/// the gate offers it in unlock mode — the account's recovery
+/// words (1-3, set at registration or in Settings), verified
+/// on the server by a verify-only endpoint, then a new PIN.
+/// Never the password-recovery endpoint: that one queues a new
+/// account password.
 ///
 /// DESIGN (v1.8.1): the PIN gate is the app-lock screen itself
 /// ([AppLockScreen] with the Black Hole backend — same aurora
@@ -55,8 +57,8 @@ class BlackHoleScreen extends StatefulWidget {
   final List<ChatItem> hiddenChats;
 
   /// The logged-in username (Home's `_owner`) — Forgot PIN
-  /// verifies the 12-word recovery phrase against this account
-  /// on the server; the vault never sees the phrase otherwise.
+  /// verifies the recovery words against this account on the
+  /// server; the vault never sees the words otherwise.
   final String username;
 
   /// Open a chat (Home's `_openChat` — pushes ChatScreen).
@@ -185,10 +187,11 @@ class _BlackHoleScreenState extends State<BlackHoleScreen> {
         });
       },
       onCancel: widget.onClose,
-      // Forgot PIN (v1.8.7): unlock mode only — the lock screen
-      // shows the button only there. The sheet verifies the
-      // account's 12-word recovery phrase on the server and,
-      // once it checks out, lets the user set a new PIN.
+      // Forgot PIN (v1.8.7, words since v1.8.8): unlock mode
+      // only — the lock screen shows the button only there. The
+      // sheet verifies the account's recovery words (1-3) on
+      // the server and, once they check out, lets the user set
+      // a new PIN.
       onForgotPin: _showForgotPin,
     );
   }
@@ -523,13 +526,16 @@ class _ChangePinSheetState extends State<_ChangePinSheet> {
   }
 }
 
-/// Forgot Black Hole PIN (v1.8.7): two steps in one sheet.
-/// Step 1 — the 12-word recovery phrase from account creation,
-/// checked on the server by POST /recovery/verify-phrase
-/// (verify-only: it changes NOTHING about the account — the
-/// password-recovery endpoint /recovery/confirm must never be
-/// used here, it queues a new password). Step 2 — set a new
-/// 4-digit PIN, saved straight into the vault store.
+/// Forgot Black Hole PIN (v1.8.7, words since v1.8.8): two
+/// steps in one sheet.
+/// Step 1 — the recovery words (1-3, set at registration or
+/// in Settings), checked on the server by POST
+/// /recovery/verify-phrase (verify-only: it changes NOTHING
+/// about the account — the password-recovery confirm must
+/// never be used here, it queues a new password). Step 2 —
+/// set a new 4-digit PIN, saved straight into the vault store.
+/// No words set on the account → the server says so plainly
+/// ("set your recovery words in Settings first").
 /// The words live only in this sheet's controller — never
 /// logged, never persisted — and are cleared the moment they
 /// verify. The keyboard is told not to learn them
@@ -559,30 +565,21 @@ class _ForgotPinSheetState extends State<_ForgotPinSheet> {
     super.dispose();
   }
 
-  /// The phrase as the server stored it: lowercase BIP39 words,
-  /// single spaces. Normalise here so "Word  word\nword" still
-  /// checks out — the words themselves are unchanged.
-  String get _normalizedWords => _wordsCtrl.text
-      .trim()
-      .toLowerCase()
-      .split(RegExp(r'\s+'))
-      .where((w) => w.isNotEmpty)
-      .join(' ');
-
   Future<void> _verifyWords() async {
-    final words = _normalizedWords;
-    if (words.isEmpty || words.split(' ').length != 12) {
-      setState(() => _error = 'Enter all 12 words, separated by spaces.');
+    final wordsErr = validateRecoveryWords(_wordsCtrl.text);
+    if (wordsErr != null) {
+      setState(() => _error = wordsErr);
       return;
     }
+    final words = normalizeRecoveryWords(_wordsCtrl.text);
     setState(() {
       _error = null;
       _busy = true;
     });
     try {
-      await ApiClient().recoveryVerifyPhrase(
+      await ApiClient().recoveryVerifyWords(
         username: widget.username,
-        recoveryPhrase: words,
+        recoveryWords: words,
       );
     } on ApiException catch (e) {
       if (!mounted) return;
@@ -639,8 +636,8 @@ class _ForgotPinSheetState extends State<_ForgotPinSheet> {
     return _VaultSheetShell(
       title: _verified ? 'Set a new PIN' : 'Forgot Black Hole PIN',
       subtitle: _verified
-          ? 'Phrase correct — set a new 4-digit PIN.'
-          : 'Enter the 12 words you got when you created this account. They only prove it is you — nothing about your account changes.',
+          ? 'Words correct — set a new 4-digit PIN.'
+          : 'Enter the recovery words you set for this account (1-3 words). They only prove it is you — nothing about your account changes.',
       child: _verified ? _newPinForm(scheme) : _wordsForm(scheme),
     );
   }
@@ -653,14 +650,14 @@ class _ForgotPinSheetState extends State<_ForgotPinSheet> {
         TextField(
           controller: _wordsCtrl,
           decoration: _vaultFieldDecoration(
-            label: 'Recovery phrase (12 words)',
+            label: 'Recovery words (1-3 words)',
             icon: Icons.key_rounded,
           ),
           textCapitalization: TextCapitalization.none,
           autocorrect: false,
           enableSuggestions: false,
-          maxLines: 3,
-          minLines: 3,
+          maxLines: 2,
+          minLines: 1,
           textInputAction: TextInputAction.done,
           onSubmitted: (_) => _verifyWords(),
         ),
@@ -670,7 +667,7 @@ class _ForgotPinSheetState extends State<_ForgotPinSheet> {
         ],
         SizedBox(height: Responsive.hPct(context, 0.02)),
         BuraqPillButton(
-          label: 'Verify phrase',
+          label: 'Verify words',
           onPressed: _busy ? null : _verifyWords,
           variant: BuraqPillVariant.primary,
           fullWidth: true,

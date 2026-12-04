@@ -3,19 +3,22 @@ import 'package:flutter/services.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/recovery_words.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 
-/// Forgot-password screen — recovery word ONLY.
+/// Forgot-password screen — recovery words ONLY.
 ///
-/// There is no 12-word phrase any more (removed v1.0.2, user order).
+/// There is no 12-word phrase any more (removed v1.0.3, user order).
 /// How it works:
 /// 1. Enter your username.
-/// 2. Enter the recovery word you set when you created the account
-///    (mandatory at registration since v1.0.2).
+/// 2. Enter the recovery words you set when you created the account
+///    (1-3 words, mandatory at registration) — or later, in Settings.
 /// 3. Enter a new password.
 /// The new password takes effect 24 hours after confirmation
 /// (server-enforced); the old password still works until then.
+/// No words set yet → the server says so plainly: set them in
+/// Settings first (from a logged-in device).
 class RecoveryScreen extends StatefulWidget {
   const RecoveryScreen({super.key, this.isRecovery = false});
   final bool isRecovery;
@@ -32,13 +35,13 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
   String? _effectiveAt;
 
   final _userCtrl = TextEditingController();
-  final _secretCtrl = TextEditingController();
+  final _wordsCtrl = TextEditingController();
   final _newPassCtrl = TextEditingController();
 
   @override
   void dispose() {
     _userCtrl.dispose();
-    _secretCtrl.dispose();
+    _wordsCtrl.dispose();
     _newPassCtrl.dispose();
     super.dispose();
   }
@@ -73,14 +76,15 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
     }
   }
 
-  Future<void> _confirmSecret() async {
+  Future<void> _confirmWords() async {
     final username = _userCtrl.text.trim();
-    final secret = _secretCtrl.text.trim();
-    final newPass = _newPassCtrl.text;
-    if (secret.length < 4) {
-      setState(() => _error = 'Enter your recovery word.');
+    final wordsErr = validateRecoveryWords(_wordsCtrl.text);
+    if (wordsErr != null) {
+      setState(() => _error = wordsErr);
       return;
     }
+    final words = normalizeRecoveryWords(_wordsCtrl.text);
+    final newPass = _newPassCtrl.text;
     final pErr = validatePassword(newPass);
     if (pErr != null) {
       setState(() => _error = pErr);
@@ -92,9 +96,9 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
       _status = null;
     });
     try {
-      final data = await AuthService.instance.recoverWithSecret(
+      final data = await AuthService.instance.recoverWithWords(
         username: username,
-        secret: secret,
+        words: words,
         newPassword: newPass,
       );
       if (!mounted) return;
@@ -102,7 +106,7 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
       setState(() {
         _status =
             (data['message'] as String?) ??
-            'Recovery word correct. The new password takes effect 24 hours from now.';
+            'Recovery words correct. The new password takes effect 24 hours from now.';
         _effectiveAt = effective == null
             ? null
             : DateTime.fromMillisecondsSinceEpoch(
@@ -151,7 +155,7 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Enter your username, then your recovery word.',
+                  'Enter your username, then your recovery words.',
                   style: TextStyle(
                     fontSize: 14,
                     color: scheme.onSurfaceVariant,
@@ -176,11 +180,14 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                 if (_identified) ...[
                   const SizedBox(height: 20),
                   TextField(
-                    controller: _secretCtrl,
+                    controller: _wordsCtrl,
                     decoration: _field(
-                      'Recovery word',
+                      'Recovery words (1-3 words)',
                       icon: Icons.key_rounded,
                     ),
+                    textCapitalization: TextCapitalization.none,
+                    autocorrect: false,
+                    enableSuggestions: false,
                     textInputAction: TextInputAction.next,
                   ),
                   const SizedBox(height: 12),
@@ -197,13 +204,13 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                       icon: Icons.lock_rounded,
                     ),
                     textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _confirmSecret(),
+                    onSubmitted: (_) => _confirmWords(),
                   ),
                   const SizedBox(height: 20),
                   // v1.7.0: shared pill — primary, large, full width.
                   BuraqPillButton(
                     label: 'Change password',
-                    onPressed: _busy ? null : _confirmSecret,
+                    onPressed: _busy ? null : _confirmWords,
                     variant: BuraqPillVariant.primary,
                     fullWidth: true,
                     large: true,

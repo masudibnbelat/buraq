@@ -24,6 +24,7 @@ import 'avatar_viewer.dart';
 import 'invite_sheet.dart';
 import 'linked_devices_sheet.dart';
 import 'media_gallery_panel.dart';
+import 'recovery_words_sheet.dart';
 import 'update_screen.dart';
 
 /// Settings, redesigned (v1.6.8): a centred profile header on
@@ -66,6 +67,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   // App lock: the toggle opens the password flow.
   bool _appLock = AppLockService.instance.enabled;
+
+  // Recovery words (v1.8.8): null = not loaded yet (or the
+  // status call failed), true = words set, false = not set.
+  // The words themselves are never fetched — only this flag.
+  bool? _wordsSet;
 
   // My profile (server): display name everyone sees + avatar.
   String _displayName = '';
@@ -119,7 +125,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
     AppUpdater.instance.downloadChanged.addListener(_onUpdaterChanged);
     _syncDownloadState();
     _checkUpdateForCard();
+    _loadWordsStatus();
     widget.scrollTopSignal?.addListener(_scrollToTop);
+  }
+
+  /// Recovery-words status for the Account row (v1.8.8): "Set"
+  /// vs "Not set". A failed call leaves the previous value (or
+  /// null) — the row still opens the sheet, which reports the
+  /// real error when saving.
+  Future<void> _loadWordsStatus() async {
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    try {
+      final set = await ApiClient().recoveryWordsStatus(token);
+      if (mounted) setState(() => _wordsSet = set);
+    } catch (_) {
+      // Offline / old server: keep the previous value.
+    }
+  }
+
+  /// Open the set/change recovery-words sheet (v1.8.8). After a
+  /// save the row's "Set" / "Not set" subtitle refreshes.
+  void _openRecoveryWords() {
+    showRecoveryWordsSheet(
+      context: context,
+      hasWords: _wordsSet ?? false,
+      onSaved: () {
+        _loadWordsStatus();
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Recovery words saved.')));
+      },
+    );
   }
 
   /// A background-download tick (v1.7.5): progress, completion
@@ -1726,6 +1763,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
               index: 5,
               child: SettingsCard(
                 rows: [
+                  // Recovery words (v1.8.8): the 1-3 words that
+                  // reset the account password AND the Black Hole
+                  // PIN. The subtitle never shows the words —
+                  // only "Set" vs "Not set" (or a hint while the
+                  // status is still loading).
+                  SettingsCardRow(
+                    icon: Icons.key_rounded,
+                    title: 'Recovery words',
+                    subtitle: _wordsSet == null
+                        ? '1-3 words to reset your password'
+                        : _wordsSet!
+                        ? 'Set'
+                        : 'Not set',
+                    trailing: Icon(
+                      Icons.chevron_right_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    onTap: _openRecoveryWords,
+                  ),
                   SettingsCardRow(
                     icon: Icons.logout_rounded,
                     title: 'Log out',

@@ -23,7 +23,6 @@ class UserFormResult {
     required this.username,
     required this.token,
     required this.expiresAt,
-    this.recoveryPhrase,
     this.recoveryPending = false,
   });
   final bool created;
@@ -32,8 +31,6 @@ class UserFormResult {
   final String token;
   final int expiresAt;
 
-  /// Only when created == true: the 12-word phrase, shown ONCE.
-  final String? recoveryPhrase;
   final bool recoveryPending;
 }
 
@@ -121,7 +118,7 @@ class AuthService {
     return null;
   }
 
-  Future<String> register({
+  Future<void> register({
     required String username,
     required String password,
     String? dob,
@@ -133,7 +130,6 @@ class AuthService {
       dob: dob,
     );
     await _save(result.token, result.userId, result.username, result.expiresAt);
-    return result.recoveryPhrase;
   }
 
   /// Returns true when a recovery is pending on this account.
@@ -150,7 +146,7 @@ class AuthService {
   /// Existing username + right password -> logged in (created=false).
   /// Existing username + wrong password -> ApiException, no account
   /// is touched. New username -> account created (created=true) and
-  /// the caller must show the recovery phrase once.
+  /// the caller must ask for the recovery words next (mandatory).
   Future<UserFormResult> userForm({
     required String username,
     required String password,
@@ -170,31 +166,35 @@ class AuthService {
       username: data['username'] as String,
       token: data['token'] as String,
       expiresAt: (data['expires_at'] as num).toInt(),
-      recoveryPhrase: data['recovery_phrase'] as String?,
       recoveryPending: data['recovery_pending'] as bool? ?? false,
     );
     await _save(result.token, result.userId, result.username, result.expiresAt);
     return result;
   }
 
-  /// Set the secret recovery text/number for the logged-in account.
-  /// Only its Argon2id hash is stored server-side, never the secret.
-  /// Call this right after registration (created == true).
-  Future<void> setRecoverySecret(String secret) async {
-    await _postJson('/recovery/secret/set', {'secret': secret});
+  /// Set the recovery words (1-3) for the logged-in account.
+  /// Only their Argon2id hash is stored server-side, never the
+  /// words. The account password is required as confirmation.
+  /// Call this right after registration (created == true) and
+  /// from Settings to set/change them later.
+  Future<void> setRecoveryWords(String words, String password) async {
+    await _postJson('/recovery/secret/set', {
+      'recovery_words': words,
+      'password': password,
+    });
   }
 
-  /// Secret-based recovery (no login needed): username + secret ->
-  /// new password, effective after the same 24h delay as the phrase
-  /// flow. Returns the server payload (message, effective_at).
-  Future<Map<String, dynamic>> recoverWithSecret({
+  /// Words-based recovery (no login needed): username + words ->
+  /// new password, effective after a 24h delay. Returns the
+  /// server payload (message, effective_at).
+  Future<Map<String, dynamic>> recoverWithWords({
     required String username,
-    required String secret,
+    required String words,
     required String newPassword,
   }) async {
     return _postJson('/recovery/secret/confirm', {
       'username': username,
-      'secret': secret,
+      'recovery_words': words,
       'new_password': newPassword,
     }, auth: false);
   }

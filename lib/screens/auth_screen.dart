@@ -7,6 +7,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/recovery_words.dart';
 import '../theme/app_theme.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
@@ -23,10 +24,11 @@ import 'recovery_screen.dart';
 /// hint, no API / server text anywhere. Only the two inputs, the
 /// Continue button and the recovery link.
 ///
-/// New accounts MUST set a secret recovery word (step 2) — it is
+/// New accounts MUST set recovery words (step 2) — 1 to 3 words,
 /// mandatory, not skippable. There is no 12-word phrase any more:
-/// the user asked for the recovery word only, and forgetting the
-/// password is fixed with that word (see RecoveryScreen).
+/// the user asked for their own words only, and forgetting the
+/// password is fixed with those same words (see RecoveryScreen).
+/// The same words also prove the Black Hole "Forgot PIN".
 class AuthScreen extends StatefulWidget {
   const AuthScreen({
     super.key,
@@ -43,7 +45,7 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> {
   final _userCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
-  final _secretCtrl = TextEditingController();
+  final _wordsCtrl = TextEditingController();
   String? _error;
   bool _obscure = true;
   bool _busy = false;
@@ -77,7 +79,7 @@ class _AuthScreenState extends State<AuthScreen> {
     _userCheckTimer?.cancel();
     _userCtrl.dispose();
     _passCtrl.dispose();
-    _secretCtrl.dispose();
+    _wordsCtrl.dispose();
     super.dispose();
   }
 
@@ -137,7 +139,7 @@ class _AuthScreenState extends State<AuthScreen> {
       );
       if (!mounted) return;
       if (result.created) {
-        // New account: the recovery word is mandatory before entry.
+        // New account: the recovery words are mandatory before entry.
         setState(() => _step = 1);
       } else {
         _signedIn();
@@ -152,20 +154,22 @@ class _AuthScreenState extends State<AuthScreen> {
     }
   }
 
-  /// Mandatory: no skip. The word is saved, then straight into
-  /// the app — no phrase screen afterwards.
-  Future<void> _saveSecret() async {
-    final secret = _secretCtrl.text.trim();
-    if (secret.length < 4 || secret.length > 64) {
-      setState(() => _error = 'Recovery word must be 4-64 characters.');
+  /// Mandatory: no skip. The words are saved, then straight into
+  /// the app. The password just typed is sent along as the
+  /// confirmation the server requires for setting words.
+  Future<void> _saveWords() async {
+    final wordsErr = validateRecoveryWords(_wordsCtrl.text);
+    if (wordsErr != null) {
+      setState(() => _error = wordsErr);
       return;
     }
+    final words = normalizeRecoveryWords(_wordsCtrl.text);
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await AuthService.instance.setRecoverySecret(secret);
+      await AuthService.instance.setRecoveryWords(words, _passCtrl.text);
       if (!mounted) return;
       _signedIn();
     } on ApiException catch (e) {
@@ -342,20 +346,21 @@ class _AuthScreenState extends State<AuthScreen> {
     );
   }
 
-  /// Step 2 for a brand-new account only: a secret word that can
-  /// reset the password later. Mandatory — this is the ONLY recovery
-  /// method now; the 12-word phrase is gone.
+  /// Step 2 for a brand-new account only: 1-3 recovery words
+  /// that can reset the password later. Mandatory — this is the
+  /// ONLY recovery method now; the 12-word phrase is gone. The
+  /// same words also prove the Black Hole "Forgot PIN".
   Widget _secretStep() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const Text(
-          'Set a recovery word',
+          'Set recovery words',
           style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
         ),
         const SizedBox(height: 4),
         Text(
-          'Remember this word. If you forget your password, this word lets you set a new one.',
+          'Choose 1 to 3 words you will remember, separated by spaces. If you forget your password — or your Black Hole PIN — these same words let you set a new one.',
           style: TextStyle(
             fontSize: 14,
             color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -363,13 +368,16 @@ class _AuthScreenState extends State<AuthScreen> {
         ),
         const SizedBox(height: 20),
         TextField(
-          controller: _secretCtrl,
+          controller: _wordsCtrl,
           decoration: _fieldDecoration(
-            label: 'Recovery word',
+            label: 'Recovery words (1-3 words)',
             icon: Icons.key_rounded,
           ),
+          textCapitalization: TextCapitalization.none,
+          autocorrect: false,
+          enableSuggestions: false,
           textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _saveSecret(),
+          onSubmitted: (_) => _saveWords(),
         ),
         if (_error != null) ...[
           const SizedBox(height: 12),
@@ -383,7 +391,7 @@ class _AuthScreenState extends State<AuthScreen> {
         // v1.7.0: shared pill — primary, large, full width.
         BuraqPillButton(
           label: 'Save & continue',
-          onPressed: _busy ? null : _saveSecret,
+          onPressed: _busy ? null : _saveWords,
           variant: BuraqPillVariant.primary,
           fullWidth: true,
           large: true,

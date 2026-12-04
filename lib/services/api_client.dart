@@ -59,13 +59,11 @@ class RegisterResult {
   RegisterResult({
     required this.userId,
     required this.username,
-    required this.recoveryPhrase,
     required this.token,
     required this.expiresAt,
   });
   final String userId;
   final String username;
-  final String recoveryPhrase;
   final String token;
   final int expiresAt;
 }
@@ -126,7 +124,6 @@ class ApiClient {
     return RegisterResult(
       userId: data['user_id'] as String,
       username: data['username'] as String,
-      recoveryPhrase: data['recovery_phrase'] as String,
       token: data['token'] as String,
       expiresAt: (data['expires_at'] as num).toInt(),
     );
@@ -350,41 +347,34 @@ class ApiClient {
     return data['message'] as String? ?? 'Account identified.';
   }
 
-  /// Step 2: the 12-word phrase is the only proof. The new password
-  /// takes effect 24h after confirmation (server-enforced).
-  Future<Map<String, dynamic>> recoveryConfirm({
-    required String username,
-    required String recoveryPhrase,
-    required String newPassword,
-  }) async {
-    return _post('/recovery/confirm', {
-      'username': username,
-      'recovery_phrase': recoveryPhrase,
-      'new_password': newPassword,
-    }, timeout: ApiConfig.longTimeout);
-  }
-
   Future<void> recoveryCancel(String token) async {
     await _post('/recovery/cancel', {}, token: token);
   }
 
-  /// Verify-only phrase check (v1.8.7, server 1.0.2): proves
-  /// the 12-word recovery phrase WITHOUT starting a password
-  /// recovery — Black Hole's Forgot PIN uses this. The server
-  /// compares against the stored Argon2id hash exactly like
-  /// /recovery/confirm does, under the same 5/hour rate limit,
-  /// but changes nothing. Success = no throw; a wrong phrase
-  /// (or the rate limit) throws an ApiException with the
-  /// server's message. Do NOT reuse recoveryConfirm here: it
-  /// queues a new password effective in 24h.
-  Future<void> recoveryVerifyPhrase({
+  /// Verify-only words check (v1.8.7 checked the 12-word phrase,
+  /// v1.8.8 checks the 1-3 recovery words instead): proves the
+  /// words WITHOUT starting a password recovery — Black Hole's
+  /// Forgot PIN uses this. The server compares against the stored
+  /// Argon2id hash under the same 5/hour rate limit, but changes
+  /// nothing. Success = no throw; wrong words (or the rate limit)
+  /// throws an ApiException with the server's message. Do NOT
+  /// reuse the password-recovery confirm here: it queues a new
+  /// password effective in 24h.
+  Future<void> recoveryVerifyWords({
     required String username,
-    required String recoveryPhrase,
+    required String recoveryWords,
   }) async {
     await _post('/recovery/verify-phrase', {
       'username': username,
-      'recovery_phrase': recoveryPhrase,
+      'recovery_words': recoveryWords,
     }, timeout: ApiConfig.longTimeout);
+  }
+
+  /// Whether this account has recovery words set (Settings shows
+  /// "Set" vs "Not set" from this — the words are never returned).
+  Future<bool> recoveryWordsStatus(String token) async {
+    final data = await _get('/recovery/words/status', token: token);
+    return data['set'] as bool? ?? false;
   }
 
   // -- unified user form / secret recovery / share / receipts --------
@@ -403,20 +393,29 @@ class ApiClient {
     'public_key': publicKey,
   }, timeout: ApiConfig.longTimeout);
 
-  Future<void> setRecoverySecret(String token, String secret) async => _post(
+  /// Set/change the recovery words (Settings, or right after
+  /// registration). The account password is required as
+  /// confirmation; only the words' Argon2id hash is stored.
+  Future<void> setRecoveryWords(
+    String token,
+    String words,
+    String password,
+  ) async => _post(
     '/recovery/secret/set',
-    {'secret': secret},
+    {'recovery_words': words, 'password': password},
     token: token,
     timeout: ApiConfig.longTimeout,
   );
 
-  Future<Map<String, dynamic>> recoverWithSecret({
+  /// Words-based recovery (no login needed): username + words ->
+  /// new password, effective after the same 24h delay.
+  Future<Map<String, dynamic>> recoverWithWords({
     required String username,
-    required String secret,
+    required String words,
     required String newPassword,
   }) async => _post('/recovery/secret/confirm', {
     'username': username,
-    'secret': secret,
+    'recovery_words': words,
     'new_password': newPassword,
   }, timeout: ApiConfig.longTimeout);
 
