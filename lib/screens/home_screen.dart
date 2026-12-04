@@ -245,6 +245,11 @@ class _HomeScreenState extends State<HomeScreen> {
     return GestureDetector(
       onTap: () {
         setState(() => _tab = index);
+        // Tapping Chats (v1.8.7): leaving the vault locks it —
+        // the vault is an overlay inside the Chats tab, so the
+        // tab tap is the way out of it. A no-op when the vault
+        // is not open.
+        if (index == 0) _chatListKey.currentState?.closeBlackHole();
         // Tapping Settings (re-)opens it at the top (v1.4.5).
         if (index == 2) _settingsScrollSignal.value++;
       },
@@ -350,7 +355,7 @@ class ChatListPage extends StatefulWidget {
 enum _InboxFilter { all, people, group, request }
 
 class _ChatListPageState extends State<ChatListPage>
-    with SingleTickerProviderStateMixin, RouteAware {
+    with SingleTickerProviderStateMixin, RouteAware, WidgetsBindingObserver {
   final _searchCtrl = TextEditingController();
   // v1.6.7: the search field's OWN focus node. It never had one
   // before, so when the route above it popped (a chat whose
@@ -507,6 +512,10 @@ class _ChatListPageState extends State<ChatListPage>
   @override
   void initState() {
     super.initState();
+    // Vault background lock (v1.8.7): observe the lifecycle so
+    // the vault closes the moment the app backgrounds — see
+    // didChangeAppLifecycleState below.
+    WidgetsBinding.instance.addObserver(this);
     // Owner for the SQLite contacts mirror (v1.1.26).
     final me = AuthService.instance.username;
     if (me != null && me.isNotEmpty) {
@@ -860,6 +869,7 @@ class _ChatListPageState extends State<ChatListPage>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     routeObserver.unsubscribe(this);
     AppUpdater.instance.downloadChanged.removeListener(_onUpdaterChanged);
     _searchTimer?.cancel();
@@ -880,6 +890,25 @@ class _ChatListPageState extends State<ChatListPage>
     GroupCallService.instance.incoming.removeListener(_onIncomingGroupCall);
     ShareService.instance.incomingInvite.removeListener(_onShareInvite);
     super.dispose();
+  }
+
+  /// Vault background lock (v1.8.7): the moment the app is
+  /// backgrounded the vault closes — and closing IS locking
+  /// (the gate has no remembered unlock, so the next open asks
+  /// for the PIN again). Closing here, not only on resume, also
+  /// keeps the hidden chats out of the recents thumbnail.
+  /// 'inactive' is deliberately NOT here — it also fires for
+  /// in-app dialogs, the image picker and permission sheets,
+  /// which are not "leaving the app" (same rule as main.dart).
+  /// The warm-resume path is covered too: main pops routes and
+  /// Home's reset signal calls resetToInbox, which also closes
+  /// the vault — so a resume lands on Chats either way.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _closeBlackHole();
+    }
   }
 
   /// Socket just connected (server awake): profiles that failed
@@ -1944,8 +1973,18 @@ class _ChatListPageState extends State<ChatListPage>
   }
 
   void _closeBlackHole() {
-    if (mounted) setState(() => _blackHoleOpen = false);
+    // Guarded (v1.8.7): the navbar tap and the lifecycle
+    // observer both call this — a setState when already closed
+    // would rebuild the whole inbox for nothing.
+    if (!_blackHoleOpen || !mounted) return;
+    setState(() => _blackHoleOpen = false);
   }
+
+  /// Close the vault if open (v1.8.7): Home's bottom navbar
+  /// calls this when Chats is tapped. Closing IS locking — the
+  /// vault screen is discarded, so the next open shows the PIN
+  /// gate again (there is no remembered unlock).
+  void closeBlackHole() => _closeBlackHole();
 
   /// Share menu (v1.7.10): the eye is a plain icon now (a
   /// PopupMenuButton would swallow the double-tap), so a single
@@ -2437,8 +2476,11 @@ class _ChatListPageState extends State<ChatListPage>
   /// Warm-resume reset (v1.6.7, HomeScreen): back to the plain
   /// Chats list — search cleared (and unfocused) + filter All.
   /// Called from Home's reset signal when the app comes back
-  /// after being backgrounded.
+  /// after being backgrounded. The vault closes too (v1.8.7):
+  /// a resume must never land back inside the open vault —
+  /// it locks, and the user sees Chats.
   void resetToInbox() {
+    _closeBlackHole();
     _clearSearch();
     if (_filter != _InboxFilter.all) {
       setState(() => _filter = _InboxFilter.all);
@@ -2798,6 +2840,7 @@ class _ChatListPageState extends State<ChatListPage>
         },
         child: BlackHoleScreen(
           hiddenChats: _chats.where((c) => _hiddenIds.contains(c.id)).toList(),
+          username: _owner,
           onOpenChat: _openChat,
           onRemove: _toggleHidden,
           onClose: _closeBlackHole,

@@ -368,6 +368,25 @@ class ApiClient {
     await _post('/recovery/cancel', {}, token: token);
   }
 
+  /// Verify-only phrase check (v1.8.7, server 1.0.2): proves
+  /// the 12-word recovery phrase WITHOUT starting a password
+  /// recovery — Black Hole's Forgot PIN uses this. The server
+  /// compares against the stored Argon2id hash exactly like
+  /// /recovery/confirm does, under the same 5/hour rate limit,
+  /// but changes nothing. Success = no throw; a wrong phrase
+  /// (or the rate limit) throws an ApiException with the
+  /// server's message. Do NOT reuse recoveryConfirm here: it
+  /// queues a new password effective in 24h.
+  Future<void> recoveryVerifyPhrase({
+    required String username,
+    required String recoveryPhrase,
+  }) async {
+    await _post('/recovery/verify-phrase', {
+      'username': username,
+      'recovery_phrase': recoveryPhrase,
+    }, timeout: ApiConfig.longTimeout);
+  }
+
   // -- unified user form / secret recovery / share / receipts --------
   // (v1.0.0; AuthService/ShareService/ChatService still carry their
   // own tiny _postJson helpers — these are the canonical versions.)

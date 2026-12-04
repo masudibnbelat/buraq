@@ -27,8 +27,8 @@ import 'call_service.dart';
 ///      newer tag) for the real asset list, and this phone's ABI
 ///      asset is picked from it. If that one API call fails
 ///      (rate limit), the URL is built by the release convention
-///      instead (assets are named buraq-<tag>-<abi>.apk since
-///      v1.2.8 — the old signal-flutter-frontend-<tag>-<abi>.apk
+///      instead (assets are named tabut-<tag>-<abi>.apk since
+///      the v1.7.0 Tabut rename — the old buraq-<tag>-<abi>.apk
 ///      name was renamed then), so the download still works with
 ///      no API at all.
 ///   3. Download it with a progress bar, then open it in the
@@ -83,7 +83,7 @@ class UpdateInfo {
   /// Direct download link of the APK asset for this phone.
   final String downloadUrl;
 
-  /// Asset file name, e.g. buraq-v1.3.0-arm64-v8a.apk.
+  /// Asset file name, e.g. tabut-v1.8.4-arm64-v8a.apk.
   final String fileName;
 
   /// Asset size in bytes (0 when GitHub does not report it).
@@ -104,12 +104,15 @@ class AppUpdater {
   /// buraq -> tabut. GitHub 301-redirects the old name, so old apps
   /// still find updates (via the API fallback), but the redirect is
   /// not permanent — if anyone re-creates a repo at the old name it
-  /// breaks. So the updater now points at the real name. NOTHING
-  /// else changes: package stays com.buraq.app, asset names stay
-  /// buraq-vX.Y.Z-<abi>.apk, server host stays the same.
+  /// breaks. So the updater now points at the real name.
+  /// NOTE (v1.8.6): the Tabut rename ALSO renamed the release
+  /// assets: tabut-<tag>-<abi>.apk (was buraq-<tag>-<abi>.apk).
+  /// Package stays com.buraq.app, server host stays the same —
+  /// only the asset name changed, and the fallback URL in
+  /// _updateInfoForTag was not updated with it (the v1.8.6 bug).
   static const githubRepo = 'masudibnbelat/tabut';
 
-  static const _apkName = 'buraq-update.apk';
+  static const _apkName = 'tabut-update.apk';
 
   /// Version the user skipped on entry ("Skip update", v1.4.7) —
   /// the auto-show does not nag again for this version. A newer
@@ -314,7 +317,7 @@ class AppUpdater {
         version: version,
         notes: '',
         downloadUrl: '',
-        fileName: prefs.getString(_bgFileKey) ?? 'buraq-update.apk',
+        fileName: prefs.getString(_bgFileKey) ?? 'tabut-update.apk',
         sizeBytes: prefs.getInt(_bgSizeKey) ?? total,
       );
       backgroundUpdate = info;
@@ -504,7 +507,7 @@ class AppUpdater {
         Uri.parse('https://github.com/$githubRepo/releases/latest'),
       );
       req.followRedirects = false;
-      req.headers['User-Agent'] = 'buraq-app';
+      req.headers['User-Agent'] = 'tabut-app';
       final res = await client.send(req).timeout(const Duration(seconds: 15));
       // Drain the (empty) body so the connection can be reused.
       await res.stream.drain();
@@ -542,7 +545,7 @@ class AppUpdater {
             ),
             headers: {
               'Accept': 'application/vnd.github+json',
-              'User-Agent': 'buraq-app',
+              'User-Agent': 'tabut-app',
             },
           )
           .timeout(const Duration(seconds: 15));
@@ -560,7 +563,7 @@ class AppUpdater {
               version: version,
               notes: (data['body'] as String? ?? '').trim(),
               downloadUrl: url,
-              fileName: asset['name'] as String? ?? 'buraq-update.apk',
+              fileName: asset['name'] as String? ?? 'tabut-update.apk',
               sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
             );
           }
@@ -573,16 +576,24 @@ class AppUpdater {
   }
 
   /// APK download URL by the release convention: releases publish
-  /// assets named buraq-<tag>-<abi>.apk (tag keeps its leading v,
-  /// e.g. buraq-v1.3.0-arm64-v8a.apk). No API needed.
-  /// BUG (v1.3.0): this used the old signal-flutter-frontend-
-  /// name, renamed in v1.2.8 — when the API call was rate-limited
-  /// the fallback URL 404'd and the update showed "Download
-  /// failed" even though the connection was fine.
+  /// assets named tabut-<tag>-<abi>.apk (tag keeps its leading v,
+  /// e.g. tabut-v1.8.4-arm64-v8a.apk). No API needed.
+  /// BUG (v1.3.0, AGAIN v1.8.6): this used the old
+  /// signal-flutter-frontend- name, renamed in v1.2.8 — when the
+  /// API call was rate-limited the fallback URL 404'd and the
+  /// update showed "Download failed" even though the connection
+  /// was fine. The SAME bug came back with the Tabut rename
+  /// (v1.7.0): the assets became tabut-<tag>-<abi>.apk but this
+  /// fallback still built buraq-<tag>-<abi>.apk — so whenever
+  /// the GitHub API call failed (rate-limited on shared mobile
+  /// data, which is common) BOTH the auto-download and the
+  /// manual download 404'd and nothing downloaded at all
+  /// (seen on v1.8.3 → v1.8.4, 2026-12-04). The fallback name
+  /// MUST match the release-asset name.
   Future<UpdateInfo> _updateInfoForTag(String tag, String version) async {
     final abis = await _supportedAbis();
     final abi = abis.isNotEmpty ? abis.first : 'arm64-v8a';
-    final fileName = 'buraq-$tag-$abi.apk';
+    final fileName = 'tabut-$tag-$abi.apk';
     return UpdateInfo(
       tag: tag,
       version: version,
@@ -607,7 +618,7 @@ class AppUpdater {
           Uri.parse('https://api.github.com/repos/$githubRepo/releases/latest'),
           headers: {
             'Accept': 'application/vnd.github+json',
-            'User-Agent': 'buraq-app',
+            'User-Agent': 'tabut-app',
             if (etag != null) 'If-None-Match': etag,
           },
         )
@@ -654,7 +665,7 @@ class AppUpdater {
       version: version,
       notes: (data['body'] as String? ?? '').trim(),
       downloadUrl: asset['browser_download_url'] as String? ?? '',
-      fileName: asset['name'] as String? ?? 'buraq-update.apk',
+      fileName: asset['name'] as String? ?? 'tabut-update.apk',
       sizeBytes: (asset['size'] as num?)?.toInt() ?? 0,
     );
   }
@@ -845,7 +856,7 @@ class AppUpdater {
       try {
         final req = http.Request('HEAD', current);
         req.followRedirects = false;
-        req.headers['User-Agent'] = 'buraq-app';
+        req.headers['User-Agent'] = 'tabut-app';
         final res = await client.send(req).timeout(_probeTimeout);
         await res.stream.drain();
         if (res.statusCode >= 300 && res.statusCode < 400) {
@@ -931,7 +942,7 @@ class AppUpdater {
     final file = File(partPath);
     if (await file.exists()) await file.delete();
     final req = http.Request('GET', url);
-    req.headers['User-Agent'] = 'buraq-app';
+    req.headers['User-Agent'] = 'tabut-app';
     req.headers['Range'] = 'bytes=$start-$end';
     final res = await client.send(req).timeout(const Duration(minutes: 10));
     if (res.statusCode != 206) {
@@ -976,7 +987,7 @@ class AppUpdater {
     void Function(int bytes) onBytes,
   ) async {
     final req = http.Request('GET', url);
-    req.headers['User-Agent'] = 'buraq-app';
+    req.headers['User-Agent'] = 'tabut-app';
     final res = await client.send(req).timeout(const Duration(minutes: 10));
     if (res.statusCode != 200) {
       await res.stream.drain();

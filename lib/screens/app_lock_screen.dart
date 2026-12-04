@@ -74,6 +74,7 @@ class AppLockScreen extends StatefulWidget {
     this.setupSubtitle,
     this.unlockSubtitle,
     this.onCancel,
+    this.onForgotPin,
   });
   final AppLockMode mode;
   final VoidCallback onSuccess;
@@ -98,6 +99,12 @@ class AppLockScreen extends StatefulWidget {
   /// Null = the old behaviour (Cancel only in setup/verify, and
   /// it pops; unlock mode has no Cancel at all).
   final VoidCallback? onCancel;
+
+  /// "Forgot PIN?" action (v1.8.7). When given AND the mode is
+  /// unlock, a quiet text button shows under Cancel. Black Hole
+  /// passes it (recovery-words reset); the app lock passes
+  /// nothing, so its screen is exactly as before.
+  final VoidCallback? onForgotPin;
 
   /// Attempt cap (v1.4.5, Hidden filter gate): after this many
   /// wrong PINs in this screen, [onTooManyAttempts] runs instead
@@ -809,6 +816,27 @@ class _AppLockScreenState extends State<AppLockScreen> {
                                     fontSize: 14,
                                     fontWeight: FontWeight.w500,
                                     color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            // Forgot PIN (v1.8.7): unlock mode
+                            // only, and only when the caller
+                            // provides the action (Black Hole).
+                            // A quiet text button, not a pill —
+                            // the pill-button rules keep text
+                            // links as links.
+                            if (widget.mode == AppLockMode.unlock &&
+                                widget.onForgotPin != null) ...[
+                              const SizedBox(height: 4),
+                              TextButton(
+                                onPressed: widget.onForgotPin,
+                                child: Text(
+                                  'Forgot PIN?',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: scheme.primary,
                                   ),
                                 ),
                               ),
