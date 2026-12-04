@@ -213,7 +213,7 @@ class _AuthScreenState extends State<AuthScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('tabut')),
+      appBar: AppBar(title: const Text('Tabut')),
       body: SingleChildScrollView(
         padding: EdgeInsets.all(Responsive.horizontalPadding(context) + 8),
         child: Center(

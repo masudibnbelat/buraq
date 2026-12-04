@@ -487,6 +487,11 @@ class _ChatListPageState extends State<ChatListPage>
   Map<String, String> _displayNames = {};
   StreamSubscription<LiveMessage>? _incomingSub;
 
+  /// Group-meta sync (v1.8.9 / server 1.0.4): a member changed a
+  /// group (rename, photo, members, nickname) — refresh the group
+  /// list from /groups/mine at once.
+  StreamSubscription<String>? _groupMetaSub;
+
   /// Reload generation (v1.4.35): _reloadFromStore is fired on
   /// every return from a chat, every call-history row, accept and
   /// group-create — and it awaits SQLite + prefs + the network, so
@@ -527,6 +532,12 @@ class _ChatListPageState extends State<ChatListPage>
       ChatService.instance.connect(auth.token!, username: auth.username ?? '');
     }
     _incomingSub = ChatService.instance.incoming.listen(_onIncoming);
+    // Group-meta sync (v1.8.9 / server 1.0.4): a member changed a
+    // group — refresh the list from the server at once, so a
+    // rename / photo change / new member shows without reopening.
+    _groupMetaSub = ChatService.instance.groupMetaChanged.listen((_) {
+      if (mounted) unawaited(_loadGroupsInBackground());
+    });
     // Call-history rows (connected / missed) written by
     // CallService: refresh the inbox preview at once instead of
     // only on the next return from a chat.
@@ -880,6 +891,7 @@ class _ChatListPageState extends State<ChatListPage>
     _searchCtrl.dispose();
     _searchFocus.dispose();
     _incomingSub?.cancel();
+    _groupMetaSub?.cancel();
     _typingSub?.cancel();
     _presenceSub?.cancel();
     _presenceTimer?.cancel();
@@ -1064,6 +1076,14 @@ class _ChatListPageState extends State<ChatListPage>
       for (final r in rows) {
         if (r.kind == 'group') {
           if (deletedGroups.contains(r.chatId)) continue;
+          // Group photo (v1.8.9): the URL comes from the cached
+          // server photo version (written by
+          // _loadGroupsInBackground on every refresh) — the
+          // contacts table never stored it, so without this the
+          // first paint after a reload showed the fallback icon
+          // until the background refresh landed.
+          final hasPhoto = prefs.getBool('group_photo_${r.groupId}') ?? false;
+          final photoVersion = prefs.getInt('group_photo_v_${r.groupId}') ?? 0;
           chats.add(
             ChatItem(
               id: r.chatId,
@@ -1078,6 +1098,9 @@ class _ChatListPageState extends State<ChatListPage>
               isGroup: true,
               groupId: r.groupId,
               members: r.members,
+              avatarUrl: hasPhoto && r.groupId != null
+                  ? ApiClient().groupPhotoUrl(r.groupId!, photoVersion)
+                  : null,
             ),
           );
           continue;
@@ -1387,6 +1410,26 @@ class _ChatListPageState extends State<ChatListPage>
           ((map['created_at'] as num?)?.toInt() ?? 0) * 1000,
         );
         final name = map['name'] as String? ?? 'Group';
+        // Group photo + nicknames (v1.8.9): the server is the
+        // source of truth now. The photo version is cached in
+        // prefs so _reloadFromStore can paint the photo on the
+        // first pass, before this refresh runs; nicknames sync
+        // into GroupMeta so bubbles + the member list agree.
+        final hasPhoto = map['has_photo'] as bool? ?? false;
+        final photoVersion = (map['photo_version'] as num?)?.toInt() ?? 0;
+        final photoUrl = hasPhoto
+            ? ApiClient().groupPhotoUrl(id, photoVersion)
+            : null;
+        final nicknames = <String, String>{
+          for (final e in (map['nicknames'] as Map? ?? {}).entries)
+            e.key.toString(): e.value.toString(),
+        };
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setBool('group_photo_$id', hasPhoto);
+          await prefs.setInt('group_photo_v_$id', photoVersion);
+        } catch (_) {}
+        unawaited(GroupMeta.load(id).then((m) => m.syncNicknames(nicknames)));
         // The row already on screen, if any: its time + preview
         // are the truth when this group has no local messages —
         // never regress them to createdAt (see above).
@@ -1423,6 +1466,7 @@ class _ChatListPageState extends State<ChatListPage>
               isGroup: true,
               groupId: id,
               members: members,
+              avatarUrl: photoUrl,
             ),
           );
           continue;
@@ -1439,6 +1483,7 @@ class _ChatListPageState extends State<ChatListPage>
             isGroup: true,
             groupId: id,
             members: members,
+            avatarUrl: photoUrl,
           ),
         );
         // Cache the group in SQLite so it shows offline too.
@@ -1472,7 +1517,7 @@ class _ChatListPageState extends State<ChatListPage>
     String sig(ChatItem c) =>
         '${c.id}|${c.name}|${c.lastMessage}|'
         '${c.time.millisecondsSinceEpoch}|${c.unread}|'
-        '${c.members.join(',')}';
+        '${c.members.join(',')}|${c.avatarUrl ?? ''}';
     if (merged.map(sig).join('\n') == _chats.map(sig).join('\n')) {
       return;
     }
@@ -1873,6 +1918,15 @@ class _ChatListPageState extends State<ChatListPage>
       groupId: groupId,
     );
     if (!mounted) return;
+    if (!_chats.any((c) => c.groupId == groupId)) {
+      // (v1.8.9) A group message for a group with no row yet — a
+      // member just added, or the list never refreshed — used to
+      // vanish: the row only appeared on the next full reload.
+      // Refresh from the server now, so the group appears at once
+      // (the saved message becomes its preview there).
+      unawaited(_loadGroupsInBackground());
+      return;
+    }
     setState(() {
       final i = _chats.indexWhere((c) => c.groupId == groupId);
       if (i >= 0) {
@@ -2841,8 +2895,11 @@ class _ChatListPageState extends State<ChatListPage>
         child: BlackHoleScreen(
           hiddenChats: _chats.where((c) => _hiddenIds.contains(c.id)).toList(),
           username: _owner,
+          presence: _presence,
+          presencePulse: _presencePulse,
+          pinnedIds: _pinnedIds,
           onOpenChat: _openChat,
-          onRemove: _toggleHidden,
+          onShowMenu: _showChatMenu,
           onClose: _closeBlackHole,
         ),
       );
@@ -2926,7 +2983,7 @@ class _ChatListPageState extends State<ChatListPage>
                       children: [
                         Expanded(
                           child: Text(
-                            'tabut',
+                            'Tabut',
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
                                   fontWeight: FontWeight.bold,
@@ -3522,7 +3579,6 @@ class _ChatListPageState extends State<ChatListPage>
     final badgeRadius = math.min(Responsive.wPct(context, 0.032), 14.0);
     final badgeFontSize = math.min(Responsive.wPct(context, 0.032), 13.0);
     final pinSize = math.min(Responsive.wPct(context, 0.035), 16.0);
-    final groupIconSize = math.min(Responsive.wPct(context, 0.045), 20.0);
     final dotSize = math.min(Responsive.wPct(context, 0.045), 18.0);
     final time = chat.id == 'note-to-self'
         ? null
@@ -3550,15 +3606,12 @@ class _ChatListPageState extends State<ChatListPage>
         horizontal: Responsive.wPct(context, 0.04),
       ),
       leading: chat.isGroup
-          ? CircleAvatar(
-              radius: avatarRadius,
-              backgroundColor: Colors.teal,
-              child: Icon(
-                Icons.group_rounded,
-                color: Colors.white,
-                size: groupIconSize,
-              ),
-            )
+          // Group photo (v1.8.9): one GroupAvatar widget — the
+          // server photo when the group has one, else the same
+          // teal + group icon the inbox header and the group
+          // profile show. The old teal CircleAvatar here was one
+          // of the three different renderings.
+          ? GroupAvatar(imageUrl: chat.avatarUrl, radius: avatarRadius)
           // v1.1.26: the photo URL finally reaches the inbox tile —
           // the old code never passed imageUrl here, so only the
           // initial letter ever showed. v1.1.27: the SAVED file
@@ -3568,8 +3621,8 @@ class _ChatListPageState extends State<ChatListPage>
           // the _presence map (green = online, grey = offline).
           // v1.6.0: groups and Note to self (no username) get no
           // dot, but pending requests DO — their dot was missing
-          // because _PresenceAvatar used to bail out on isRequest.
-          : _PresenceAvatar(
+          // because PresenceAvatar used to bail out on isRequest.
+          : PresenceAvatar(
               chat: chat,
               online: _presence[chat.username] ?? chat.online,
               pulse: _presencePulse,
@@ -3706,61 +3759,6 @@ class _ChatListPageState extends State<ChatListPage>
       onTap: () => _openChat(chat),
       // Long-press: pin / unpin.
       onLongPress: chat.id == 'note-to-self' ? null : () => _showChatMenu(chat),
-    );
-  }
-}
-
-/// Home tile avatar (v1.5.9): the contact's [UserAvatar] with the
-/// shared [PresenceDot] overlaid on the DP's bottom-right corner.
-/// The dot only renders for real 1-1 chats — never for Note to
-/// self (empty username). v1.6.0: pending outgoing requests DO get
-/// a dot (the old isRequest early-return hid devil's dot); only
-/// the empty username is excluded. [radius] is the explicit home
-/// tile radius (UserAvatar's own default 24 is untouched — other
-/// screens rely on it); [dotSize] is the bigger home dot, with
-/// boxSize = dotSize * 2 (PresenceDot's defaults are untouched —
-/// the chat header keeps dotSize 13 / boxSize 25).
-class _PresenceAvatar extends StatelessWidget {
-  const _PresenceAvatar({
-    required this.chat,
-    required this.online,
-    required this.pulse,
-    this.radius = 24,
-    this.dotSize = 13,
-  });
-  final ChatItem chat;
-  final bool online;
-  final Animation<double> pulse;
-  final double radius;
-  final double dotSize;
-
-  @override
-  Widget build(BuildContext context) {
-    final avatar = UserAvatar(
-      name: chat.name,
-      color: chat.avatarColor,
-      radius: radius,
-      imageUrl: chat.avatarUrl,
-      imageFile: chat.avatarPath != null ? File(chat.avatarPath!) : null,
-    );
-    // v1.6.0: only Note to self (empty username) has no dot —
-    // pending requests are 1-1 chats and show the dot too.
-    if (chat.username.isEmpty) return avatar;
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        avatar,
-        Positioned(
-          right: 0,
-          bottom: 0,
-          child: PresenceDot(
-            online: online,
-            pulse: pulse,
-            dotSize: dotSize,
-            boxSize: dotSize * 2,
-          ),
-        ),
-      ],
     );
   }
 }

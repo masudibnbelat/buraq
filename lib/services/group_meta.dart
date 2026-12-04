@@ -6,22 +6,26 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// Per-group local metadata (v1.4.12) — roles, nicknames, pinned
 /// message, mute. Stored in SharedPreferences, per group id.
 ///
-/// HONEST LIMIT: the server (v0.6.4) has NO group-management
-/// endpoints — only create / list / send-message. So roles, renames,
-/// adds/removes and pins are enforced on THIS phone only, and a
-/// member added here does not receive the group's messages until
-/// the server gains an add-member endpoint. The UI says so where it
-/// matters instead of pretending the server did it. What IS shared
-/// across the members' phones without a server change: group-read
-/// receipts and typing (peer-to-peer signals, see ChatScreen) and
-/// the group call (peer-to-peer mesh, see GroupCallService).
+/// SERVER IS THE SOURCE OF TRUTH (v1.8.9 / server 1.0.4): renames,
+/// adds/removes, nicknames and the group photo now live on the
+/// server — every member can change them, and every member's phone
+/// sees the same values (the app syncs nicknames from /groups/mine
+/// into [nicknames] below). The old local-only fields (name
+/// override, locally added/removed members) are gone: a rename
+/// that only this phone knew about never showed in the chat list,
+/// the inbox header or the other phone, and a locally added member
+/// never received the group's messages. What stays local: the
+/// admin label (informational only — it gates nothing any more),
+/// the mute flag, and the legacy single pin (see [pinned]).
 ///
-/// Admin rule (local): the group's creator is the admin. The server
-/// lists the creator FIRST in the members array (create_group
-/// inserts the creator at index 0), so `admins` seeds to
-/// [members.first] when the meta has no admin recorded yet.
-/// v1.4.14: admins can promote/demote other admins (setAdmin) and
-/// remove any member — always keeping at least one admin.
+/// Admin rule (local label): the group's creator is the admin.
+/// The server lists the creator FIRST in the members array
+/// (create_group inserts the creator at index 0), so `admins`
+/// seeds to [members.first] when the meta has no admin recorded
+/// yet. v1.4.14: admins can promote/demote other admins
+/// (setAdmin) — always keeping at least one admin. Removing a
+/// member has no admin guard any more (any member may remove any
+/// member; the server enforces membership only).
 /// One pinned message (v1.4.12, multi-pin v1.6.23): the [time] is
 /// the message's own time; [pinnedAt] is when the user pinned it
 /// (newest first in the list). Old JSON has no pinned_at_ms — it
@@ -70,16 +74,13 @@ class GroupMeta {
   final String groupId;
 
   /// Admin usernames. Empty until seeded (see [ensureAdmins]).
+  /// A label only since v1.8.9 — it gates nothing any more.
   List<String> admins = [];
 
-  /// Usernames added locally (not on the server yet).
-  List<String> localMembers = [];
-
-  /// Usernames removed locally (hidden from this phone's list).
-  List<String> removedMembers = [];
-
   /// Per-member nickname shown in the group chat instead of the
-  /// username, keyed by username.
+  /// username, keyed by username. Synced from the server
+  /// (/groups/mine, [syncNicknames]) — every member sees the same
+  /// nicknames; the local copy is only the offline cache.
   Map<String, String> nicknames = {};
 
   /// LEGACY single pin (v1.4.12): pins moved to [ChatPins]
@@ -91,10 +92,6 @@ class GroupMeta {
 
   /// True = no notifications for this group (Home gates on it).
   bool muted = false;
-
-  /// Local group-name override (admin only). The server has no
-  /// rename endpoint, so the new name shows on this phone only.
-  String? nameOverride;
 
   static String _key(String groupId) => 'group_meta_v1_$groupId';
 
@@ -108,12 +105,6 @@ class GroupMeta {
       meta.admins = (m['admins'] as List? ?? [])
           .map((e) => e.toString())
           .toList();
-      meta.localMembers = (m['local_members'] as List? ?? [])
-          .map((e) => e.toString())
-          .toList();
-      meta.removedMembers = (m['removed_members'] as List? ?? [])
-          .map((e) => e.toString())
-          .toList();
       final nicks = m['nicknames'] as Map? ?? {};
       meta.nicknames = {
         for (final e in nicks.entries) e.key.toString(): e.value.toString(),
@@ -121,7 +112,6 @@ class GroupMeta {
       final p = m['pinned'] as Map<String, dynamic>?;
       meta.pinned = p == null ? null : PinnedMessage.fromJson(p);
       meta.muted = m['muted'] as bool? ?? false;
-      meta.nameOverride = m['name_override'] as String?;
     } catch (_) {}
     return meta;
   }
@@ -133,12 +123,9 @@ class GroupMeta {
         _key(groupId),
         jsonEncode({
           'admins': admins,
-          'local_members': localMembers,
-          'removed_members': removedMembers,
           'nicknames': nicknames,
           'pinned': pinned?.toJson(),
           'muted': muted,
-          'name_override': nameOverride,
         }),
       );
     } catch (_) {}
@@ -154,13 +141,11 @@ class GroupMeta {
 
   bool isAdmin(String username) => admins.contains(username);
 
-  /// v1.4.14 — promote / demote. An admin can promote any member
-  /// and demote any admin, EXCEPT the last admin: a group must
-  /// always keep at least one admin, so demoting the only admin
-  /// returns false and the UI shows a plain message instead.
-  /// The caller must already have checked the actor is an admin —
-  /// these methods only guard the last-admin rule, they do not
-  /// authenticate anyone (local-only data, see the header note).
+  /// v1.4.14 — promote / demote. Anyone may promote any member
+  /// and demote any admin, EXCEPT the last admin: a group keeps
+  /// at least one admin label, so demoting the only admin returns
+  /// false and the UI shows a plain message instead. The admin
+  /// label gates nothing since v1.8.9.
   bool canDemote(String username) =>
       !(admins.length <= 1 && admins.contains(username));
 
@@ -175,25 +160,11 @@ class GroupMeta {
     return true;
   }
 
-  /// Removing a member who is an admin is allowed as long as at
-  /// least one admin remains (same last-admin rule as demote).
-  bool canRemove(String username) => canDemote(username) || !isAdmin(username);
-
   /// Record the admin list (e.g. the creator right after creating
   /// the group) and persist it.
   Future<void> setAdmins(List<String> value) async {
     admins = value;
     await _save();
-  }
-
-  /// Visible members on this phone: server members + locally added,
-  /// minus locally removed.
-  List<String> visibleMembers(List<String> serverMembers) {
-    final out = <String>[];
-    for (final m in [...serverMembers, ...localMembers]) {
-      if (!removedMembers.contains(m) && !out.contains(m)) out.add(m);
-    }
-    return out;
   }
 
   Future<void> setMuted(bool value) async {
@@ -206,6 +177,8 @@ class GroupMeta {
     await _save();
   }
 
+  /// One member's nickname, kept in sync with the server (the
+  /// caller just wrote it there). Empty clears it.
   Future<void> setNickname(String username, String nickname) async {
     if (nickname.trim().isEmpty) {
       nicknames.remove(username);
@@ -215,21 +188,22 @@ class GroupMeta {
     await _save();
   }
 
-  Future<void> setNameOverride(String? name) async {
-    nameOverride = (name == null || name.trim().isEmpty) ? null : name.trim();
-    await _save();
-  }
-
-  Future<void> addLocalMember(String username) async {
-    removedMembers.remove(username);
-    if (!localMembers.contains(username)) localMembers.add(username);
-    await _save();
-  }
-
-  Future<void> removeLocalMember(String username) async {
-    localMembers.remove(username);
-    if (!removedMembers.contains(username)) removedMembers.add(username);
-    nicknames.remove(username);
+  /// Replace the whole nickname map with the server's
+  /// (/groups/mine or /groups/:id). Writes only when something
+  /// actually changed, so a background refresh does not rewrite
+  /// prefs on every pass.
+  Future<void> syncNicknames(Map<String, String> server) async {
+    var same = nicknames.length == server.length;
+    if (same) {
+      for (final e in server.entries) {
+        if (nicknames[e.key] != e.value) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) return;
+    nicknames = Map<String, String>.from(server);
     await _save();
   }
 }

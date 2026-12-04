@@ -347,7 +347,7 @@ class _ShareScreenState extends State<ShareScreen> {
     ShareKind.camera => 'Start camera sharing',
   };
 
-  String get _shareSubject => 'tabut ${widget.kind.noun} share';
+  String get _shareSubject => 'Tabut ${widget.kind.noun} share';
 
   /// The one status line, with the timer part rebuilt on the
   /// elapsed tick ONLY (v1.7.6 — the whole screen no longer

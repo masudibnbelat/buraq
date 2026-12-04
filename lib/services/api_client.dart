@@ -287,9 +287,187 @@ class ApiClient {
   }
 
   /// Groups I belong to: {"groups": [{"group_id", "name",
-  /// "members": [usernames], "created_at"}]}.
+  /// "members": [usernames], "created_at", "has_photo",
+  /// "photo_version", "nicknames": {username: nickname}}]}.
+  /// The photo version is the server's — it bumps on every photo
+  /// change, so groupPhotoUrl() below shows the new photo at once.
   Future<Map<String, dynamic>> myGroups(String token) async {
     return _get('/groups/mine', token: token);
+  }
+
+  /// Direct group photo URL. The `?v=` is the SERVER's photo
+  /// version (bumps on every change / removal), so the new photo
+  /// — or the fallback icon after a removal — loads in the chat
+  /// list, the inbox header and the group profile at once.
+  String groupPhotoUrl(String groupId, int version) {
+    return '${ApiConfig.baseUrl}/groups/$groupId/photo?v=$version';
+  }
+
+  /// One group by id: {"group_id", "name", "members",
+  /// "created_at", "has_photo", "photo_version",
+  /// "nicknames": {username: nickname}}.
+  Future<Map<String, dynamic>> getGroup(String token, String groupId) async {
+    return _get('/groups/$groupId', token: token);
+  }
+
+  /// Rename a group (any member — no admin gate, server 1.0.4).
+  /// Returns the fresh group.
+  Future<Map<String, dynamic>> renameGroup(
+    String token,
+    String groupId,
+    String name,
+  ) async {
+    return _post(
+      '/groups/$groupId/rename',
+      {'name': name},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Add one member (any member — including re-adding a member
+  /// who was removed). Returns the fresh group.
+  Future<Map<String, dynamic>> addGroupMember(
+    String token,
+    String groupId,
+    String username,
+  ) async {
+    return _post(
+      '/groups/$groupId/members',
+      {'username': username},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Remove one member (any member). Cannot remove yourself —
+  /// leave the group instead. Returns the fresh group.
+  Future<Map<String, dynamic>> removeGroupMember(
+    String token,
+    String groupId,
+    String username,
+  ) async {
+    return _post(
+      '/groups/$groupId/members/remove',
+      {'username': username},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Leave a group. Returns {"group_id", "left": true}.
+  Future<Map<String, dynamic>> leaveGroup(String token, String groupId) async {
+    return _post(
+      '/groups/$groupId/leave',
+      {},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Set (or clear, with an empty nickname) one member's
+  /// nickname in a group (any member). Returns the fresh group.
+  Future<Map<String, dynamic>> setGroupNickname(
+    String token,
+    String groupId,
+    String username,
+    String nickname,
+  ) async {
+    return _post(
+      '/groups/$groupId/nickname',
+      {'username': username, 'nickname': nickname},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Upload a group photo: bytes + their content type, max 512 KB
+  /// (server limit). The client resizes to 512 px and encodes
+  /// WebP first (see MediaConvert.convertAvatarForUpload); the
+  /// server accepts image/webp. Returns {"has_photo": true,
+  /// "photo_version": n}.
+  Future<Map<String, dynamic>> uploadGroupPhoto(
+    String token,
+    String groupId,
+    List<int> bytes,
+    String contentType,
+  ) async {
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('${ApiConfig.baseUrl}/groups/$groupId/photo'),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': contentType,
+            },
+            body: bytes,
+          )
+          .timeout(ApiConfig.longTimeout);
+      return _decode(res);
+    } on TimeoutException {
+      throw ApiException(
+        'Server is waking up. Please try again in a moment.',
+        kind: ApiErrorKind.wakingUp,
+      );
+    } on SocketException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    } on http.ClientException {
+      throw ApiException(
+        'No connection to the server. Check your internet and try again.',
+        kind: ApiErrorKind.network,
+      );
+    }
+  }
+
+  /// Delete a group's photo. Returns {"has_photo": false,
+  /// "photo_version": n}.
+  Future<Map<String, dynamic>> deleteGroupPhoto(
+    String token,
+    String groupId,
+  ) async {
+    return _delete('/groups/$groupId/photo', token: token);
+  }
+
+  /// Create (or return the existing) invite code for a group.
+  /// Returns {"group_id", "invite_code"}. The shareable link is
+  /// `<baseUrl>/invite-group/<code>`.
+  Future<Map<String, dynamic>> createGroupInvite(
+    String token,
+    String groupId,
+  ) async {
+    return _post(
+      '/groups/$groupId/invite',
+      {},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
+  }
+
+  /// Invite preview (authed): {"group_id", "name", "member_count",
+  /// "has_photo", "photo_version", "is_member"}.
+  Future<Map<String, dynamic>> previewGroupInvite(
+    String token,
+    String code,
+  ) async {
+    return _get('/group-invite/$code', token: token);
+  }
+
+  /// Join a group through its invite code. Idempotent — joining
+  /// a group I am already in is a plain success. Returns the
+  /// fresh group.
+  Future<Map<String, dynamic>> joinGroupViaInvite(
+    String token,
+    String code,
+  ) async {
+    return _post(
+      '/group-invite/$code/join',
+      {},
+      token: token,
+      timeout: ApiConfig.longTimeout,
+    );
   }
 
   /// Send a text message to a group. The server fans it out to every

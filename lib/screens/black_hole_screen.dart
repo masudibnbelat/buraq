@@ -8,6 +8,8 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/black_hole_service.dart';
 import '../services/recovery_words.dart';
+import '../utils/time_format.dart';
+import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
@@ -48,12 +50,18 @@ class BlackHoleScreen extends StatefulWidget {
     super.key,
     required this.hiddenChats,
     required this.username,
+    required this.presence,
+    required this.presencePulse,
+    required this.pinnedIds,
     required this.onOpenChat,
-    required this.onRemove,
+    required this.onShowMenu,
     required this.onClose,
   });
 
-  /// Hidden chats at entry time (Home's `_hiddenIds`).
+  /// Hidden chats (Home's `_chats` filtered by `_hiddenIds`) —
+  /// read straight from Home on every build, never copied
+  /// locally, so a menu action (Remove from Black Hole, Delete)
+  /// refreshes the vault list at once with no extra reload.
   final List<ChatItem> hiddenChats;
 
   /// The logged-in username (Home's `_owner`) — Forgot PIN
@@ -61,11 +69,25 @@ class BlackHoleScreen extends StatefulWidget {
   /// server; the vault never sees the words otherwise.
   final String username;
 
+  /// Live online map (Home's `_presence`) — the vault row's dot
+  /// reads exactly what the normal chat row's dot reads.
+  final Map<String, bool> presence;
+
+  /// Home's repeating pulse controller for the online dot.
+  final Animation<double> presencePulse;
+
+  /// Pinned chat ids (Home's `_pinnedIds`) — a pinned hidden
+  /// chat keeps its pin mark, like the normal row.
+  final Set<String> pinnedIds;
+
   /// Open a chat (Home's `_openChat` — pushes ChatScreen).
   final Future<void> Function(ChatItem) onOpenChat;
 
-  /// Take a chat OUT of the vault (Home's `_toggleHidden`).
-  final Future<void> Function(ChatItem) onRemove;
+  /// The SAME long-press menu as a normal chat row (Home's
+  /// `_showChatMenu`) — Pin / Archive / Remove from Black Hole /
+  /// Delete chat. Home owns every action, so the vault needs no
+  /// menu code of its own.
+  final void Function(ChatItem) onShowMenu;
 
   /// Leave the vault (Home closes the overlay — the bottom
   /// navbar never went away, so this just shows the chat list).
@@ -100,14 +122,9 @@ class _BlackHoleScreenState extends State<BlackHoleScreen> {
   bool _loaded = false;
   bool _unlocked = false;
 
-  /// Local copy of the vault list — unhide removes a row here
-  /// at once (Home persists it through [widget.onRemove]).
-  late List<ChatItem> _chats;
-
   @override
   void initState() {
     super.initState();
-    _chats = List<ChatItem>.of(widget.hiddenChats);
     _load();
   }
 
@@ -118,15 +135,6 @@ class _BlackHoleScreenState extends State<BlackHoleScreen> {
       _pinSet = BlackHoleService.instance.isPinSet;
       _loaded = true;
     });
-  }
-
-  Future<void> _removeChat(ChatItem chat) async {
-    await widget.onRemove(chat);
-    if (!mounted) return;
-    setState(() => _chats.removeWhere((c) => c.id == chat.id));
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Removed from Black Hole.')));
   }
 
   void _showChangePin() {
@@ -223,11 +231,21 @@ class _BlackHoleScreenState extends State<BlackHoleScreen> {
     );
   }
 
-  /// The vault list: hidden chats, tap to open, trailing button
-  /// to take one back out. Theme colours throughout, like every
-  /// other screen — the bottom navbar below belongs to Home and
-  /// was never hidden.
+  /// The vault list (v1.8.9): hidden chats as NORMAL chat rows —
+  /// no minus button any more (the user asked it gone). Each row
+  /// is the same layout as Home's `_chatTile`: presence dot on
+  /// the avatar (green = online, grey = offline, live from
+  /// Home's `_presence`), bold name (+ pin mark), last-message
+  /// preview (clock icon for a sent request, like the main
+  /// list), message time + unread badge. Tap opens the chat;
+  /// long-press opens the SAME menu as a normal chat row (Pin /
+  /// Archive / Remove from Black Hole / Delete chat) — Home owns
+  /// every action. The vault is only a hidden place: nothing
+  /// else about the rows differs from the main list. Theme
+  /// colours throughout, like every other screen — the bottom
+  /// navbar below belongs to Home and was never hidden.
   Widget _vaultList() {
+    final chats = widget.hiddenChats;
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(
@@ -244,7 +262,7 @@ class _BlackHoleScreenState extends State<BlackHoleScreen> {
           ),
         ],
       ),
-      body: _chats.isEmpty
+      body: chats.isEmpty
           ? const Center(
               child: Padding(
                 padding: EdgeInsets.all(24),
@@ -254,46 +272,146 @@ class _BlackHoleScreenState extends State<BlackHoleScreen> {
                 ),
               ),
             )
-          : ListView.separated(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              itemCount: _chats.length,
-              separatorBuilder: (_, _) => const Divider(height: 1, indent: 72),
-              itemBuilder: (context, i) {
-                final chat = _chats[i];
-                final initial = chat.name.isNotEmpty
-                    ? chat.name[0].toUpperCase()
-                    : '?';
-                return ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: chat.avatarColor,
-                    child: Text(
-                      initial,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                  title: Text(
-                    chat.name,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: Text(
-                    chat.lastMessage.isEmpty
-                        ? '@${chat.username}'
-                        : chat.lastMessage,
+          : ListView.builder(
+              itemCount: chats.length,
+              itemBuilder: (context, i) => _vaultRow(chats[i]),
+            ),
+    );
+  }
+
+  /// One vault row — the normal chat row, value for value: the
+  /// same % sizes (capped), the same styles, the same shared
+  /// [PresenceAvatar] widget. No separators: the main list has
+  /// none either. Groups get the same teal group icon as the
+  /// main list (no presence dot for groups, same as there).
+  Widget _vaultRow(ChatItem chat) {
+    final scheme = Theme.of(context).colorScheme;
+    final avatarRadius = math.min(Responsive.wPct(context, 0.08), 34.0);
+    final nameSize = math.min(Responsive.wPct(context, 0.05), 20.0);
+    final previewSize = math.min(Responsive.wPct(context, 0.042), 17.0);
+    final timeSize = math.min(Responsive.wPct(context, 0.033), 13.0);
+    final badgeRadius = math.min(Responsive.wPct(context, 0.032), 14.0);
+    final badgeFontSize = math.min(Responsive.wPct(context, 0.032), 13.0);
+    final pinSize = math.min(Responsive.wPct(context, 0.035), 16.0);
+    final groupIconSize = math.min(Responsive.wPct(context, 0.045), 20.0);
+    final dotSize = math.min(Responsive.wPct(context, 0.045), 18.0);
+    final pinned = widget.pinnedIds.contains(chat.id);
+    return ListTile(
+      contentPadding: EdgeInsets.symmetric(
+        vertical: Responsive.hPct(context, 0.012),
+        horizontal: Responsive.wPct(context, 0.04),
+      ),
+      leading: chat.isGroup
+          ? CircleAvatar(
+              radius: avatarRadius,
+              backgroundColor: Colors.teal,
+              child: Icon(
+                Icons.group_rounded,
+                color: Colors.white,
+                size: groupIconSize,
+              ),
+            )
+          : PresenceAvatar(
+              chat: chat,
+              online: widget.presence[chat.username] ?? chat.online,
+              pulse: widget.presencePulse,
+              radius: avatarRadius,
+              dotSize: dotSize,
+            ),
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              chat.name,
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: scheme.onSurface,
+                fontSize: nameSize,
+              ),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          if (pinned) ...[
+            const SizedBox(width: 4),
+            Icon(
+              Icons.push_pin_rounded,
+              size: pinSize,
+              color: scheme.onSurfaceVariant,
+            ),
+          ],
+        ],
+      ),
+      subtitle: chat.isRequest
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.schedule_rounded,
+                  size: previewSize,
+                  color: scheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    chat.lastMessage,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: chat.unread > 0
+                          ? scheme.onSurface
+                          : scheme.onSurfaceVariant,
+                      fontWeight: chat.unread > 0
+                          ? FontWeight.w600
+                          : FontWeight.normal,
+                      fontSize: previewSize,
+                    ),
                   ),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.remove_circle_outline_rounded),
-                    tooltip: 'Remove from Black Hole',
-                    onPressed: () => _removeChat(chat),
-                  ),
-                  onTap: () => widget.onOpenChat(chat),
-                );
-              },
+                ),
+              ],
+            )
+          : Text(
+              chat.lastMessage,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: chat.unread > 0
+                    ? scheme.onSurface
+                    : scheme.onSurfaceVariant,
+                fontWeight: chat.unread > 0
+                    ? FontWeight.w600
+                    : FontWeight.normal,
+                fontSize: previewSize,
+              ),
             ),
+      trailing: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Text(
+            TimeFormat.timeLabel(chat.time),
+            style: TextStyle(
+              fontSize: timeSize,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+          if (chat.unread > 0) ...[
+            const SizedBox(height: 4),
+            CircleAvatar(
+              radius: badgeRadius,
+              backgroundColor: scheme.primary,
+              child: Text(
+                '${chat.unread}',
+                style: TextStyle(
+                  color: scheme.onPrimary,
+                  fontSize: badgeFontSize,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+      onTap: () => widget.onOpenChat(chat),
+      onLongPress: () => widget.onShowMenu(chat),
     );
   }
 }

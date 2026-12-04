@@ -221,6 +221,16 @@ class _ChatScreenState extends State<ChatScreen>
   /// for group chats only.
   GroupMeta? _groupMeta;
 
+  /// Group name + photo, refreshed from the server (v1.8.9):
+  /// the name a member set (any member may rename) and the photo
+  /// URL (with the server's ?v= version). Null = fall back to the
+  /// ChatItem Home passed in. Refreshed when Group Info closes
+  /// and live on group-meta events, so the header follows a
+  /// rename / photo change without reopening the chat.
+  String? _groupName;
+  String? _groupPhotoUrl;
+  StreamSubscription<String>? _groupMetaSub;
+
   /// Pinned messages for this chat (v1.6.23, multi-pin list —
   /// 1-1 and groups). Loaded in [_loadPersisted].
   ChatPins? _pins;
@@ -407,6 +417,15 @@ class _ChatScreenState extends State<ChatScreen>
       if (!mounted || e['chatId'] != widget.chat.id) return;
       _applyDisappearingSecs(e['seconds'] as int? ?? 0);
     });
+    // Group-meta sync (v1.8.9 / server 1.0.4): a member changed
+    // this group — refresh the header (name + photo) at once.
+    if (_isGroup) {
+      _groupMetaSub = ChatService.instance.groupMetaChanged.listen((gid) {
+        if (!mounted || gid != widget.chat.groupId) return;
+        unawaited(_refreshGroupMeta());
+      });
+      unawaited(_refreshGroupMeta());
+    }
     if (!_isNote) {
       // Groups have no friend requests — but they still need the
       // shared socket to receive group messages.
@@ -425,7 +444,39 @@ class _ChatScreenState extends State<ChatScreen>
     _scrollToBottom();
   }
 
-  String get _titleName => _displayName ?? widget.chat.name;
+  String get _titleName => _isGroup
+      ? (_groupName ?? widget.chat.name)
+      : (_displayName ?? widget.chat.name);
+
+  /// Refresh this group's name + photo from the server (v1.8.9):
+  /// a member may have renamed it or changed its photo. Also
+  /// syncs nicknames into [_groupMeta], so bubbles + the typing
+  /// label show the same names as the member list. Silent on
+  /// failure — the ChatItem values stay as the fallback.
+  Future<void> _refreshGroupMeta() async {
+    if (!_isGroup || widget.chat.groupId == null) return;
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    try {
+      final data = await ApiClient().getGroup(token, widget.chat.groupId!);
+      if (!mounted) return;
+      final name = data['name'] as String?;
+      final hasPhoto = data['has_photo'] as bool? ?? false;
+      final version = (data['photo_version'] as num?)?.toInt() ?? 0;
+      final nicks = data['nicknames'] as Map?;
+      if (nicks != null && _groupMeta != null) {
+        await _groupMeta!.syncNicknames({
+          for (final e in nicks.entries) e.key.toString(): e.value.toString(),
+        });
+      }
+      setState(() {
+        if (name != null && name.isNotEmpty) _groupName = name;
+        _groupPhotoUrl = hasPhoto
+            ? ApiClient().groupPhotoUrl(widget.chat.groupId!, version)
+            : null;
+      });
+    } catch (_) {}
+  }
 
   Future<void> _loadDisplayName() async {
     if (_isNote) return;
@@ -1619,6 +1670,7 @@ class _ChatScreenState extends State<ChatScreen>
     _callHistorySub?.cancel();
     _presenceSub?.cancel();
     _disappearingSub?.cancel();
+    _groupMetaSub?.cancel();
     _presenceTimer?.cancel();
     _presencePulse.dispose();
     // Do NOT dispose _live: ChatService is a shared singleton — the
@@ -1744,6 +1796,10 @@ class _ChatScreenState extends State<ChatScreen>
       context,
       MaterialPageRoute(builder: (_) => GroupInfoScreen(chat: widget.chat)),
     );
+    // Group Info may have renamed the group / changed its photo /
+    // members — refresh the header at once (v1.8.9), so the new
+    // name and photo show without reopening the chat.
+    if (mounted) unawaited(_refreshGroupMeta());
     if (jumpId != null && jumpId.isNotEmpty && mounted) {
       unawaited(_jumpToMessage(jumpId));
     }
@@ -3879,10 +3935,14 @@ class _ChatScreenState extends State<ChatScreen>
             if (_isGroup)
               GestureDetector(
                 onTap: _openGroupInfo,
-                child: CircleAvatar(
+                // Group photo (v1.8.9): the same GroupAvatar the
+                // chat list and the group profile use — server
+                // photo when the group has one, else the teal +
+                // group icon. The old CircleAvatar here was one of
+                // the three different renderings.
+                child: GroupAvatar(
+                  imageUrl: _groupPhotoUrl ?? widget.chat.avatarUrl,
                   radius: narrow ? 16 : 18,
-                  backgroundColor: widget.chat.avatarColor,
-                  child: const Icon(Icons.group_rounded, color: Colors.white),
                 ),
               )
             else
@@ -4162,7 +4222,7 @@ class _ChatScreenState extends State<ChatScreen>
                   children: [
                     _messages.isEmpty
                         ? EmptyState(
-                            icon: Icons.chat_bubble_outline_rounded,
+                            useLogo: true,
                             title: _isNote ? 'No notes yet' : 'No messages yet',
                             subtitle: _isNote
                                 ? 'Write yourself a note — it stays on this phone.'

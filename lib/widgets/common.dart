@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import '../models/models.dart';
 import '../theme/app_theme.dart';
 import 'responsive.dart';
 
@@ -245,16 +247,81 @@ class PresenceDot extends StatelessWidget {
   }
 }
 
+/// Chat-tile avatar (moved here from home_screen.dart, v1.8.9):
+/// the contact's [UserAvatar] with the shared [PresenceDot]
+/// overlaid on the DP's bottom-right corner — the SAME widget
+/// the Home list and the Black Hole vault rows both use, so a
+/// vault row shows presence exactly like a normal chat row.
+/// The dot only renders for real 1-1 chats — never for Note to
+/// self (empty username). v1.6.0: pending outgoing requests DO
+/// get a dot; only the empty username is excluded. [radius] is
+/// the explicit tile radius (UserAvatar's own default 24 is
+/// untouched — other screens rely on it); [dotSize] is the
+/// bigger home dot, with boxSize = dotSize * 2 (PresenceDot's
+/// defaults are untouched — the chat header keeps dotSize 13 /
+/// boxSize 25).
+class PresenceAvatar extends StatelessWidget {
+  const PresenceAvatar({
+    super.key,
+    required this.chat,
+    required this.online,
+    required this.pulse,
+    this.radius = 24,
+    this.dotSize = 13,
+  });
+  final ChatItem chat;
+  final bool online;
+  final Animation<double> pulse;
+  final double radius;
+  final double dotSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final avatar = UserAvatar(
+      name: chat.name,
+      color: chat.avatarColor,
+      radius: radius,
+      imageUrl: chat.avatarUrl,
+      imageFile: chat.avatarPath != null ? File(chat.avatarPath!) : null,
+    );
+    // v1.6.0: only Note to self (empty username) has no dot —
+    // pending requests are 1-1 chats and show the dot too.
+    if (chat.username.isEmpty) return avatar;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        avatar,
+        Positioned(
+          right: 0,
+          bottom: 0,
+          child: PresenceDot(
+            online: online,
+            pulse: pulse,
+            dotSize: dotSize,
+            boxSize: dotSize * 2,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class EmptyState extends StatelessWidget {
   const EmptyState({
     super.key,
-    required this.icon,
+    this.icon,
     required this.title,
     required this.subtitle,
-  });
-  final IconData icon;
+    this.useLogo = false,
+  }) : assert(icon != null || useLogo, 'EmptyState needs an icon or useLogo');
+  final IconData? icon;
   final String title;
   final String subtitle;
+
+  /// True = the big middle mark is the app's own eye logo
+  /// (theme-aware, like the splash) instead of a generic icon.
+  /// Used by the empty chat state (DM + group).
+  final bool useLogo;
 
   @override
   Widget build(BuildContext context) {
@@ -269,11 +336,20 @@ class EmptyState extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                icon,
-                size: 56,
-                color: Theme.of(context).colorScheme.primary,
-              ),
+              if (useLogo)
+                SvgPicture.asset(
+                  Theme.of(context).brightness == Brightness.dark
+                      ? 'assets/app_logo_white.svg'
+                      : 'assets/app_logo.svg',
+                  width: 56,
+                  height: 56,
+                )
+              else
+                Icon(
+                  icon,
+                  size: 56,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
               const SizedBox(height: 16),
               Text(
                 title,
@@ -289,6 +365,76 @@ class EmptyState extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Group photo, one source of truth (v1.8.9): the server photo
+/// URL (with `?v=` version) when the group has one, else the same
+/// teal circle + group icon everywhere. The chat list, the inbox
+/// header and the group profile all use this widget, so the three
+/// places can never drift apart again — the old code rendered
+/// three different things (teal + group icon in the list, teal +
+/// group icon via avatarColor in the header, and a
+/// primaryContainer initial-letter circle in the profile), which
+/// is the "different picture in every place" bug.
+class GroupAvatar extends StatefulWidget {
+  const GroupAvatar({super.key, this.imageUrl, this.radius = 24});
+  final String? imageUrl;
+  final double radius;
+
+  @override
+  State<GroupAvatar> createState() => _GroupAvatarState();
+}
+
+class _GroupAvatarState extends State<GroupAvatar> {
+  bool _imageFailed = false;
+
+  @override
+  void didUpdateWidget(GroupAvatar old) {
+    super.didUpdateWidget(old);
+    // A different photo URL gets a fresh load attempt — and the
+    // OLD image is evicted from Flutter's image cache, otherwise
+    // the cache (keyed by URL) keeps painting the old photo even
+    // though the URL's cache-busting query changed (same rule as
+    // UserAvatar, v1.4.12).
+    if (old.imageUrl != widget.imageUrl) {
+      _imageFailed = false;
+      if (old.imageUrl != null) {
+        try {
+          NetworkImage(old.imageUrl!).evict();
+        } catch (_) {}
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.imageUrl == null || _imageFailed) {
+      return CircleAvatar(
+        radius: widget.radius,
+        backgroundColor: Colors.teal,
+        child: Icon(
+          Icons.group_rounded,
+          color: Colors.white,
+          size: widget.radius * 0.9,
+        ),
+      );
+    }
+    return ClipOval(
+      child: Image.network(
+        widget.imageUrl!,
+        width: widget.radius * 2,
+        height: widget.radius * 2,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) {
+          // A failed load falls back to the icon on the next frame.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) setState(() => _imageFailed = true);
+          });
+          return const SizedBox.shrink();
+        },
       ),
     );
   }

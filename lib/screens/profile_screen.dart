@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -10,9 +11,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
 import '../services/chat_pins.dart';
 import '../services/chat_service.dart';
+import '../services/friend_requests.dart';
 import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
@@ -925,38 +928,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   /// One round action button with a label under it (visitor
-  /// profile): Message / Audio call / Video call.
+  /// profile): Message / Audio call / Video call. The member
+  /// profile modal uses the same [ProfileActionButton] widget.
   Widget _actionButton({
     required IconData icon,
     required String label,
     required VoidCallback onTap,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-    final size = Responsive.wPct(context, 0.15).clamp(52.0, 64.0).toDouble();
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        InkWell(
-          onTap: onTap,
-          customBorder: const CircleBorder(),
-          child: Container(
-            width: size,
-            height: size,
-            decoration: BoxDecoration(
-              color: scheme.primaryContainer,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(icon, color: scheme.onPrimaryContainer, size: 26),
-          ),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          label,
-          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
-        ),
-      ],
-    );
-  }
+  }) => ProfileActionButton(icon: icon, label: label, onTap: onTap);
 
   @override
   Widget build(BuildContext context) {
@@ -1114,6 +1092,408 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     onPressed: _editName,
                   ),
                 ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One round action button with a label under it: Message /
+/// Audio call / Video call. The profile page's design, shared
+/// with the member profile modal below so both look the same.
+class ProfileActionButton extends StatelessWidget {
+  const ProfileActionButton({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final size = Responsive.wPct(context, 0.15).clamp(52.0, 64.0).toDouble();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        InkWell(
+          onTap: onTap,
+          customBorder: const CircleBorder(),
+          child: Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              color: scheme.primaryContainer,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(icon, color: scheme.onPrimaryContainer, size: 26),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          label,
+          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
+        ),
+      ],
+    );
+  }
+}
+
+/// Member profile modal (v1.8.9): tapping any group member's
+/// photo opens this bottom sheet. It uses the NORMAL profile
+/// design — the same big photo, display name, @username and
+/// Message / Audio / Video buttons as the profile view — plus
+/// one conditional element based on whether the member is
+/// already a friend (buddie):
+/// * not a friend: an "Add to buddie request" button — the
+///   request arrives in their Request filter (accept / delete).
+/// * already a friend: a "buddie" name tag instead of the
+///   request button, plus a "Delete buddie" option (confirmed
+///   first; after deleting they no longer show in the buddie list).
+Future<void> showMemberProfileModal(
+  BuildContext context, {
+  required String username,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+    ),
+    builder: (_) =>
+        _MemberProfileModal(username: username, parentContext: context),
+  );
+}
+
+class _MemberProfileModal extends StatefulWidget {
+  const _MemberProfileModal({
+    required this.username,
+    required this.parentContext,
+  });
+  final String username;
+
+  /// The context that opened the modal — navigation (chat, call)
+  /// pushes from here after the sheet pops, so the new screen
+  /// does not sit on top of the sheet.
+  final BuildContext parentContext;
+
+  @override
+  State<_MemberProfileModal> createState() => _MemberProfileModalState();
+}
+
+class _MemberProfileModalState extends State<_MemberProfileModal> {
+  String get _username => widget.username;
+  String get _me => AuthService.instance.username ?? '';
+  bool get _isSelf => _username == _me;
+
+  String _displayName = '';
+  bool _hasAvatar = false;
+  String? _avatarPath;
+  bool _loading = true;
+  bool _isFriend = false;
+  bool _hasOutgoing = false;
+  bool _hasIncoming = false;
+  bool _requestSent = false;
+  bool _sendingRequest = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _displayName = _username;
+    _load();
+  }
+
+  Future<void> _load() async {
+    await FriendRequestStore.instance.load();
+    final store = FriendRequestStore.instance;
+    final prefs = await SharedPreferences.getInstance();
+    // A local rename (from the chat menu or the profile page)
+    // wins over the server name — same rule as the chat header.
+    final local = prefs.getString(
+      '${ChatScreen.displayNameKeyPrefix}$_username',
+    );
+    final savedPath = await AvatarCache.instance.localPath(_username);
+    var displayName = _username;
+    var hasAvatar = false;
+    try {
+      final data = await ApiClient().getProfile(_username);
+      hasAvatar = data['has_avatar'] as bool? ?? false;
+      final remote = data['display_name'] as String?;
+      if (remote != null && remote.trim().isNotEmpty) {
+        displayName = remote;
+      }
+    } catch (_) {
+      // Offline or unknown user — the username itself is the name.
+    }
+    if (!mounted) return;
+    setState(() {
+      if (local != null && local.isNotEmpty) displayName = local;
+      _displayName = displayName;
+      _hasAvatar = hasAvatar;
+      _avatarPath = savedPath;
+      _isFriend = store.isAccepted(_username);
+      _hasOutgoing = store.outgoingPending.contains(_username);
+      _hasIncoming = store.hasIncoming(_username);
+      _loading = false;
+    });
+  }
+
+  void _openChat() {
+    final chat = ChatItem(
+      id: 'live-$_username',
+      name: _displayName,
+      username: _username,
+      lastMessage: '',
+      time: DateTime.now(),
+      avatarColor: Colors.teal,
+    );
+    Navigator.pop(context);
+    Navigator.push(
+      widget.parentContext,
+      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    );
+  }
+
+  Future<void> _startCall({required bool isVideo}) async {
+    final ok = await CallService.instance.startCall(
+      peerUsername: _username,
+      peerDisplayName: _displayName,
+      isVideo: isVideo,
+    );
+    if (!ok) {
+      if (mounted) {
+        showInfoSnack(
+          context,
+          CallService.instance.lastError.isEmpty
+              ? 'Could not start the call. Check mic/camera permission.'
+              : CallService.instance.lastError,
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    Navigator.pop(context);
+    if (!widget.parentContext.mounted) return;
+    Navigator.push(
+      widget.parentContext,
+      MaterialPageRoute(builder: (_) => const CallScreen()),
+    );
+  }
+
+  /// Send a buddie (friend) request: the same 'request' envelope
+  /// a first message sends, with a short greeting as its text —
+  /// it arrives in their Request filter with Accept / Delete,
+  /// exactly like a request sent from a chat.
+  Future<void> _sendBuddieRequest() async {
+    if (_sendingRequest) return;
+    setState(() => _sendingRequest = true);
+    try {
+      ChatService.instance.send(
+        toUsername: _username,
+        text: "Hi! I'd like to add you as a buddie.",
+        kind: 'request',
+      );
+      await FriendRequestStore.instance.markOutgoing(_username);
+      if (!mounted) return;
+      setState(() {
+        _requestSent = true;
+        _hasOutgoing = true;
+        _sendingRequest = false;
+      });
+      showInfoSnack(context, 'Buddie request sent.');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _sendingRequest = false);
+      showInfoSnack(context, 'Could not send the request. Try again.');
+    }
+  }
+
+  /// Delete this buddie (friend): confirmed first, like the
+  /// app's other delete confirmations. The person leaves the
+  /// buddie list at once (FriendRequestStore.removeContact) —
+  /// the Buddies tab reads the same accepted set.
+  Future<void> _deleteBuddie() async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete buddie?'),
+        content: Text('@$_username will no longer be in your buddie list.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          BuraqPillButton(
+            label: 'Delete',
+            onPressed: () => Navigator.pop(ctx, true),
+            variant: BuraqPillVariant.danger,
+          ),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    await FriendRequestStore.instance.removeContact(_username);
+    if (!mounted) return;
+    Navigator.pop(context);
+    if (widget.parentContext.mounted) {
+      showInfoSnack(widget.parentContext, 'Buddie deleted.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final avatarRadius = Responsive.avatarRadiusPct(context, 56);
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // Drag handle.
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: scheme.outlineVariant,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            // Photo on top — same big avatar as the profile view
+            // (visitor = teal, like the chat list).
+            UserAvatar(
+              name: _displayName,
+              color: Colors.teal,
+              radius: avatarRadius,
+              imageUrl: _hasAvatar ? ApiClient().avatarUrl(_username) : null,
+              imageFile: _avatarPath != null ? File(_avatarPath!) : null,
+            ),
+            const SizedBox(height: 12),
+            // Display name below the photo, username below that.
+            _loading
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Text(
+                    _displayName,
+                    style: Theme.of(context).textTheme.headlineSmall,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+            const SizedBox(height: 2),
+            Text(
+              '@$_username',
+              style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 15),
+            ),
+            if (!_isSelf) ...[
+              SizedBox(height: Responsive.heightOf(context) * 0.02),
+              // Message / Audio / Video — same buttons as the
+              // profile view.
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  ProfileActionButton(
+                    icon: Icons.message_rounded,
+                    label: 'Message',
+                    onTap: _openChat,
+                  ),
+                  SizedBox(width: Responsive.widthOf(context) * 0.08),
+                  ProfileActionButton(
+                    icon: Icons.call_rounded,
+                    label: 'Audio',
+                    onTap: () => _startCall(isVideo: false),
+                  ),
+                  SizedBox(width: Responsive.widthOf(context) * 0.08),
+                  ProfileActionButton(
+                    icon: Icons.videocam_rounded,
+                    label: 'Video',
+                    onTap: () => _startCall(isVideo: true),
+                  ),
+                ],
+              ),
+            ] else ...[
+              const SizedBox(height: 8),
+              Text(
+                'This is you',
+                style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14),
+              ),
+            ],
+            SizedBox(height: Responsive.heightOf(context) * 0.025),
+            // Conditional element: friend or not.
+            if (_isFriend) ...[
+              // Already a friend: a "buddie" name tag instead of
+              // the request button…
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.check_rounded,
+                      size: 16,
+                      color: scheme.onPrimaryContainer,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'buddie',
+                      style: TextStyle(
+                        color: scheme.onPrimaryContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              // …plus a "Delete buddie" option.
+              TextButton.icon(
+                onPressed: _deleteBuddie,
+                icon: const Icon(Icons.person_remove_rounded, size: 20),
+                label: const Text('Delete buddie'),
+                style: TextButton.styleFrom(foregroundColor: scheme.error),
+              ),
+            ] else if (!_isSelf && _hasIncoming) ...[
+              Text(
+                'They sent you a request — accept it from the Request filter.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: scheme.onSurfaceVariant),
+              ),
+            ] else if (!_isSelf && (_hasOutgoing || _requestSent)) ...[
+              BuraqPillButton(
+                icon: Icons.check_rounded,
+                label: 'Request sent',
+                onPressed: null,
+                variant: BuraqPillVariant.neutral,
+                fullWidth: true,
+                large: true,
+              ),
+            ] else if (!_isSelf) ...[
+              BuraqPillButton(
+                icon: Icons.person_add_rounded,
+                label: 'Add to buddie request',
+                onPressed: _sendingRequest ? null : _sendBuddieRequest,
+                variant: BuraqPillVariant.primary,
+                fullWidth: true,
+                large: true,
+                busy: _sendingRequest,
               ),
             ],
           ],

@@ -272,6 +272,16 @@ class ChatService {
   Stream<Map<String, dynamic>> get disappearingChanged =>
       _disappearingController.stream;
 
+  /// Group-meta sync (v1.8.9 / server 1.0.4): one group id per
+  /// received 'group-meta' envelope — a member changed the group
+  /// (rename, photo, members, nickname). Listeners refresh the
+  /// group from /groups/mine (Home) or /groups/:id (an open
+  /// chat). Never a bubble: the envelope is intercepted in
+  /// _onFrame and never reaches the incoming LiveMessage stream.
+  final StreamController<String> _groupMetaController =
+      StreamController<String>.broadcast();
+  Stream<String> get groupMetaChanged => _groupMetaController.stream;
+
   /// Recovery warnings the server sends on connect.
   Stream<String> get warnings => _warningsController.stream;
 
@@ -998,6 +1008,26 @@ class ChatService {
           }
           return;
         }
+        // Group-meta sync (v1.8.9 / server 1.0.4): a member
+        // changed the group (rename, photo, members, nickname).
+        // Intercept here, BEFORE the LiveMessage stream — Home
+        // and ChatScreen must never see this as a bubble, a
+        // notification or a tone. Emit the group id on
+        // [groupMetaChanged]; listeners refresh from the server.
+        // Ack so the server deletes its stored copy, then return.
+        // No sendDelivered: there is no message to tick.
+        if (decoded.$2 == 'group-meta') {
+          final groupId = decoded.$7;
+          if (groupId != null && groupId.isNotEmpty) {
+            _groupMetaController.add(groupId);
+          }
+          if (id.isNotEmpty) {
+            try {
+              _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
+            } catch (_) {}
+          }
+          return;
+        }
         _incomingController.add(
           LiveMessage(
             fromUserId: data['from'] as String? ?? 'unknown',
@@ -1277,6 +1307,7 @@ class ChatService {
     _peerRingingController.close();
     _presenceController.close();
     _disappearingController.close();
+    _groupMetaController.close();
     connected.dispose();
   }
 }

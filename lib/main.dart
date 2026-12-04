@@ -13,11 +13,13 @@ import 'screens/calls_screen.dart';
 import 'screens/chat_screen.dart';
 import 'screens/welcome_screen.dart';
 import 'screens/home_screen.dart';
+import 'services/api_client.dart';
 import 'services/app_lock_service.dart';
 import 'services/auth_service.dart';
 import 'services/battery_optimization_service.dart';
 import 'services/call_service.dart';
 import 'services/chat_service.dart';
+import 'services/deep_link_service.dart';
 import 'services/fcm_service.dart';
 import 'services/friend_requests.dart';
 import 'services/notification_service.dart';
@@ -75,7 +77,7 @@ String _fcmSenderName(Map<String, dynamic> data) =>
     data['from_name'] as String? ??
     data['from_user'] as String? ??
     data['from'] as String? ??
-    'tabut';
+    'Tabut';
 
 /// Sender username out of an FCM data map (v1.4.23): same
 /// `from_user`-first, `from`-fallback rule as [_fcmSenderName].
@@ -601,6 +603,67 @@ Future<ChatItem?> _chatForNotification(String chatId) async {
   );
 }
 
+/// Handle a pending deep link (v1.8.9): the browser group-invite
+/// page's "Open in Tabut" button (tabut://group-invite/<code>).
+/// Joins the group through the invite code and opens its chat.
+/// No-ops when there is no link, when it is not a group invite,
+/// or when the app is not logged in — the link stays pending in
+/// MainActivity for the next check (after login or unlock), so it
+/// is never lost. Callers must only call this when the app is
+/// unlocked (initState / resume / unlock / login-success below).
+Future<void> _handlePendingDeepLink() async {
+  final link = await DeepLinkService.pendingLink();
+  if (link == null) return;
+  final code = DeepLinkService.groupInviteCode(link);
+  if (code == null) {
+    await DeepLinkService.clearPendingLink();
+    return;
+  }
+  final auth = AuthService.instance;
+  if (!auth.isLoggedIn || auth.token == null) return;
+  try {
+    final group = await ApiClient().joinGroupViaInvite(auth.token!, code);
+    final groupId = group['group_id'] as String? ?? '';
+    if (groupId.isEmpty) {
+      await DeepLinkService.clearPendingLink();
+      return;
+    }
+    await DeepLinkService.clearPendingLink();
+    final members = (group['members'] as List? ?? [])
+        .map((e) => e.toString())
+        .toList();
+    final hasPhoto = group['has_photo'] as bool? ?? false;
+    final photoVersion = (group['photo_version'] as num?)?.toInt() ?? 0;
+    final chat = ChatItem(
+      id: 'group-$groupId',
+      name: group['name'] as String? ?? 'Group',
+      username: '',
+      lastMessage: '',
+      time: DateTime.now(),
+      avatarColor: Colors.teal,
+      isGroup: true,
+      groupId: groupId,
+      members: members,
+      avatarUrl: hasPhoto
+          ? ApiClient().groupPhotoUrl(groupId, photoVersion)
+          : null,
+    );
+    navigatorKey.currentState?.push(
+      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    );
+  } on ApiException catch (e) {
+    await DeepLinkService.clearPendingLink();
+    final ctx = navigatorKey.currentContext;
+    if (ctx != null) {
+      ScaffoldMessenger.of(
+        ctx,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  } catch (_) {
+    await DeepLinkService.clearPendingLink();
+  }
+}
+
 /// The very first frame: branded, not a white void. v1.6.24: it
 /// follows the SAVED theme — dark = dark bg + white logo (as
 /// before), light = white bg + black logo. The theme is resolved
@@ -616,7 +679,7 @@ class _LoadingApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'tabut',
+      title: 'Tabut',
       debugShowCheckedModeBanner: false,
       home: Scaffold(
         backgroundColor: isDark ? AppColors.pageDark : Colors.white,
@@ -731,6 +794,12 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       // call was ringing — adopt the stored pending call instead
       // of sitting on Home.
       unawaited(_drainPendingIncomingCall());
+      // v1.8.9: opened from a browser group-invite link
+      // (tabut://group-invite/<code>) — joins the group and
+      // opens its chat. Only when logged in and not locked; the
+      // link stays pending otherwise and is picked up after
+      // unlock / login.
+      if (_loggedIn && !_locked) unawaited(_handlePendingDeepLink());
     });
   }
 
@@ -1000,6 +1069,10 @@ class _SignalCloneAppState extends State<SignalCloneApp>
           DateTime.now().difference(at).inSeconds >= delay) {
         if (mounted) setState(() => _locked = true);
       }
+      // v1.8.9: came back from the browser with a group-invite
+      // link — only when logged in and not locked; the link stays
+      // pending otherwise and is picked up after unlock.
+      if (_loggedIn && !_locked) unawaited(_handlePendingDeepLink());
     }
   }
 
@@ -1034,7 +1107,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       valueListenable: themeController,
       builder: (context, settings, _) {
         return MaterialApp(
-          title: 'tabut',
+          title: 'Tabut',
           debugShowCheckedModeBanner: false,
           navigatorKey: navigatorKey,
           navigatorObservers: [routeObserver],
@@ -1045,7 +1118,13 @@ class _SignalCloneAppState extends State<SignalCloneApp>
               ? _locked
                     ? AppLockScreen(
                         mode: AppLockMode.unlock,
-                        onSuccess: () => setState(() => _locked = false),
+                        onSuccess: () {
+                          setState(() => _locked = false);
+                          // v1.8.9: a group-invite link that arrived
+                          // while the app was locked — handle it now
+                          // that the app is unlocked.
+                          unawaited(_handlePendingDeepLink());
+                        },
                       )
                     : HomeScreen(
                         themeController: themeController,
@@ -1074,6 +1153,10 @@ class _SignalCloneAppState extends State<SignalCloneApp>
                       // the next backgrounding, not immediately.
                       _locked = false;
                     });
+                    // v1.8.9: a group-invite link that arrived while
+                    // logged out — handle it now that there is a
+                    // session.
+                    unawaited(_handlePendingDeepLink());
                     // v1.6.0 (item 9): the full-screen-intent prompt
                     // only runs for logged-in users — offer it now
                     // that there is a session (once ever; the flag

@@ -19,6 +19,18 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Deep link (v1.8.9): the browser group-invite page's
+                 "Open in Tabut" button (tabut://group-invite/<code>)
+                 and any tabut:// / buraq:// group-invite link open
+                 the app and deliver the URI to MainActivity, which
+                 holds it for Dart (channel "burak/deeplink"). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tabut" android:host="group-invite" />
+                <data android:scheme="buraq" android:host="group-invite" />
+            </intent-filter>
         </activity>
         <meta-data
             android:name="flutterEmbedding"

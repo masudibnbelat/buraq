@@ -550,6 +550,52 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        // Deep link (channel "burak/deeplink", v1.8.9): the
+        // browser group-invite page's "Open in Tabut" button
+        // (tabut://group-invite/<code>) delivers the URI here.
+        // The link is HELD until Dart reads it — getPendingLink
+        // only peeks, clearPendingLink drops it after handling —
+        // so a link that arrives while the app is locked or logged
+        // out is never lost: Dart checks again after unlock /
+        // login (main.dart). onNewIntent catches a link that
+        // arrives while the app is already running.
+        deeplinkChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "burak/deeplink",
+        ).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getPendingLink" -> result.success(pendingDeepLink)
+                    "clearPendingLink" -> {
+                        pendingDeepLink = null
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        captureDeepLink(intent)
+    }
+
+    // Deep link (v1.8.9): keep a tabut:// / buraq:// link that
+    // arrived with the launch or a later intent, for Dart to read
+    // through the "burak/deeplink" channel. Only group-invite
+    // links are kept — anything else is ignored here and dropped
+    // by Dart on its first check.
+    private var pendingDeepLink: String? = null
+    private var deeplinkChannel: MethodChannel? = null
+
+    private fun captureDeepLink(intent: Intent?) {
+        val data = intent?.dataString ?: return
+        if (data.startsWith("tabut://") || data.startsWith("buraq://")) {
+            pendingDeepLink = data
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDeepLink(intent)
     }
 
     // -- Native ringtones (v1.4.14) ----------------------------------

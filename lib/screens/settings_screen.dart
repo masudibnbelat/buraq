@@ -1733,7 +1733,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ? 'assets/app_logo_white.svg'
                           : 'assets/app_logo.svg',
                     ),
-                    title: 'tabut',
+                    title: 'Tabut',
                     titleSize: 14,
                     subtitle: 'v$_appVersion',
                     subtitleSize: 11,

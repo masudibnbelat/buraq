@@ -35,6 +35,34 @@ String? parseBuraqUserLink(String scanned) {
   return null;
 }
 
+/// Parse a scanned Tabut GROUP invite code. Returns the invite
+/// code, or null when the text is not a group invite. (The
+/// payload scheme stays `buraq://group-invite/<code>` — technical,
+/// not user-visible.)
+///
+/// Accepted forms:
+///   * `buraq://group-invite/<code>` — what group QR codes encode
+///     now (the resolvable in-app identifier, same scheme as users).
+///   * `https://<host>/invite-group/<code>` — the shared invite
+///     link (the server serves a join page at that URL).
+///
+/// The QR scanner (QrScanScreen) calls this first, then joins the
+/// group through POST /group-invite/:code/join and opens the group
+/// chat. An unknown code shows a plain message instead of opening
+/// a dead chat.
+String? parseGroupInviteLink(String scanned) {
+  final text = scanned.trim();
+  const scheme = 'buraq://group-invite/';
+  if (text.startsWith(scheme)) {
+    final code = text.substring(scheme.length).trim();
+    if (code.isNotEmpty) return code;
+    return null;
+  }
+  final invite = RegExp(r'/invite-group/([A-Za-z0-9]+)/?$').firstMatch(text);
+  if (invite != null) return invite.group(1);
+  return null;
+}
+
 /// Full-screen QR view for MY invite code. The QR is the real
 /// QrImageView of `buraq://user/<username>` — scanning it identifies
 /// the user (see [parseBuraqUserLink]); it used to encode an https

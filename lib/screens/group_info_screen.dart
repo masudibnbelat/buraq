@@ -2,8 +2,13 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/api_config.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
@@ -11,22 +16,25 @@ import '../services/chat_pins.dart';
 import '../services/friend_requests.dart';
 import '../services/group_meta.dart';
 import '../services/local_db.dart';
+import '../services/media_convert.dart';
 import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'group_call_screen.dart';
+import 'profile_screen.dart';
 
 /// Group profile page (v1.4.12): tap a group header to get here.
 /// Avatar + name + member count, members with roles, admin actions,
 /// media & files, mute, pin display, leave.
 ///
-/// HONEST LIMIT: the server (v0.6.4) has NO group-management
-/// endpoints — only create / list / send-message. Roles, renames,
-/// adds and removes are enforced locally (GroupMeta) and the page
-/// says so; a member added here does not receive group messages
-/// until the server gains an add-member endpoint. Group calls and
-/// read receipts DO work across phones (peer-to-peer signals).
+/// SERVER IS THE SOURCE OF TRUTH (v1.8.9 / server 1.0.4): renames,
+/// adds/removes, nicknames, the photo and invites now live on the
+/// server — EVERY member can change them (no admin gate), and
+/// every member's phone sees the same values. A member added here
+/// receives the group's messages for real, a removed member stops
+/// receiving them, and a leaver is really gone. Group calls and
+/// read receipts work across phones (peer-to-peer signals).
 class GroupInfoScreen extends StatefulWidget {
   const GroupInfoScreen({super.key, required this.chat});
   final ChatItem chat;
@@ -53,12 +61,33 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
 
   String get _me => AuthService.instance.username ?? '';
   String get _groupId => widget.chat.groupId ?? widget.chat.id;
-  bool get _iAmAdmin => _meta?.isAdmin(_me) ?? false;
 
-  List<String> get _members =>
-      _meta?.visibleMembers(widget.chat.members) ?? widget.chat.members;
+  /// Members from the server (v1.8.9) — the ChatItem list is only
+  /// the fallback until the first refresh lands.
+  List<String> get _members => _serverMembers ?? widget.chat.members;
+  List<String>? _serverMembers;
 
-  String get _displayName => _meta?.nameOverride ?? widget.chat.name;
+  /// Name from the server (v1.8.9) — the ChatItem name is only the
+  /// fallback until the first refresh lands.
+  String get _displayName => (_serverName != null && _serverName!.isNotEmpty)
+      ? _serverName!
+      : widget.chat.name;
+  String? _serverName;
+
+  /// Group photo URL (v1.8.9): the server photo with its ?v=
+  /// version, or null when the group has no photo yet.
+  String? _photoUrl;
+
+  /// Stable invite code for this group (v1.8.9) — one per group,
+  /// fetched once on open so the invite row + QR modal never wait
+  /// on the network when opened.
+  String? _inviteCode;
+
+  /// Shareable invite link for this group, or null until the code
+  /// is fetched.
+  String? get _inviteLink => _inviteCode == null
+      ? null
+      : '${ApiConfig.baseUrl}/invite-group/$_inviteCode';
 
   @override
   void initState() {
@@ -106,6 +135,50 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       _meta = meta;
       _pins = pins;
     });
+    await _refreshFromServer();
+  }
+
+  /// Fresh name / members / nicknames / photo from the server
+  /// (v1.8.9): the server is the source of truth now — a rename,
+  /// add, nickname or photo change on another phone shows here on
+  /// every open. Silent on failure — the ChatItem values stay as
+  /// the fallback.
+  Future<void> _refreshFromServer() async {
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    try {
+      final data = await ApiClient().getGroup(token, _groupId);
+      final members = (data['members'] as List? ?? [])
+          .map((e) => e.toString())
+          .toList();
+      final nicks = <String, String>{
+        for (final e in (data['nicknames'] as Map? ?? {}).entries)
+          e.key.toString(): e.value.toString(),
+      };
+      final hasPhoto = data['has_photo'] as bool? ?? false;
+      final version = (data['photo_version'] as num?)?.toInt() ?? 0;
+      if (_meta != null) await _meta!.syncNicknames(nicks);
+      if (!mounted) return;
+      setState(() {
+        _serverName = data['name'] as String?;
+        _serverMembers = members;
+        _photoUrl = hasPhoto
+            ? ApiClient().groupPhotoUrl(_groupId, version)
+            : null;
+      });
+    } catch (_) {
+      // Offline: the ChatItem values stay as the fallback.
+    }
+    // The invite code (stable per group) — fetched once, so the
+    // invite row + QR modal never wait on the network when opened.
+    if (_inviteCode == null) {
+      try {
+        final invite = await ApiClient().createGroupInvite(token, _groupId);
+        if (mounted) {
+          setState(() => _inviteCode = invite['invite_code'] as String?);
+        }
+      } catch (_) {}
+    }
   }
 
   /// Pinned-messages modal (v1.6.23): tap a pinned message to
@@ -133,7 +206,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Future<void> _rename() async {
-    if (!_iAmAdmin) return;
+    // Any member may rename (v1.8.9) — no admin gate. The server
+    // is the source of truth, so the new name shows in the chat
+    // list, the inbox header and on every member's phone.
     final ctrl = TextEditingController(text: _displayName);
     final name = await showDialog<String?>(
       context: context,
@@ -161,13 +236,27 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       ),
     );
     if (name == null || name.isEmpty || !mounted) return;
-    await _meta!.setNameOverride(name);
-    setState(() {});
-    showInfoSnack(context, 'Name changed on this phone.');
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    try {
+      final data = await ApiClient().renameGroup(token, _groupId, name);
+      if (!mounted) return;
+      setState(() => _serverName = data['name'] as String? ?? name);
+      showInfoSnack(context, 'Group name changed.');
+    } on ApiException catch (e) {
+      if (mounted) showInfoSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not change the name. Try again.');
+      }
+    }
   }
 
   Future<void> _addMembers() async {
-    if (!_iAmAdmin) return;
+    // Any member may add (v1.8.9) — including re-adding a member
+    // who was removed: they are simply not in the member list any
+    // more, so the friend picker offers them again. The server
+    // adds them for real, so they receive the group's messages.
     await FriendRequestStore.instance.load();
     final friends = FriendRequestStore.instance.accepted
         .where((u) => u != _me && !_members.contains(u))
@@ -189,15 +278,35 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       builder: (ctx) => FriendPickDialog(friends: friends),
     );
     if (picked == null || picked.isEmpty || !mounted) return;
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    var added = 0;
+    var failed = '';
     for (final u in picked) {
-      await _meta!.addLocalMember(u);
+      try {
+        await ApiClient().addGroupMember(token, _groupId, u);
+        added++;
+      } on ApiException catch (e) {
+        failed = e.message;
+      } catch (_) {
+        failed = 'Could not add @$u.';
+      }
     }
-    setState(() {});
-    showInfoSnack(context, 'Added on this phone.');
+    await _refreshFromServer();
+    if (!mounted) return;
+    if (added > 0) {
+      showInfoSnack(
+        context,
+        added == 1 ? 'Member added.' : '$added members added.',
+      );
+    } else if (failed.isNotEmpty) {
+      showInfoSnack(context, failed);
+    }
   }
 
   Future<void> _toggleAdmin(String username) async {
-    if (!_iAmAdmin) return;
+    // Any member may promote / demote (v1.8.9) — the admin label
+    // gates nothing any more.
     final isAdmin = _meta!.isAdmin(username);
     if (!isAdmin) {
       await _meta!.setAdmin(username, true);
@@ -219,19 +328,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Future<void> _removeMember(String username) async {
-    if (!_iAmAdmin || username == _me) return;
-    // Last-admin guard: removing the only admin would leave the
-    // group with no admin at all.
-    if (!_meta!.canRemove(username)) {
-      showInfoSnack(context, 'A group must keep at least one admin.');
-      return;
-    }
+    // Any member may remove any member (v1.8.9) — no admin gate,
+    // no last-admin guard (the admin label gates nothing). The
+    // server removes them for real, so they stop receiving the
+    // group's messages; their phone drops the group too.
+    if (username == _me) return;
     final yes = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('Remove @$username?'),
         content: const Text(
-          'They will no longer appear in this group on your phone.',
+          'They will no longer be in this group and will stop receiving its messages.',
         ),
         actions: [
           TextButton(
@@ -248,8 +355,21 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       ),
     );
     if (yes != true || !mounted) return;
-    await _meta!.removeLocalMember(username);
-    setState(() {});
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    try {
+      await ApiClient().removeGroupMember(token, _groupId, username);
+      await _refreshFromServer();
+      if (mounted) {
+        showInfoSnack(context, '@$username removed from the group.');
+      }
+    } on ApiException catch (e) {
+      if (mounted) showInfoSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not remove @$username. Try again.');
+      }
+    }
   }
 
   Future<void> _editNickname(String username) async {
@@ -282,8 +402,20 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       ),
     );
     if (nick == null || !mounted) return;
-    await _meta!.setNickname(username, nick);
-    setState(() {});
+    // Any member may nickname any member (v1.8.9) — the nickname
+    // lives on the server now, so every member sees the same name.
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    try {
+      await ApiClient().setGroupNickname(token, _groupId, username, nick);
+      await _refreshFromServer();
+    } on ApiException catch (e) {
+      if (mounted) showInfoSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not set the nickname. Try again.');
+      }
+    }
   }
 
   Future<void> _leave() async {
@@ -309,6 +441,23 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       ),
     );
     if (yes != true || !mounted) return;
+    // Leave for real (v1.8.9): the server drops the membership,
+    // so the leaver stops receiving the group's messages — the
+    // old local-only leave kept them on the server's member list.
+    final token = AuthService.instance.token;
+    if (token != null) {
+      try {
+        await ApiClient().leaveGroup(token, _groupId);
+      } on ApiException catch (e) {
+        if (mounted) showInfoSnack(context, e.message);
+        return;
+      } catch (_) {
+        if (mounted) {
+          showInfoSnack(context, 'Could not leave the group. Try again.');
+        }
+        return;
+      }
+    }
     final owner = _me;
     if (owner.isNotEmpty) {
       await LocalDb.instance.deleteContact(owner, widget.chat.id);
@@ -322,6 +471,232 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     Navigator.pop(context);
     Navigator.pop(context);
     showInfoSnack(context, 'You left the group.');
+  }
+
+  /// Change the group photo (v1.8.9): any member may do it. Pick
+  /// from the gallery or camera, resize to 512 px WebP (JPEG
+  /// fallback, same as the profile photo), upload — the new photo
+  /// shows in the chat list, the inbox header and here at once
+  /// (server photo version).
+  Future<void> _changePhoto() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library_rounded),
+              title: const Text('Choose from gallery'),
+              onTap: () => Navigator.pop(ctx, 'gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.camera_alt_rounded),
+              title: const Text('Take a photo'),
+              onTap: () => Navigator.pop(ctx, 'camera'),
+            ),
+            if (_photoUrl != null)
+              ListTile(
+                leading: const Icon(Icons.delete_rounded),
+                title: const Text('Remove photo'),
+                onTap: () => Navigator.pop(ctx, 'remove'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    final token = AuthService.instance.token;
+    if (token == null) return;
+    if (choice == 'remove') {
+      try {
+        await ApiClient().deleteGroupPhoto(token, _groupId);
+        await _refreshFromServer();
+        if (mounted) showInfoSnack(context, 'Group photo removed.');
+      } on ApiException catch (e) {
+        if (mounted) showInfoSnack(context, e.message);
+      } catch (_) {
+        if (mounted) {
+          showInfoSnack(context, 'Could not remove the photo. Try again.');
+        }
+      }
+      return;
+    }
+    final picked = await ImagePicker().pickImage(
+      source: choice == 'camera' ? ImageSource.camera : ImageSource.gallery,
+      maxWidth: 1024,
+      maxHeight: 1024,
+    );
+    if (picked == null || !mounted) return;
+    final bytes = await picked.readAsBytes();
+    final converted = await MediaConvert.convertAvatarForUpload(bytes);
+    if (converted == null) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not read that photo. Try another one.');
+      }
+      return;
+    }
+    try {
+      // WebP first (server 1.0.4). An old server 400s WebP — retry
+      // once as JPEG instead of showing a failure (same pattern as
+      // the profile photo).
+      try {
+        await ApiClient().uploadGroupPhoto(
+          token,
+          _groupId,
+          converted.bytes,
+          converted.contentType,
+        );
+      } on ApiException catch (e) {
+        if (!e.isAvatarFormatRejected) rethrow;
+        final jpeg = await MediaConvert.convertAvatarForUpload(
+          bytes,
+          webp: false,
+        );
+        if (jpeg == null) {
+          if (mounted) {
+            showInfoSnack(
+              context,
+              'Could not read that photo. Try another one.',
+            );
+          }
+          return;
+        }
+        await ApiClient().uploadGroupPhoto(
+          token,
+          _groupId,
+          jpeg.bytes,
+          jpeg.contentType,
+        );
+      }
+      await _refreshFromServer();
+      if (mounted) showInfoSnack(context, 'Group photo updated.');
+    } on ApiException catch (e) {
+      if (mounted) showInfoSnack(context, e.message);
+    } catch (_) {
+      if (mounted) {
+        showInfoSnack(context, 'Could not update the photo. Try again.');
+      }
+    }
+  }
+
+  /// Copy the invite link to the clipboard.
+  Future<void> _copyInviteLink() async {
+    final link = _inviteLink;
+    if (link == null) {
+      showInfoSnack(context, 'Invite link is not ready yet. Try again.');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: link));
+    if (mounted) showInfoSnack(context, 'Invite link copied');
+  }
+
+  /// Group invite modal (v1.8.9): the QR code + the invite link,
+  /// with Copy / Share — the same modal language as a profile's
+  /// QR modal. The QR encodes the in-app form
+  /// (buraq://group-invite/<code>); Copy / Share send the https
+  /// link, which opens the server's join page in a browser.
+  Future<void> _showInviteModal() async {
+    if (_inviteCode == null) {
+      final token = AuthService.instance.token;
+      if (token != null) {
+        try {
+          final invite = await ApiClient().createGroupInvite(token, _groupId);
+          if (!mounted) return;
+          setState(() => _inviteCode = invite['invite_code'] as String?);
+        } catch (_) {}
+      }
+    }
+    if (!mounted) return;
+    final link = _inviteLink;
+    if (link == null) {
+      showInfoSnack(context, 'Could not load the invite link. Try again.');
+      return;
+    }
+    final qrData = 'buraq://group-invite/$_inviteCode';
+    final groupName = _displayName;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                groupName,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                link,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: QrImageView(
+                  data: qrData,
+                  version: QrVersions.auto,
+                  size: 200,
+                  backgroundColor: Colors.white,
+                  embeddedImage: const AssetImage('assets/app_logo.png'),
+                  embeddedImageStyle: const QrEmbeddedImageStyle(
+                    size: Size(48, 48),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  BuraqPillButton(
+                    icon: Icons.copy_rounded,
+                    label: 'Copy link',
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _copyInviteLink();
+                    },
+                    variant: BuraqPillVariant.neutral,
+                  ),
+                  SizedBox(width: Responsive.wPct(ctx, 0.033)),
+                  BuraqPillButton(
+                    icon: Icons.share_rounded,
+                    label: 'Share',
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      SharePlus.instance.share(
+                        ShareParams(text: 'Join $groupName on Tabut: $link'),
+                      );
+                    },
+                    variant: BuraqPillVariant.primary,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _openCall(bool isVideo) {
@@ -345,7 +720,18 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     final pad = Responsive.horizontalPadding(context);
     final pinnedCount = _pins?.pins.length ?? 0;
     return Scaffold(
-      appBar: AppBar(title: const Text('Group info')),
+      appBar: AppBar(
+        title: const Text('Group info'),
+        actions: [
+          // Group invite (v1.8.9): the QR icon opens the invite
+          // modal — QR + link + Copy/Share — like a profile's QR.
+          IconButton(
+            icon: const Icon(Icons.qr_code_rounded),
+            tooltip: 'Invite link',
+            onPressed: _showInviteModal,
+          ),
+        ],
+      ),
       body: ResponsiveCenter(
         maxWidth: 720,
         padding: 0,
@@ -354,23 +740,34 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           children: [
             // v1.4.16 header: BIG image, name, member count,
             // then Message | Audio call | Video call round icons.
+            // The photo is the same GroupAvatar the chat list and
+            // the inbox header use (v1.8.9) — tap it (or the
+            // 'Change group photo' row below) to change it.
             ScaleTransition(
               scale: _avatarIn,
               child: FadeTransition(
                 opacity: _avatarIn,
                 child: Center(
-                  child: CircleAvatar(
-                    radius: 64,
-                    backgroundColor: scheme.primaryContainer,
-                    child: Text(
-                      _displayName.isEmpty
-                          ? '?'
-                          : _displayName[0].toUpperCase(),
-                      style: TextStyle(
-                        fontSize: 52,
-                        fontWeight: FontWeight.bold,
-                        color: scheme.primary,
-                      ),
+                  child: GestureDetector(
+                    onTap: _changePhoto,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        GroupAvatar(imageUrl: _photoUrl, radius: 64),
+                        Positioned(
+                          right: 0,
+                          bottom: 0,
+                          child: CircleAvatar(
+                            radius: 16,
+                            backgroundColor: scheme.primary,
+                            child: Icon(
+                              Icons.camera_alt_rounded,
+                              size: 16,
+                              color: scheme.onPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -475,18 +872,35 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                         if (mounted) setState(() {});
                       },
                     ),
-                    if (_iAmAdmin)
-                      ListTile(
-                        leading: const Icon(Icons.edit_rounded),
-                        title: const Text('Change group name'),
-                        onTap: _rename,
+                    // Every member may change the name, add
+                    // members, change the photo and copy the invite
+                    // link (v1.8.9) — no admin gate on any of these.
+                    ListTile(
+                      leading: const Icon(Icons.edit_rounded),
+                      title: const Text('Change group name'),
+                      onTap: _rename,
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.person_add_rounded),
+                      title: const Text('Add member'),
+                      onTap: _addMembers,
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.photo_camera_rounded),
+                      title: const Text('Change group photo'),
+                      onTap: _changePhoto,
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.link_rounded),
+                      title: const Text('Invite link'),
+                      subtitle: Text(
+                        _inviteLink ?? 'Loading…',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
-                    if (_iAmAdmin)
-                      ListTile(
-                        leading: const Icon(Icons.person_add_rounded),
-                        title: const Text('Add member'),
-                        onTap: _addMembers,
-                      ),
+                      trailing: const Icon(Icons.copy_rounded),
+                      onTap: _copyInviteLink,
+                    ),
                     const Divider(),
                     // Media and Files (v1.6.23): Photos | Videos |
                     // Documents | Links for this group, grouped by
@@ -511,22 +925,26 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                     ),
-                    // v1.4.14 — one clean row per member: avatar, name,
-                    // role pill, and (admins only) one ⋮ menu with every
-                    // admin action. Members see no menu at all — the
-                    // actions are hidden AND blocked in _toggleAdmin /
-                    // _removeMember, not just hidden.
+                    // v1.8.9 — one clean row per member: photo,
+                    // name, role pill, and a ⋮ menu with every
+                    // member action for everyone (no admin gate).
+                    // Tapping a member's photo opens their profile
+                    // modal (same design as the profile view).
                     Card(
                       margin: EdgeInsets.zero,
                       child: Column(
                         children: [
                           for (final u in _members)
                             ListTile(
-                              leading: CircleAvatar(
-                                backgroundColor: scheme.primaryContainer,
-                                child: Text(
-                                  u.isEmpty ? '?' : u[0].toUpperCase(),
-                                  style: TextStyle(color: scheme.primary),
+                              leading: GestureDetector(
+                                onTap: () => showMemberProfileModal(
+                                  context,
+                                  username: u,
+                                ),
+                                child: UserAvatar(
+                                  name: _meta?.nicknames[u] ?? u,
+                                  color: Colors.teal,
+                                  imageUrl: ApiClient().avatarUrl(u),
                                 ),
                               ),
                               title: Text(
@@ -565,7 +983,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                                       ),
                                     ),
                                   ),
-                                  if (_iAmAdmin && u != _me)
+                                  if (u != _me)
                                     PopupMenuButton<String>(
                                       icon: const Icon(Icons.more_vert_rounded),
                                       tooltip: 'Member actions',
@@ -597,7 +1015,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                                         ),
                                       ],
                                     )
-                                  else if (u == _me)
+                                  else
                                     IconButton(
                                       icon: const Icon(
                                         Icons.edit_rounded,
@@ -626,7 +1044,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     ),
                     const SizedBox(height: 12),
                     Text(
-                      'Admin changes are local to this phone.',
+                      'Name, photo, members and nicknames sync to all members.',
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         fontSize: 12,
