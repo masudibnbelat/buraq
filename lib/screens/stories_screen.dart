@@ -4,8 +4,8 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
@@ -17,6 +17,7 @@ import '../services/media_convert.dart';
 import '../services/story_service.dart';
 import '../widgets/common.dart';
 import '../widgets/responsive.dart';
+import 'media_gallery_panel.dart';
 
 enum StoryKind { photo, video, text }
 
@@ -276,7 +277,6 @@ class StoryComposer {
       case _AddChoice.photo:
         await _addMediaStory(
           context,
-          ImageSource.gallery,
           StoryKind.photo,
           visibility,
           visibleTo,
@@ -285,7 +285,6 @@ class StoryComposer {
       case _AddChoice.video:
         await _addMediaStory(
           context,
-          ImageSource.gallery,
           StoryKind.video,
           visibility,
           visibleTo,
@@ -769,28 +768,50 @@ class StoryComposer {
     }
   }
 
+  /// Add a photo/video story (v1.6.7): the pick step is the SAME
+  /// gallery as the inbox (MediaGalleryPanel, single-pick) —
+  /// albums, newest-first grid, permission handling, no system
+  /// picker. The old ImagePicker system picker is gone: one
+  /// shared component, so one edit fixes both places. There was
+  /// never a camera option here to keep (both tiles were
+  /// gallery). Everything after the pick — convert, upload,
+  /// local-only fallback — is unchanged.
   static Future<void> _addMediaStory(
     BuildContext context,
-    ImageSource source,
     StoryKind kind,
     StoryVisibility visibility,
     List<String> visibleTo,
     VoidCallback onChanged,
   ) async {
-    final picked = kind == StoryKind.video
-        ? await ImagePicker().pickVideo(source: source)
-        : await ImagePicker().pickImage(source: source);
-    if (picked == null || !context.mounted) return;
+    final entity = await showModalBottomSheet<AssetEntity>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.of(ctx).size.height * 0.75,
+        child: MediaGalleryPanel(
+          type: kind == StoryKind.video ? RequestType.video : RequestType.image,
+          singleSelect: true,
+          onPickSingle: (e) => Navigator.pop(ctx, e),
+        ),
+      ),
+    );
+    if (entity == null || !context.mounted) return;
+    final pickedFile = await entity.loadFile();
+    if (pickedFile == null || !context.mounted) return;
+    final pickedPath = pickedFile.path;
     // v1.6.4: convert BEFORE upload — photo -> WebP, video ->
     // MP4 (H.264 + AAC) — and keep the converted file for the
     // local-only fallback too, so an offline story is small as
     // well. Conversion never blocks the post: on failure the
     // original file is used.
     final mediaKind = kind == StoryKind.video ? 'video' : 'image';
-    var storyPath = picked.path;
-    var bytes = await File(picked.path).readAsBytes();
+    var storyPath = pickedPath;
+    var bytes = await File(pickedPath).readAsBytes();
     final converted = await MediaConvert.convertMediaFile(
-      File(picked.path),
+      File(pickedPath),
       mediaKind,
     );
     if (converted != null) {

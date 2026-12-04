@@ -22,6 +22,20 @@ import '../widgets/common.dart';
 ///   While installing: the same round ring (spinning) +
 ///   "Installing…".
 ///
+/// v1.6.7 — BACKGROUND DOWNLOAD: the APK usually downloads
+/// itself the moment the app opens (AppUpdater
+/// startBackgroundDownload), silently, with the screen kept
+/// awake. This dialog never starts a second download — it
+/// MIRRORS the one background download (AppUpdater
+/// downloadChanged): while it runs the dialog shows its LIVE
+/// progress (ring + MB + MB/s); when it finishes the title
+/// becomes "Download complete" and the green Install button
+/// installs the already-downloaded file. "Hide" dismisses the
+/// dialog mid-download WITHOUT cancelling it — it keeps running
+/// and the completed dialog appears when it is done. Tapping
+/// outside also hides it, for the same reason. The Update
+/// button is the manual start when no download is running yet.
+///
 /// The dialog opens ONLY when an update is actually available —
 /// never when up to date (the Settings card just shows "Latest
 /// version" then) and never when the check failed.
@@ -39,9 +53,11 @@ import '../widgets/common.dart';
 /// * rate-limited / offline → the plain reason, in plain text.
 ///
 /// Dismissing the dialog mid-download is safe: every setState is
-/// guarded by [mounted], and the download future simply finishes
-/// unseen. Tapping outside does not dismiss it — Skip or Update
-/// is the choice (the Android back button still closes it).
+/// guarded by [mounted], and the download lives in AppUpdater,
+/// not in this dialog — hiding it never cancels anything. A
+/// completed download is verified (byte count == expected size)
+/// before Install is ever offered, so a stale/partial file can
+/// never be installed.
 Future<void> showUpdateDialog(
   BuildContext context, {
   UpdateInfo? knownUpdate,
@@ -49,7 +65,7 @@ Future<void> showUpdateDialog(
 }) {
   return showDialog<void>(
     context: context,
-    barrierDismissible: false,
+    barrierDismissible: true,
     builder: (_) => Dialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
@@ -114,7 +130,49 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     super.initState();
     _latest = widget.knownUpdate;
     if (_latest != null) _latestKnown = _latest!.version;
+    // v1.6.7: mirror the ONE background download — progress,
+    // completion and failure all arrive here, live.
+    AppUpdater.instance.downloadChanged.addListener(_onUpdaterChanged);
+    _syncFromUpdater();
     _load();
+  }
+
+  @override
+  void dispose() {
+    AppUpdater.instance.downloadChanged.removeListener(_onUpdaterChanged);
+    super.dispose();
+  }
+
+  void _onUpdaterChanged() {
+    if (mounted) setState(_syncFromUpdater);
+  }
+
+  /// Copy the background-download state for THIS update into the
+  /// dialog's fields (v1.6.7). The dialog never owns the download
+  /// — it only shows what AppUpdater is doing, so a dismissed
+  /// dialog, a navigation away, or reopening it always shows the
+  /// true state. Does nothing when the background download is
+  /// for a different version (or none).
+  void _syncFromUpdater() {
+    final info = _latest;
+    if (info == null) return;
+    final u = AppUpdater.instance;
+    if (u.backgroundUpdate?.version != info.version) return;
+    _downloading = u.isBackgroundDownloading;
+    _progress = u.backgroundTotal > 0
+        ? (u.backgroundReceived / u.backgroundTotal).clamp(0.0, 1.0)
+        : (u.backgroundProgress);
+    _receivedBytes = u.backgroundReceived;
+    _totalBytes = u.backgroundTotal;
+    _speedBytesPerSec = u.backgroundSpeed;
+    _downloadedPath = u.backgroundDownloadedPath;
+    // A failed background download shows its plain reason here,
+    // with the Update button left as the retry.
+    if (_downloadedPath == null && !_downloading) {
+      _error = u.backgroundError;
+    } else {
+      _error = null;
+    }
   }
 
   Future<void> _load() async {
@@ -125,6 +183,20 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     } catch (_) {
       // Installed version unknown — the version line just shows
       // the latest version alone.
+    }
+    // v1.6.7: a download that finished before this dialog opened
+    // (e.g. in an earlier app run) is offered as Install at once
+    // — verified by byte count inside completedPathFor, so a
+    // stale/partial file never appears here.
+    final info = _latest;
+    if (info != null) {
+      final path = await AppUpdater.instance.completedPathFor(info);
+      if (mounted && path != null) {
+        setState(() {
+          _downloadedPath = path;
+          _downloading = false;
+        });
+      }
     }
   }
 
@@ -148,11 +220,24 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           ? AppUpdater.instance.lastCheckError
           : null;
     });
+    // v1.6.7: this fresh check may have found the version the
+    // background download is already fetching (or finished) —
+    // mirror it instead of showing a dead Update button.
+    if (mounted) setState(_syncFromUpdater);
   }
 
+  /// Start (or join) the ONE background download (v1.6.7). The
+  /// manual Update button is the same download the app starts
+  /// by itself on launch — if it is already running, this is a
+  /// no-op and the live progress below is what the user sees.
+  /// Completion / failure arrives via the downloadChanged
+  /// listener, never by awaiting here — hiding the dialog
+  /// mid-download is safe and never cancels it.
   Future<void> _download() async {
     final info = _latest;
     if (info == null) return;
+    if (_downloadedPath != null) return;
+    if (AppUpdater.instance.isBackgroundDownloading) return;
     setState(() {
       _downloading = true;
       _progress = 0;
@@ -161,29 +246,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       _speedBytesPerSec = 0;
       _error = null;
     });
-    final path = await AppUpdater.instance.downloadApk(info, (
-      received,
-      total,
-      speed,
-    ) {
-      if (mounted) {
-        setState(() {
-          _progress = total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
-          _receivedBytes = received;
-          _totalBytes = total;
-          _speedBytesPerSec = speed;
-        });
-      }
-    });
-    if (!mounted) return;
-    setState(() => _downloading = false);
-    if (path == null) {
-      setState(
-        () => _error = 'Download failed. Check your connection and try again.',
-      );
-    } else {
-      setState(() => _downloadedPath = path);
-    }
+    await AppUpdater.instance.startBackgroundDownload(info);
+    if (mounted) setState(_syncFromUpdater);
   }
 
   Future<void> _install() async {
@@ -259,11 +323,19 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 ),
               ),
               const SizedBox(height: 16),
-              // Title — plain text, no pill, no red.
-              const Text(
-                'Update available',
+              // Title — plain text, no pill, no red. v1.6.7: once
+              // the background download has finished, this is a
+              // completed download waiting for Install, not a
+              // fresh "update available".
+              Text(
+                _downloadedPath != null
+                    ? 'Download complete'
+                    : 'Update available',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
               const SizedBox(height: 6),
               // Version line: installed → latest (+ size).
@@ -310,7 +382,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                _cancelButton(),
+                _hideButton(),
               ] else if (_downloadedPath != null) ...[
                 if (_installing) ...[
                   Center(child: _progressRing(size: 96, strokeWidth: 7)),
@@ -487,12 +559,16 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     );
   }
 
-  Widget _cancelButton() {
+  /// "Hide" (v1.6.7, was "Cancel"): dismisses the dialog
+  /// mid-download WITHOUT cancelling it — the download lives in
+  /// AppUpdater and keeps running in the background; the
+  /// completed dialog appears when it finishes.
+  Widget _hideButton() {
     return SizedBox(
       width: double.infinity,
       child: TextButton(
         onPressed: () => Navigator.pop(context),
-        child: const Text('Cancel'),
+        child: const Text('Hide'),
       ),
     );
   }

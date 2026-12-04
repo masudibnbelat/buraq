@@ -59,6 +59,10 @@ typedef PreviewSendResult = ({
 /// albums (Recents first, the default) with a dropdown to switch
 /// — the same newest-first order per album. The chat keeps its
 /// old multi-select behaviour unchanged.
+/// v1.6.7: Add Story uses this same single-pick mode
+/// (stories_screen _addMediaStory) — this panel is THE one
+/// gallery picker in the app (chat multi-select, profile photo,
+/// story), so one edit here fixes all three places.
 class MediaGalleryPanel extends StatefulWidget {
   const MediaGalleryPanel({
     super.key,
@@ -340,9 +344,7 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
                 underline: const SizedBox.shrink(),
                 icon: const Icon(Icons.keyboard_arrow_down_rounded),
                 items: _albums
-                    .map(
-                      (a) => DropdownMenuItem(value: a, child: Text(a.name)),
-                    )
+                    .map((a) => DropdownMenuItem(value: a, child: Text(a.name)))
                     .toList(),
                 onChanged: (a) {
                   if (a != null) _switchAlbum(a);

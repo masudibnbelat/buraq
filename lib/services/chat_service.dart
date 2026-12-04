@@ -44,6 +44,23 @@ class LiveMessage {
   final String text;
   final DateTime time;
 
+  /// Chat-delete for everyone (v1.6.7): a 'delete' envelope whose
+  /// text is {"chat_delete": true} — no message id — means the
+  /// sender deleted the WHOLE chat, not one message. The server
+  /// forwards envelopes opaquely and stores them for an offline
+  /// peer (same as a per-message delete), so no server change
+  /// was needed. Shared by Home + ChatScreen so both sides test
+  /// the same payload.
+  bool get isChatDelete {
+    if (kind != 'delete') return false;
+    try {
+      final payload = jsonDecode(text) as Map<String, dynamic>;
+      return payload['chat_delete'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Server group id (only when kind == 'group').
   final String? groupId;
 
@@ -733,10 +750,7 @@ class ChatService {
   /// outbox queue + reconnect flush for free. The receiver's
   /// _onFrame intercepts it (no bubble, no re-send back), so this
   /// cannot echo-loop. Callers must only call this for 1-1 chats.
-  String sendDisappearing({
-    required String toUsername,
-    required int seconds,
-  }) {
+  String sendDisappearing({required String toUsername, required int seconds}) {
     return send(
       toUsername: toUsername,
       text: seconds.toString(),

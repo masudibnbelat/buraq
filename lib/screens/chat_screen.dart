@@ -859,6 +859,9 @@ class _ChatScreenState extends State<ChatScreen>
       // _connectLive tail calls this again, and _readSentFor
       // dedups whichever runs second.)
       _resyncReadReceipts();
+      // v1.6.7: receipts already known for newer messages
+      // backfill the middle ones on open.
+      _backfillFromNewestKnown();
       // Retry pending media downloads (v1.1.35, offline-first): a
       // message that arrived while this chat was closed — or while
       // the phone was offline — may still be waiting for its file.
@@ -918,6 +921,9 @@ class _ChatScreenState extends State<ChatScreen>
     // v1.6.6 (Bug A): these older messages are on screen now, so
     // they were just read too — their receipts go out as well.
     _resyncReadReceipts();
+    // v1.6.7: a newer message's known receipt backfills the
+    // just-loaded older page too.
+    _backfillFromNewestKnown();
   }
 
   /// Apply a delivery status to the message with this id (or
@@ -932,8 +938,67 @@ class _ChatScreenState extends State<ChatScreen>
         m.isSending = status == MessageStatus.pending;
         m.isRead = status == MessageStatus.read;
       }
+      // v1.6.7: the receipt for this message backfills earlier
+      // own ones too (see _upgradeEarlierOwn).
+      _upgradeEarlierOwn(i, status);
     });
     _persist();
+  }
+
+  /// Backfill (v1.6.7): a delivered/read receipt names ONE
+  /// message id, but receipts arrive in send order — if message
+  /// N is delivered, every earlier own message was delivered
+  /// too (same for read). A single lost receipt used to leave a
+  /// middle message stuck on one tick forever while earlier AND
+  /// later messages showed delivered/read. So a real receipt
+  /// upgrades ALL earlier own messages in this chat to at least
+  /// that status. Only ever from a real receipt for a newer
+  /// message — never a timer, never a guess — and never a
+  /// downgrade. 1-1 only: in a group one member reading a later
+  /// message says nothing about the others. Callers persist.
+  /// Returns true when anything changed. Must run inside the
+  /// caller's setState (it only mutates list items).
+  bool _upgradeEarlierOwn(int index, MessageStatus status) {
+    if (_isGroup) return false;
+    var changed = false;
+    for (var i = 0; i < index && i < _messages.length; i++) {
+      final m = _messages[i];
+      if (!m.isMine) continue;
+      if (status.index > m.status.index) {
+        m.status = status;
+        m.isSending = false;
+        m.isRead = status == MessageStatus.read;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /// Re-apply receipts already known (v1.6.7): take the newest
+  /// own message that already carries a real delivered/read
+  /// status and backfill everything earlier to it — a receipt
+  /// that arrived while this chat was closed, or landed in the
+  /// store while the socket was down, still upgrades the middle
+  /// messages. No status is invented: the newest message's
+  /// status came from a real receipt. Called after history
+  /// loads, after older pages load, and on reconnect refresh.
+  void _backfillFromNewestKnown() {
+    if (_isGroup || _messages.isEmpty) return;
+    MessageStatus? best;
+    var bestIndex = -1;
+    for (var i = _messages.length - 1; i >= 0; i--) {
+      final m = _messages[i];
+      if (!m.isMine) continue;
+      if (m.status == MessageStatus.delivered ||
+          m.status == MessageStatus.read) {
+        best = m.status;
+        bestIndex = i;
+        break;
+      }
+    }
+    if (best == null) return;
+    final changed = _upgradeEarlierOwn(bestIndex, best);
+    if (changed) _persist();
   }
 
   /// One incoming 'missed-call' envelope for this open chat.
@@ -1119,6 +1184,14 @@ class _ChatScreenState extends State<ChatScreen>
         } catch (_) {}
         return;
       }
+      // Chat-delete for everyone (v1.6.7): the peer deleted this
+      // whole chat (see LiveMessage.isChatDelete) — close back
+      // to the list. Home's own listener deletes the local
+      // history for the same envelope, so this screen only pops.
+      if (msg.isChatDelete) {
+        if (mounted) Navigator.pop(context);
+        return;
+      }
       // Delete / edit for both (v1.4.2): the peer deleted or edited
       // one of THEIR messages. Apply in place — tombstone shows who
       // deleted it ("@x deleted this message") — never a new bubble.
@@ -1197,6 +1270,11 @@ class _ChatScreenState extends State<ChatScreen>
           m.isSending = false;
           m.isRead = status == MessageStatus.read;
         }
+        // v1.6.7: backfill — this real receipt upgrades all
+        // earlier own messages to at least this status, so one
+        // lost receipt can never leave a middle message stuck
+        // on a single tick.
+        _upgradeEarlierOwn(i, status);
         if (receipt.kind == 'read' && receipt.byUsername.isNotEmpty) {
           if (!m.readBy.contains(receipt.byUsername)) {
             m.readBy.add(receipt.byUsername);
@@ -1486,6 +1564,9 @@ class _ChatScreenState extends State<ChatScreen>
     // v1.6.6 (Bug A): messages that landed while this chat was
     // backgrounded are on screen now — mark them read.
     _resyncReadReceipts();
+    // v1.6.7: store statuses that landed while the socket was
+    // down backfill the middle messages on reconnect refresh.
+    _backfillFromNewestKnown();
     if (added.isNotEmpty) _scrollToBottom();
   }
 
@@ -4435,12 +4516,20 @@ class _ChatScreenState extends State<ChatScreen>
     final canEdit = m.isMine && m.kind == MessageKind.text;
     // v1.6.1: % sizes + pill shape, matching the new sheets — on
     // a 360px phone: icon 20, label 14, vertical padding ~13.
-    // Colours/roles unchanged: Edit + Copy green, Delete dark red
-    // (v1.6.13 — was scheme.error bright red 0xFFD32F2F).
+    // Colours: Delete dark red (v1.6.13 — was scheme.error
+    // bright red 0xFFD32F2F), Edit green. v1.6.7: Pin + Copy are
+    // THEME colours (surface + onSurface), not green — the old
+    // code gave all four the green style, so Pin/Copy clashed
+    // with Delete/Edit and with the background.
     final pillIconSize = math.min(Responsive.wPct(context, 0.055), 22.0);
     final pillLabelSize = math.min(Responsive.wPct(context, 0.038), 14.0);
+    // v1.6.7: tight horizontal padding — the old 2%-of-width
+    // padding plus FilledButton.icon's own icon/label gap left
+    // "Delete" no room and it truncated to "Del...". The label
+    // is also wrapped in a scale-down FittedBox below, so no
+    // label can ever truncate again.
     final pillPadding = EdgeInsets.symmetric(
-      horizontal: Responsive.wPct(context, 0.02),
+      horizontal: Responsive.wPct(context, 0.01),
       vertical: Responsive.hPct(context, 0.018),
     );
     final pillShape = RoundedRectangleBorder(
@@ -4453,13 +4542,28 @@ class _ChatScreenState extends State<ChatScreen>
       foregroundColor: scheme.onError,
       padding: pillPadding,
       shape: pillShape,
+      // v1.6.7: no minimum width (see below).
+      minimumSize: const Size(0, 40),
     );
-    // Green for Edit / Copy: green bg, white icon + label.
+    // Green for Edit only: green bg, white icon + label.
     final editStyle = FilledButton.styleFrom(
       backgroundColor: AppColors.actionGreen,
       foregroundColor: Colors.white,
       padding: pillPadding,
       shape: pillShape,
+      // v1.6.7: no minimum width — each button sizes to its own
+      // label (see the Row below), it must never be stretched.
+      minimumSize: const Size(0, 40),
+    );
+    // Theme style for Pin / Copy (v1.6.7): the theme's raised
+    // surface + onSurface text — readable in light and dark,
+    // never green/red/colourful, never blending into the bg.
+    final themeStyle = FilledButton.styleFrom(
+      backgroundColor: scheme.surfaceContainerHigh,
+      foregroundColor: scheme.onSurface,
+      padding: pillPadding,
+      shape: pillShape,
+      minimumSize: const Size(0, 40),
     );
     return SafeArea(
       child: TweenAnimationBuilder<double>(
@@ -4485,84 +4589,79 @@ class _ChatScreenState extends State<ChatScreen>
                 Responsive.hPct(context, 0.008),
               ),
               child: Row(
+                // v1.6.7: NOT equal widths — the user said so
+                // plainly ("sob gula btn soman kora jabe na"):
+                // each button takes only what its text needs
+                // (Delete is wider than Pin, Unpin wider still),
+                // and the leftover space is shared as even gaps
+                // around/between them (spaceEvenly). The old
+                // equal Expanded flex forced "Delete" into too
+                // little room and it truncated to "Del...". The
+                // scale-down FittedBox on each label is the
+                // backstop, so no label can ever truncate again.
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 // v1.6.23 order: Pin | Delete | Edit | Copy — Pin
                 // FIRST, in 1-1 chats and groups alike (was
                 // group-only and last). Pin toggles: the label
                 // reads Unpin on a message that is already pinned.
                 children: [
-                  Expanded(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: Responsive.wPct(context, 0.01),
-                      ),
-                      child: FilledButton.icon(
-                        onPressed: () => _togglePin(m),
-                        icon: Icon(Icons.push_pin_rounded, size: pillIconSize),
-                        label: Text(
-                          _pins?.isPinned(m.id) == true ? 'Unpin' : 'Pin',
-                          style: TextStyle(fontSize: pillLabelSize),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        style: editStyle,
+                  FilledButton.icon(
+                    onPressed: () => _togglePin(m),
+                    icon: Icon(Icons.push_pin_rounded, size: pillIconSize),
+                    label: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        _pins?.isPinned(m.id) == true ? 'Unpin' : 'Pin',
+                        style: TextStyle(fontSize: pillLabelSize),
+                        maxLines: 1,
+                        softWrap: false,
                       ),
                     ),
+                    style: themeStyle,
                   ),
-                  Expanded(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: Responsive.wPct(context, 0.01),
-                      ),
-                      child: FilledButton.icon(
-                        onPressed: () => _showDeleteOptions(m),
-                        icon: Icon(Icons.delete_rounded, size: pillIconSize),
-                        label: Text(
-                          'Delete',
-                          style: TextStyle(fontSize: pillLabelSize),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        style: deleteStyle,
+                  FilledButton.icon(
+                    onPressed: () => _showDeleteOptions(m),
+                    icon: Icon(Icons.delete_rounded, size: pillIconSize),
+                    label: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        'Delete',
+                        style: TextStyle(fontSize: pillLabelSize),
+                        maxLines: 1,
+                        softWrap: false,
                       ),
                     ),
+                    style: deleteStyle,
                   ),
                   if (canEdit)
-                    Expanded(
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: Responsive.wPct(context, 0.01),
-                        ),
-                        child: FilledButton.icon(
-                          onPressed: () => _editMessage(m),
-                          icon: Icon(Icons.edit_rounded, size: pillIconSize),
-                          label: Text(
-                            'Edit',
-                            style: TextStyle(fontSize: pillLabelSize),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          style: editStyle,
+                    FilledButton.icon(
+                      onPressed: () => _editMessage(m),
+                      icon: Icon(Icons.edit_rounded, size: pillIconSize),
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          'Edit',
+                          style: TextStyle(fontSize: pillLabelSize),
+                          maxLines: 1,
+                          softWrap: false,
                         ),
                       ),
+                      style: editStyle,
                     ),
                   if (m.kind == MessageKind.text && m.text.isNotEmpty)
-                    Expanded(
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: Responsive.wPct(context, 0.01),
-                        ),
-                        child: FilledButton.icon(
-                          onPressed: () => _copyMessage(m),
-                          icon: Icon(Icons.copy_rounded, size: pillIconSize),
-                          label: Text(
-                            'Copy',
-                            style: TextStyle(fontSize: pillLabelSize),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          style: editStyle,
+                    FilledButton.icon(
+                      onPressed: () => _copyMessage(m),
+                      icon: Icon(Icons.copy_rounded, size: pillIconSize),
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          'Copy',
+                          style: TextStyle(fontSize: pillLabelSize),
+                          maxLines: 1,
+                          softWrap: false,
                         ),
                       ),
+                      style: themeStyle,
                     ),
                 ],
               ),
@@ -5464,370 +5563,422 @@ class _ChatScreenState extends State<ChatScreen>
                       // crossAxisAlignment end/start) is untouched.
                       child: IntrinsicWidth(
                         child: Column(
-                        // Big emoji (v1.4.33): the column follows the
-                        // message side — end for mine, start for
-                        // received. It used to be start for both, so
-                        // my big emoji sat on the left like a received
-                        // message while only its time pill was right.
-                        crossAxisAlignment: isBigEmoji
-                            ? (m.isMine
-                                  ? CrossAxisAlignment.end
-                                  : CrossAxisAlignment.start)
-                            : CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          // WhatsApp-style reply quote (v1.4.30):
-                          // tinted box, coloured left border, bold
-                          // sender name, quoted text (max 3 lines),
-                          // tap jumps to the original message. The
-                          // old one-line '↩ text' is gone.
-                          if (hasReply)
-                            _replyQuoteBox(m, fg, attached: isBigEmoji),
-                          if (m.isScheduled)
-                            Chip(
-                              label: Text(
-                                'Scheduled · ${m.scheduledFor != null ? TimeFormat.clockLabel(m.scheduledFor!) : ''}',
-                                style: const TextStyle(fontSize: 11),
+                          // Big emoji (v1.4.33): the column follows the
+                          // message side — end for mine, start for
+                          // received. It used to be start for both, so
+                          // my big emoji sat on the left like a received
+                          // message while only its time pill was right.
+                          crossAxisAlignment: isBigEmoji
+                              ? (m.isMine
+                                    ? CrossAxisAlignment.end
+                                    : CrossAxisAlignment.start)
+                              : CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // WhatsApp-style reply quote (v1.4.30):
+                            // tinted box, coloured left border, bold
+                            // sender name, quoted text (max 3 lines),
+                            // tap jumps to the original message. The
+                            // old one-line '↩ text' is gone.
+                            if (hasReply)
+                              _replyQuoteBox(m, fg, attached: isBigEmoji),
+                            if (m.isScheduled)
+                              Chip(
+                                label: Text(
+                                  'Scheduled · ${m.scheduledFor != null ? TimeFormat.clockLabel(m.scheduledFor!) : ''}',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                padding: EdgeInsets.zero,
+                                visualDensity: VisualDensity.compact,
                               ),
-                              padding: EdgeInsets.zero,
-                              visualDensity: VisualDensity.compact,
-                            ),
-                          // --- real media preview ---
-                          if (m.kind == MessageKind.image ||
-                              m.kind == MessageKind.drawing)
-                            hasLocalFile
-                                ? GestureDetector(
-                                    onTap: () => Navigator.push(
-                                      context,
-                                      MaterialPageRoute(
-                                        builder: (_) => MediaViewerScreen(
-                                          message: m,
-                                          onForward: () => _forwardMessage(m),
+                            // --- real media preview ---
+                            if (m.kind == MessageKind.image ||
+                                m.kind == MessageKind.drawing)
+                              hasLocalFile
+                                  ? GestureDetector(
+                                      onTap: () => Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (_) => MediaViewerScreen(
+                                            message: m,
+                                            onForward: () => _forwardMessage(m),
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                    child: Stack(
-                                      children: [
-                                        ClipRRect(
-                                          borderRadius: BorderRadius.circular(
-                                            8,
-                                          ),
-                                          child: Image.file(
-                                            File(m.filePath!),
-                                            height:
-                                                Responsive.bubbleMediaHeight(
-                                                  context,
-                                                ),
-                                            width: Responsive.bubbleMediaWidth(
-                                              context,
+                                      child: Stack(
+                                        children: [
+                                          ClipRRect(
+                                            borderRadius: BorderRadius.circular(
+                                              8,
                                             ),
-                                            fit: BoxFit.cover,
-                                          ),
-                                        ),
-                                        // Size chip, bottom-left (v1.4.2).
-                                        if (m.fileSizeBytes > 0)
-                                          Positioned(
-                                            left: 6,
-                                            bottom: 6,
-                                            child: _sizeChip(
-                                              m.fileSizeBytes,
-                                              null,
+                                            child: Image.file(
+                                              File(m.filePath!),
+                                              height:
+                                                  Responsive.bubbleMediaHeight(
+                                                    context,
+                                                  ),
+                                              width:
+                                                  Responsive.bubbleMediaWidth(
+                                                    context,
+                                                  ),
+                                              fit: BoxFit.cover,
                                             ),
                                           ),
-                                      ],
-                                    ),
-                                  )
-                                : m.mediaId != null
-                                ? _downloadButton(m, fg)
-                                : const Icon(Icons.broken_image_rounded),
-                          if (m.kind == MessageKind.video)
-                            hasLocalFile
-                                ? GestureDetector(
-                                    // Tap the video bubble to open it full
-                                    // screen (pause button + Save / Forward
-                                    // in the 3-dot menu there).
-                                    onTap: () => Navigator.push(
-                                      context,
-                                      MaterialPageRoute(
-                                        builder: (_) => MediaViewerScreen(
-                                          message: m,
-                                          onForward: () => _forwardMessage(m),
+                                          // Size chip, bottom-left (v1.4.2).
+                                          if (m.fileSizeBytes > 0)
+                                            Positioned(
+                                              left: 6,
+                                              bottom: 6,
+                                              child: _sizeChip(
+                                                m.fileSizeBytes,
+                                                null,
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    )
+                                  : m.mediaId != null
+                                  ? _downloadButton(m, fg)
+                                  : const Icon(Icons.broken_image_rounded),
+                            if (m.kind == MessageKind.video)
+                              hasLocalFile
+                                  ? GestureDetector(
+                                      // Tap the video bubble to open it full
+                                      // screen (pause button + Save / Forward
+                                      // in the 3-dot menu there).
+                                      onTap: () => Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (_) => MediaViewerScreen(
+                                            message: m,
+                                            onForward: () => _forwardMessage(m),
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                    child: _VideoBubble(
-                                      path: m.filePath!,
-                                      sizeBytes: m.fileSizeBytes,
+                                      child: _VideoBubble(
+                                        path: m.filePath!,
+                                        sizeBytes: m.fileSizeBytes,
+                                        durationSec: m.durationSec,
+                                      ),
+                                    )
+                                  : m.mediaId != null
+                                  ? _downloadButton(m, fg)
+                                  : const Icon(Icons.broken_image_rounded),
+                            // Upload status row (v1.4.2, amounts + speed
+                            // v1.4.5): under the media for image/video,
+                            // above the player/row for voice/document.
+                            if (_isUploading(m))
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: _uploadStatusRow(m, fg),
+                              ),
+                            if (m.kind == MessageKind.voice)
+                              hasLocalFile ||
+                                      m.filePath == null && m.mediaId == null
+                                  ? VoiceBubble(
                                       durationSec: m.durationSec,
-                                    ),
-                                  )
-                                : m.mediaId != null
-                                ? _downloadButton(m, fg)
-                                : const Icon(Icons.broken_image_rounded),
-                          // Upload status row (v1.4.2, amounts + speed
-                          // v1.4.5): under the media for image/video,
-                          // above the player/row for voice/document.
-                          if (_isUploading(m))
-                            Padding(
-                              padding: const EdgeInsets.only(top: 6),
-                              child: _uploadStatusRow(m, fg),
-                            ),
-                          if (m.kind == MessageKind.voice)
-                            hasLocalFile ||
-                                    m.filePath == null && m.mediaId == null
-                                ? VoiceBubble(
-                                    durationSec: m.durationSec,
-                                    isMine: m.isMine,
-                                    filePath: m.filePath,
-                                    viewOnce: m.viewOnce,
-                                    viewOnceOpened: m.viewOnceOpened,
-                                    waveform: m.waveform,
-                                    sizeBytes: m.fileSizeBytes,
-                                    // Sender avatar on the left, WhatsApp-style.
-                                    avatarName: m.isMine
-                                        ? (AuthService.instance.username ?? '')
-                                        : widget.chat.name,
-                                    avatarColor: m.isMine
-                                        ? Theme.of(context).colorScheme.primary
-                                        : widget.chat.avatarColor,
-                                    avatarUrl: ApiClient().avatarUrl(
-                                      m.isMine
+                                      isMine: m.isMine,
+                                      filePath: m.filePath,
+                                      viewOnce: m.viewOnce,
+                                      viewOnceOpened: m.viewOnceOpened,
+                                      waveform: m.waveform,
+                                      sizeBytes: m.fileSizeBytes,
+                                      // Sender avatar on the left, WhatsApp-style.
+                                      avatarName: m.isMine
                                           ? (AuthService.instance.username ??
                                                 '')
-                                          : widget.chat.username,
+                                          : widget.chat.name,
+                                      avatarColor: m.isMine
+                                          ? Theme.of(
+                                              context,
+                                            ).colorScheme.primary
+                                          : widget.chat.avatarColor,
+                                      avatarUrl: ApiClient().avatarUrl(
+                                        m.isMine
+                                            ? (AuthService.instance.username ??
+                                                  '')
+                                            : widget.chat.username,
+                                      ),
+                                      // Received view-once voices: one full
+                                      // play uses them up (file deleted).
+                                      onViewOnceOpened: !m.isMine && m.viewOnce
+                                          ? () => _markViewOnceOpened(m)
+                                          : null,
+                                      // Probed length (v1.4.41): a received
+                                      // voice that arrived without a
+                                      // duration gets its real length from
+                                      // the file — persist it on the message.
+                                      onDurationProbed: (secs) =>
+                                          _onVoiceDurationProbed(m, secs),
+                                    )
+                                  : _downloadButton(m, fg),
+                            if (m.kind == MessageKind.document)
+                              hasLocalFile
+                                  ? GestureDetector(
+                                      // Tap opens the file (v1.4.5).
+                                      onTap: () => _openDocument(m),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(
+                                            Icons.insert_drive_file_rounded,
+                                            size: 32,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Flexible(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  m.fileName ?? 'Document',
+                                                  style: TextStyle(
+                                                    color: fg,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                ),
+                                                Text(
+                                                  _formatSize(m.fileSizeBytes),
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    color: fg.withOpacity(0.7),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    )
+                                  : m.mediaId != null
+                                  ? _downloadButton(m, fg)
+                                  : const Icon(Icons.insert_drive_file_rounded),
+                            // Caption / text under the media (or the message itself).
+                            // Emoji: verified rendering — the bubble sizes to its
+                            // content (no fixed height, no clipping/overlap); the
+                            // text runs at 15px so emoji glyphs sit on the same
+                            // baseline as the words instead of overflowing them.
+                            // Stickers (v1.1.35): a sticker ref renders as the
+                            // bundled PNG image, larger than an emoji, on the
+                            // transparent background (no bubble). Old emoji
+                            // stickers (plain glyphs) still render as big text.
+                            if (m.text.isNotEmpty &&
+                                m.kind != MessageKind.voice)
+                              // Sticker (v1.4.37): the name comes from
+                              // the group-prefix-stripped text, so a
+                              // group sticker renders too — and a
+                              // sticker NEVER falls through to the Text
+                              // branch below: a missing/unknown asset
+                              // shows a placeholder icon, never the raw
+                              // "sticker:..." ref (the bug the user
+                              // filmed). The text, not the kind flag,
+                              // decides: _stickerRefParts checks the
+                              // ref in the text itself. Animated
+                              // stickers (v1.6.22) fall back to the
+                              // same-named static face when their
+                              // asset is missing.
+                              if (_stickerRefParts(_emojiOnlySource(m))
+                                  case final refParts?)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: _buildStickerImage(
+                                    refParts.pack,
+                                    refParts.name,
+                                    fg,
+                                  ),
+                                )
+                              else if (m.kind == MessageKind.sticker)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Container(
+                                    width: 140,
+                                    height: 140,
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: fg.withOpacity(0.12),
+                                      borderRadius: BorderRadius.circular(16),
                                     ),
-                                    // Received view-once voices: one full
-                                    // play uses them up (file deleted).
-                                    onViewOnceOpened: !m.isMine && m.viewOnce
-                                        ? () => _markViewOnceOpened(m)
-                                        : null,
-                                    // Probed length (v1.4.41): a received
-                                    // voice that arrived without a
-                                    // duration gets its real length from
-                                    // the file — persist it on the message.
-                                    onDurationProbed: (secs) =>
-                                        _onVoiceDurationProbed(m, secs),
-                                  )
-                                : _downloadButton(m, fg),
-                          if (m.kind == MessageKind.document)
-                            hasLocalFile
-                                ? GestureDetector(
-                                    // Tap opens the file (v1.4.5).
-                                    onTap: () => _openDocument(m),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const Icon(
-                                          Icons.insert_drive_file_rounded,
-                                          size: 32,
+                                    child: Icon(
+                                      Icons.emoji_emotions_rounded,
+                                      size: 56,
+                                      color: fg.withOpacity(0.5),
+                                    ),
+                                  ),
+                                )
+                              else
+                                Padding(
+                                  padding: EdgeInsets.only(
+                                    top: (m.kind == MessageKind.text) ? 0 : 6,
+                                  ),
+                                  child: Text.rich(
+                                    TextSpan(
+                                      children: _linkifiedSpans(
+                                        // Group nicknames (v1.4.12): the
+                                        // stored text keeps "@username: …",
+                                        // the bubble shows the nickname
+                                        // where one is set. Big emoji
+                                        // (v1.4.27): the bare emoji text
+                                        // only — no "@sender: " prefix.
+                                        isBigEmoji
+                                            ? _emojiOnlySource(m)
+                                            : _groupDisplayText(m),
+                                        TextStyle(
+                                          color: fg,
+                                          fontSize: isBigEmoji
+                                              ? _bigEmojiFontSize(emojiCount)
+                                              : 15,
+                                          height: isBigEmoji ? 1.15 : null,
                                         ),
-                                        const SizedBox(width: 8),
-                                        Flexible(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                m.fileName ?? 'Document',
-                                                style: TextStyle(
-                                                  color: fg,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                              Text(
-                                                _formatSize(m.fileSizeBytes),
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  color: fg.withOpacity(0.7),
-                                                ),
-                                              ),
-                                            ],
+                                        // v1.6.20: app blue on incoming
+                                        // bubbles; white on my own blue
+                                        // bubbles (a blue link on blue
+                                        // would be invisible).
+                                        m.isMine
+                                            ? Colors.white
+                                            : AppColors.appBlue,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            // Share links (v1.4.13): a share link sent
+                            // in chat used to be dead plain text — the
+                            // viewer had to copy it, open Share, paste
+                            // it. Now it is a real "Join share" button
+                            // under the bubble that opens Join at once.
+                            // The link itself is now an https browser
+                            // link (works in any browser, no app); the
+                            // app still parses old buraq://share links.
+                            if (ShareService.parseShareLink(m.text) != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: FilledButton.icon(
+                                  onPressed: () {
+                                    final parsed = ShareService.parseShareLink(
+                                      m.text,
+                                    )!;
+                                    Navigator.push(
+                                      context,
+                                      MaterialPageRoute(
+                                        builder: (_) => ShareScreen(
+                                          chatName: _titleName,
+                                          kind: ShareKind.screen,
+                                          peerUsername: widget.chat.username,
+                                          roomId: parsed.$1,
+                                          password: parsed.$2,
+                                          hostUsername: widget.chat.username,
+                                          initialJoin: true,
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.play_arrow_rounded,
+                                    size: 18,
+                                  ),
+                                  label: const Text('Join share'),
+                                ),
+                              ),
+                            // Voice bubbles show the WhatsApp footer: clock
+                            // time + tick at the bottom-RIGHT, inside the
+                            // bubble. Other bubbles keep the old footer (tick
+                            // only, time hidden until tapped).
+                            if (m.kind == MessageKind.voice)
+                              Row(
+                                mainAxisSize: MainAxisSize.max,
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  Text(
+                                    TimeFormat.clockLabel(m.time),
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: fg.withValues(alpha: 0.7),
+                                    ),
+                                  ),
+                                  if (m.isMine) ...[
+                                    const SizedBox(width: 4),
+                                    _tickIcon(m),
+                                  ],
+                                ],
+                              )
+                            else if (isBigEmoji)
+                              // WhatsApp-style (v1.4.27): time + tick in a
+                              // small pill under the big emoji — the time
+                              // is always visible here, not hidden until
+                              // tapped like in a normal text bubble.
+                              // NO Align wrapper (v1.4.33): an Align with
+                              // no widthFactor expands to the bubble's
+                              // full max width, which stretched the whole
+                              // bubble to bubbleMaxWidth and stranded the
+                              // bare emoji on the left. The column's
+                              // crossAxisAlignment above puts the pill on
+                              // the same side as the emoji instead.
+                              Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: m.isMine
+                                        ? ownBubbleBg
+                                        : Theme.of(context).brightness ==
+                                              Brightness.dark
+                                        ? AppColors.otherBubbleDark
+                                        : Theme.of(
+                                            context,
+                                          ).colorScheme.surfaceContainerHighest,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (m.edited)
+                                        Text(
+                                          'Edited',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: fg.withOpacity(0.7),
                                           ),
                                         ),
+                                      if (m.edited) const SizedBox(width: 4),
+                                      Text(
+                                        TimeFormat.clockLabel(m.time),
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: fg.withOpacity(0.85),
+                                        ),
+                                      ),
+                                      if (m.isMine) ...[
+                                        const SizedBox(width: 4),
+                                        _tickIcon(m),
                                       ],
-                                    ),
-                                  )
-                                : m.mediaId != null
-                                ? _downloadButton(m, fg)
-                                : const Icon(Icons.insert_drive_file_rounded),
-                          // Caption / text under the media (or the message itself).
-                          // Emoji: verified rendering — the bubble sizes to its
-                          // content (no fixed height, no clipping/overlap); the
-                          // text runs at 15px so emoji glyphs sit on the same
-                          // baseline as the words instead of overflowing them.
-                          // Stickers (v1.1.35): a sticker ref renders as the
-                          // bundled PNG image, larger than an emoji, on the
-                          // transparent background (no bubble). Old emoji
-                          // stickers (plain glyphs) still render as big text.
-                          if (m.text.isNotEmpty && m.kind != MessageKind.voice)
-                            // Sticker (v1.4.37): the name comes from
-                            // the group-prefix-stripped text, so a
-                            // group sticker renders too — and a
-                            // sticker NEVER falls through to the Text
-                            // branch below: a missing/unknown asset
-                            // shows a placeholder icon, never the raw
-                            // "sticker:..." ref (the bug the user
-                            // filmed). The text, not the kind flag,
-                            // decides: _stickerRefParts checks the
-                            // ref in the text itself. Animated
-                            // stickers (v1.6.22) fall back to the
-                            // same-named static face when their
-                            // asset is missing.
-                            if (_stickerRefParts(_emojiOnlySource(m))
-                                case final refParts?)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 2),
-                                child: _buildStickerImage(
-                                  refParts.pack,
-                                  refParts.name,
-                                  fg,
-                                ),
-                              )
-                            else if (m.kind == MessageKind.sticker)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 2),
-                                child: Container(
-                                  width: 140,
-                                  height: 140,
-                                  alignment: Alignment.center,
-                                  decoration: BoxDecoration(
-                                    color: fg.withOpacity(0.12),
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
-                                  child: Icon(
-                                    Icons.emoji_emotions_rounded,
-                                    size: 56,
-                                    color: fg.withOpacity(0.5),
+                                    ],
                                   ),
                                 ),
                               )
                             else
-                              Padding(
-                                padding: EdgeInsets.only(
-                                  top: (m.kind == MessageKind.text) ? 0 : 6,
-                                ),
-                                child: Text.rich(
-                                  TextSpan(
-                                    children: _linkifiedSpans(
-                                      // Group nicknames (v1.4.12): the
-                                      // stored text keeps "@username: …",
-                                      // the bubble shows the nickname
-                                      // where one is set. Big emoji
-                                      // (v1.4.27): the bare emoji text
-                                      // only — no "@sender: " prefix.
-                                      isBigEmoji
-                                          ? _emojiOnlySource(m)
-                                          : _groupDisplayText(m),
-                                      TextStyle(
-                                        color: fg,
-                                        fontSize: isBigEmoji
-                                            ? _bigEmojiFontSize(emojiCount)
-                                            : 15,
-                                        height: isBigEmoji ? 1.15 : null,
-                                      ),
-                                      // v1.6.20: app blue on incoming
-                                      // bubbles; white on my own blue
-                                      // bubbles (a blue link on blue
-                                      // would be invisible).
-                                      m.isMine
-                                          ? Colors.white
-                                          : AppColors.appBlue,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          // Share links (v1.4.13): a share link sent
-                          // in chat used to be dead plain text — the
-                          // viewer had to copy it, open Share, paste
-                          // it. Now it is a real "Join share" button
-                          // under the bubble that opens Join at once.
-                          // The link itself is now an https browser
-                          // link (works in any browser, no app); the
-                          // app still parses old buraq://share links.
-                          if (ShareService.parseShareLink(m.text) != null)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 6),
-                              child: FilledButton.icon(
-                                onPressed: () {
-                                  final parsed = ShareService.parseShareLink(
-                                    m.text,
-                                  )!;
-                                  Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => ShareScreen(
-                                        chatName: _titleName,
-                                        kind: ShareKind.screen,
-                                        peerUsername: widget.chat.username,
-                                        roomId: parsed.$1,
-                                        password: parsed.$2,
-                                        hostUsername: widget.chat.username,
-                                        initialJoin: true,
-                                      ),
-                                    ),
-                                  );
-                                },
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 18,
-                                ),
-                                label: const Text('Join share'),
-                              ),
-                            ),
-                          // Voice bubbles show the WhatsApp footer: clock
-                          // time + tick at the bottom-RIGHT, inside the
-                          // bubble. Other bubbles keep the old footer (tick
-                          // only, time hidden until tapped).
-                          if (m.kind == MessageKind.voice)
-                            Row(
-                              mainAxisSize: MainAxisSize.max,
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              children: [
-                                Text(
-                                  TimeFormat.clockLabel(m.time),
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: fg.withValues(alpha: 0.7),
-                                  ),
-                                ),
-                                if (m.isMine) ...[
-                                  const SizedBox(width: 4),
-                                  _tickIcon(m),
-                                ],
-                              ],
-                            )
-                          else if (isBigEmoji)
-                            // WhatsApp-style (v1.4.27): time + tick in a
-                            // small pill under the big emoji — the time
-                            // is always visible here, not hidden until
-                            // tapped like in a normal text bubble.
-                            // NO Align wrapper (v1.4.33): an Align with
-                            // no widthFactor expands to the bubble's
-                            // full max width, which stretched the whole
-                            // bubble to bubbleMaxWidth and stranded the
-                            // bare emoji on the left. The column's
-                            // crossAxisAlignment above puts the pill on
-                            // the same side as the emoji instead.
-                            Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: m.isMine
-                                      ? ownBubbleBg
-                                      : Theme.of(context).brightness ==
-                                            Brightness.dark
-                                      ? AppColors.otherBubbleDark
-                                      : Theme.of(
-                                          context,
-                                        ).colorScheme.surfaceContainerHighest,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
+                              // Ticks are REAL only (see MessageStatus): pending =
+                              // clock, sent = single tick (server ack), delivered =
+                              // double tick, read = two SOLID/filled ticks (v1.4.43).
+                              // v1.6.18: time + tick are ALWAYS visible at the
+                              // bottom-RIGHT (same as the voice footer above) —
+                              // the old min-size row stranded the tick at the
+                              // bottom-LEFT under the text, which the user
+                              // rejected. The full timestamp still expands
+                              // below on tap.
+                              // v1.6.21: min-size + Align(right) — the
+                              // old max-size Row forced the whole bubble
+                              // to bubbleMaxWidth even for a one-word
+                              // message (the 1.6.18 right-align fix
+                              // stretched every short bubble full-row).
+                              // The footer must sit bottom-right WITHOUT
+                              // deciding the bubble's width.
+                              Align(
+                                alignment: Alignment.centerRight,
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
@@ -5844,7 +5995,7 @@ class _ChatScreenState extends State<ChatScreen>
                                       TimeFormat.clockLabel(m.time),
                                       style: TextStyle(
                                         fontSize: 11,
-                                        color: fg.withOpacity(0.85),
+                                        color: fg.withValues(alpha: 0.7),
                                       ),
                                     ),
                                     if (m.isMine) ...[
@@ -5854,98 +6005,54 @@ class _ChatScreenState extends State<ChatScreen>
                                   ],
                                 ),
                               ),
-                            )
-                          else
-                            // Ticks are REAL only (see MessageStatus): pending =
-                            // clock, sent = single tick (server ack), delivered =
-                            // double tick, read = two SOLID/filled ticks (v1.4.43).
-                            // v1.6.18: time + tick are ALWAYS visible at the
-                            // bottom-RIGHT (same as the voice footer above) —
-                            // the old min-size row stranded the tick at the
-                            // bottom-LEFT under the text, which the user
-                            // rejected. The full timestamp still expands
-                            // below on tap.
-                            // v1.6.21: min-size + Align(right) — the
-                            // old max-size Row forced the whole bubble
-                            // to bubbleMaxWidth even for a one-word
-                            // message (the 1.6.18 right-align fix
-                            // stretched every short bubble full-row).
-                            // The footer must sit bottom-right WITHOUT
-                            // deciding the bubble's width.
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (m.edited)
-                                    Text(
-                                      'Edited',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: fg.withOpacity(0.7),
-                                      ),
-                                    ),
-                                  if (m.edited) const SizedBox(width: 4),
-                                  Text(
-                                    TimeFormat.clockLabel(m.time),
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: fg.withValues(alpha: 0.7),
-                                    ),
-                                  ),
-                                  if (m.isMine) ...[
-                                    const SizedBox(width: 4),
-                                    _tickIcon(m),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          // Full timestamp, shown only after a tap, with a
-                          // subtle expand animation. Tap again to hide.
-                          // v1.6.18: right-aligned like the footer above.
-                          AnimatedSize(
-                            duration: const Duration(milliseconds: 200),
-                            alignment: Alignment.topCenter,
-                            child: showTimestamp
-                                ? Padding(
-                                    padding: const EdgeInsets.only(top: 4),
-                                    // v1.6.21: min-size + Align(right),
-                                    // same as the footer — a max-size
-                                    // Row here stretched the bubble too.
-                                    child: Align(
-                                      alignment: Alignment.centerRight,
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            _fullTimestamp(m.time),
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: fg.withValues(alpha: 0.7),
+                            // Full timestamp, shown only after a tap, with a
+                            // subtle expand animation. Tap again to hide.
+                            // v1.6.18: right-aligned like the footer above.
+                            AnimatedSize(
+                              duration: const Duration(milliseconds: 200),
+                              alignment: Alignment.topCenter,
+                              child: showTimestamp
+                                  ? Padding(
+                                      padding: const EdgeInsets.only(top: 4),
+                                      // v1.6.21: min-size + Align(right),
+                                      // same as the footer — a max-size
+                                      // Row here stretched the bubble too.
+                                      child: Align(
+                                        alignment: Alignment.centerRight,
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              _fullTimestamp(m.time),
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: fg.withValues(
+                                                  alpha: 0.7,
+                                                ),
+                                              ),
                                             ),
-                                          ),
-                                        ],
+                                          ],
+                                        ),
                                       ),
-                                    ),
-                                  )
-                                : const SizedBox.shrink(),
-                          ),
-                          if (m.reactions.isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              // Reactions at 20px with line height so multi-emoji
-                              // rows never overlap the bubble text above them.
-                              // Distinct emojis + total count (v1.4.5).
-                              child: Text(
-                                m.reactionLabel,
-                                style: const TextStyle(
-                                  fontSize: 20,
-                                  height: 1.2,
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                            if (m.reactions.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                // Reactions at 20px with line height so multi-emoji
+                                // rows never overlap the bubble text above them.
+                                // Distinct emojis + total count (v1.4.5).
+                                child: Text(
+                                  m.reactionLabel,
+                                  style: const TextStyle(
+                                    fontSize: 20,
+                                    height: 1.2,
+                                  ),
                                 ),
                               ),
-                            ),
-                        ],
-                      ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -6057,10 +6164,13 @@ class _ChatScreenState extends State<ChatScreen>
           color: greyTick,
         );
       case MessageStatus.delivered:
-        return const _TickSvg(
-          asset: 'assets/ticks/tick_double.svg',
-          color: greyTick,
-        );
+        // v1.6.7: NO colorFilter here — tick_double.svg carries
+        // its own colours (grey strokes + an opaque #2D36EF
+        // right disc that covers the left check's tip). A srcIn
+        // filter would flatten disc + checks into one grey blob.
+        // Rendered only on the own bubble, so the disc fill
+        // always matches its background.
+        return const _TickSvg(asset: 'assets/ticks/tick_double.svg');
       case MessageStatus.read:
         // No colour: the filled SVG carries its own colours
         // (white discs, blue checks) — a srcIn filter would

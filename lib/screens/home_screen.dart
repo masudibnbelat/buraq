@@ -68,6 +68,14 @@ class HomeScreen extends StatefulWidget {
   final ThemeController themeController;
   final VoidCallback onLogout;
 
+  /// Warm-resume reset signal (v1.6.7, main.dart): bumped when
+  /// the app comes back after actually being backgrounded. Home
+  /// resets to the Chats tab; a fresh mount already starts at
+  /// tab 0, so this only matters for a live HomeScreen.
+  static final resetToChatsSignal = ValueNotifier<int>(0);
+
+  static void requestResetToChats() => resetToChatsSignal.value++;
+
   /// The server says the account is gone (v1.1.20) — forwarded to
   /// Settings; the app clears only the dead session, never wipes.
   final VoidCallback onAccountGone;
@@ -79,6 +87,11 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   int _tab = 0;
   late final List<Widget> _pages;
+
+  /// Key to the chats page (v1.6.7): the warm-resume reset below
+  /// needs to reach into ChatListPage and put its filter back to
+  /// All + clear the search.
+  final _chatListKey = GlobalKey<_ChatListPageState>();
 
   /// Bumped on every Settings-tab tap: Settings smoothly scrolls
   /// back to the top (v1.4.5).
@@ -98,6 +111,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    HomeScreen.resetToChatsSignal.addListener(_onResetToChats);
     // REJOIN AFTER SWIPE-AWAY (v1.4.13): if the app process died
     // mid-call (Recents swipe / OS kill), CallService saved the
     // live call — rejoin the SAME call now (the other side sees at
@@ -111,6 +125,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     _pages = <Widget>[
       ChatListPage(
+        key: _chatListKey,
         onLogout: widget.onLogout,
         themeController: widget.themeController,
       ),
@@ -122,6 +137,17 @@ class _HomeScreenState extends State<HomeScreen> {
         scrollTopSignal: _settingsScrollSignal,
       ),
     ];
+  }
+
+  /// Warm-resume reset (v1.6.7): the app was backgrounded and
+  /// came back — wherever the user left it (Settings tab, a
+  /// Request filter, a pushed chat), it lands on the Chats list
+  /// with the All filter. Main pops the pushed routes; this
+  /// resets the tab + the inbox filter/search.
+  void _onResetToChats() {
+    if (!mounted) return;
+    if (_tab != 0) setState(() => _tab = 0);
+    _chatListKey.currentState?.resetToInbox();
   }
 
   Future<void> _maybeRejoinCall() async {
@@ -273,6 +299,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    HomeScreen.resetToChatsSignal.removeListener(_onResetToChats);
     _settingsScrollSignal.dispose();
     super.dispose();
   }
@@ -301,6 +328,15 @@ enum _InboxFilter { all, people, group, request, hidden }
 class _ChatListPageState extends State<ChatListPage>
     with SingleTickerProviderStateMixin {
   final _searchCtrl = TextEditingController();
+  // v1.6.7: the search field's OWN focus node. It never had one
+  // before, so when the route above it popped (a chat whose
+  // message field was focused, the app-lock PIN field, a dialog),
+  // Flutter's focus traversal handed focus to the only TextField
+  // on Home — the search bar — and the keyboard popped up on
+  // opening Chats without any tap. With an explicit node the
+  // field is unfocused on mount / on return (see _clearSearch)
+  // and only ever focuses when the user taps it.
+  final _searchFocus = FocusNode();
   Timer? _searchTimer;
   // Local-first search query (v1.4.17): lowercased, '@' stripped.
   // The inbox list filters on this at once, every keystroke — the
@@ -312,6 +348,12 @@ class _ChatListPageState extends State<ChatListPage>
   // Whether the "notifications are off" prompt has been shown this
   // launch (v1.1.30 — it must never pop twice in one session).
   bool _notificationsPromptShown = false;
+
+  // Background update (v1.6.7): the completed dialog is shown
+  // once per finished download, only over Home itself.
+  bool _updateDialogShowing = false;
+  bool _completedUpdatePending = false;
+  String? _seenCompletedPath;
 
   // Live search result's avatar (cached profile, if they have one).
   String? _searchAvatarUrl;
@@ -528,9 +570,16 @@ class _ChatListPageState extends State<ChatListPage>
     // In-app update: check GitHub once per launch; when a newer
     // release is out, offer it here. A failed check stays silent.
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      // v1.6.7: never open Chats with the search field focused —
+      // focus can fall through here from the lock screen's PIN
+      // field (autofocus) when Home mounts after unlock.
+      _searchFocus.unfocus();
       _checkForAppUpdate();
       unawaited(_checkNotificationsEnabled());
     });
+    // v1.6.7: a background update download finishing while Home
+    // is mounted shows the completed dialog (see _onUpdaterChanged).
+    AppUpdater.instance.downloadChanged.addListener(_onUpdaterChanged);
   }
 
   /// Notifications blocked at OS level (v1.1.30): the foreground
@@ -592,16 +641,88 @@ class _ChatListPageState extends State<ChatListPage>
   /// with two buttons — "Skip update" (records the version, so it
   /// does not nag again for it) and "Update". A skipped version
   /// never shows again on entry; a newer one still does.
+  ///
+  /// v1.6.7 — BACKGROUND DOWNLOAD: no dialog here any more. When
+  /// an update is found, the APK starts downloading silently in
+  /// the background (screen kept awake by AppUpdater); the
+  /// completed dialog appears when it finishes — see
+  /// [_onUpdaterChanged] / [_maybeShowCompletedUpdate]. A
+  /// download that finished in an earlier run is offered at once
+  /// via [AppUpdater.pendingCompletedUpdate], before the 24h
+  /// throttle below can swallow it.
   Future<void> _checkForAppUpdate() async {
+    final pending = await AppUpdater.instance.pendingCompletedUpdate();
+    if (pending != null && mounted) {
+      if (await AppUpdater.instance.isVersionSkipped(pending.version)) {
+        return;
+      }
+      _completedUpdatePending = true;
+      _maybeShowCompletedUpdate();
+      return;
+    }
+    // v1.6.7: a background download that failed on an earlier run
+    // is retried at once — the 24h throttle below must not make
+    // the user wait a day for the retry.
+    final failed = await AppUpdater.instance.failedBackgroundVersion();
+    if (failed != null && mounted) {
+      final retry = await AppUpdater.instance.checkForUpdate();
+      // Whatever the latest is now — the failed version or a
+      // newer one — download it; only fall through when the check
+      // itself found nothing to download.
+      if (retry != null &&
+          mounted &&
+          !await AppUpdater.instance.isVersionSkipped(retry.version)) {
+        unawaited(AppUpdater.instance.startBackgroundDownload(retry));
+        return;
+      }
+    }
     final info = await AppUpdater.instance.checkOncePerLaunch();
     if (info == null || !mounted) return;
     if (await AppUpdater.instance.isVersionSkipped(info.version)) return;
+    unawaited(AppUpdater.instance.startBackgroundDownload(info));
+  }
+
+  /// A background download just finished (v1.6.7): remember it
+  /// and offer the completed dialog. Fires on every progress
+  /// tick, so only the null → path transition acts.
+  void _onUpdaterChanged() {
+    final u = AppUpdater.instance;
+    final path = u.backgroundDownloadedPath;
+    final info = u.backgroundUpdate;
+    if (path == null || info == null) return;
+    if (path == _seenCompletedPath) return;
+    _seenCompletedPath = path;
+    _completedUpdatePending = true;
+    _maybeShowCompletedUpdate();
+  }
+
+  /// Show the "Download complete" dialog (v1.6.7): only over
+  /// Home itself — never on top of an open chat, a call, or
+  /// another dialog/sheet. When the user is elsewhere the
+  /// pending flag keeps it, and it shows on the return to Home
+  /// (see [_openChat]). Hiding it clears the flag: the user
+  /// hid it on purpose, and Settings still offers Install.
+  Future<void> _maybeShowCompletedUpdate() async {
+    if (!_completedUpdatePending || _updateDialogShowing || !mounted) return;
+    final u = AppUpdater.instance;
+    final info = u.backgroundUpdate;
+    if (info == null || u.backgroundDownloadedPath == null) return;
+    if (await u.isVersionSkipped(info.version)) {
+      _completedUpdatePending = false;
+      return;
+    }
+    // Re-check after the await above: the page may have gone
+    // away while the prefs read ran — never use context then.
     if (!mounted) return;
-    showUpdateDialog(
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _updateDialogShowing = true;
+    await showUpdateDialog(
       context,
       knownUpdate: info,
       onSkip: (v) => AppUpdater.instance.markVersionSkipped(v),
     );
+    _updateDialogShowing = false;
+    if (mounted) _completedUpdatePending = false;
   }
 
   void _onIncomingGroupCall() {
@@ -649,11 +770,13 @@ class _ChatListPageState extends State<ChatListPage>
 
   @override
   void dispose() {
+    AppUpdater.instance.downloadChanged.removeListener(_onUpdaterChanged);
     _searchTimer?.cancel();
     _typingTimer?.cancel();
     _profileRetryTimer?.cancel();
     _listController.dispose();
     _searchCtrl.dispose();
+    _searchFocus.dispose();
     _incomingSub?.cancel();
     _typingSub?.cancel();
     _presenceSub?.cancel();
@@ -1266,6 +1389,18 @@ class _ChatListPageState extends State<ChatListPage>
       'notify=${ChatService.currentOpenChatId != chatId}',
     );
 
+    // Chat-delete for everyone (v1.6.7): the peer deleted this
+    // whole chat — a 'delete' envelope with {"chat_delete":
+    // true} (see LiveMessage.isChatDelete). Delete it locally
+    // exactly like my own Delete for me, and never a bubble,
+    // never a notification, never a tone. This runs BEFORE the
+    // notify block below. Local-only: it must NOT send a delete
+    // back (see _deleteChatById).
+    if (msg.isChatDelete) {
+      unawaited(_deleteChatById(chatId, from));
+      return;
+    }
+
     // NOTIFY (v1.1.14): buzz whenever this chat is NOT the one on
     // screen — backgrounded, on Home, or inside a different chat.
     // The old code only notified when backgrounded, so a message
@@ -1786,10 +1921,12 @@ class _ChatListPageState extends State<ChatListPage>
                   ctx,
                   icon: Icons.delete_outline_rounded,
                   title: 'Delete chat',
-                  subtitle: 'Delete messages on this phone',
-                  titleColor: scheme.error,
-                  iconTileColor: scheme.errorContainer,
-                  iconColor: scheme.error,
+                  subtitle: 'Delete for me, or for everyone',
+                  // v1.6.7: FULL dark-red card, white text + white
+                  // icon — the same treatment as "Delete for
+                  // everyone" in chat_screen.dart (was red text +
+                  // red tile on a grey card).
+                  fullDanger: true,
                   onTap: () {
                     Navigator.pop(ctx);
                     _confirmDeleteChat(chat);
@@ -1803,40 +1940,139 @@ class _ChatListPageState extends State<ChatListPage>
     );
   }
 
-  /// Delete: confirm first, then wipe the LOCAL chat and its
-  /// messages. Local-only — the server stores no messages, so the
-  /// other side keeps theirs; the dialog says so plainly.
+  /// Delete: ask HOW first, then wipe. Two choices for a 1-1
+  /// chat (v1.6.7) — "Delete for me" (this phone only, the old
+  /// behaviour) and "Delete for everyone" (both phones, see
+  /// [_deleteChat]). Groups offer Delete for me only: there is
+  /// no group-wide delete, and other members keep their
+  /// messages — the dialog says so plainly.
   Future<void> _confirmDeleteChat(ChatItem chat) async {
-    final confirmed = await showDialog<bool>(
+    final canDeleteBoth = !chat.isGroup && chat.username.isNotEmpty;
+    final choice = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete this chat?'),
-        content: Text(
-          chat.isGroup
-              ? 'Messages in this group will be deleted from this phone.\n\nOnly deleted on this phone — other members keep their messages.'
-              : 'Messages in this chat will be deleted from this phone.\n\nOnly deleted on this phone — the other person keeps their messages.',
+      builder: (ctx) => Dialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Delete this chat?',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: math.min(Responsive.wPct(ctx, 0.05), 20.0),
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                chat.isGroup
+                    ? 'Messages in this group will be deleted from this phone.\n\nGroups can only be deleted for you — other members keep their messages.'
+                    : 'All messages in this chat will be deleted.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              if (canDeleteBoth)
+                SlideFadeIn(
+                  delay: const Duration(milliseconds: 40),
+                  child: _newSheetTile(
+                    ctx,
+                    icon: Icons.delete_forever_rounded,
+                    title: 'Delete for everyone',
+                    subtitle:
+                        'Removes this chat for you and for ${chat.username}.',
+                    // FULL dark-red card, white text + white icon
+                    // — same as "Delete for everyone" in
+                    // chat_screen.dart.
+                    fullDanger: true,
+                    onTap: () => Navigator.pop(ctx, 'everyone'),
+                  ),
+                ),
+              if (canDeleteBoth) const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 120),
+                child: _newSheetTile(
+                  ctx,
+                  icon: Icons.delete_outline_rounded,
+                  title: 'Delete for me',
+                  subtitle: 'Removes this chat from this phone only.',
+                  onTap: () => Navigator.pop(ctx, 'me'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+            ],
+          ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              // v1.6.13: dark red bg (was scheme.error bright red
-              // 0xFFD32F2F); white label stays readable on it.
-              backgroundColor: AppColors.deleteRed,
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete'),
-          ),
-        ],
       ),
     );
-    if (confirmed == true) await _deleteChat(chat);
+    if (choice == 'everyone') {
+      await _deleteChat(chat, forEveryone: true);
+    } else if (choice == 'me') {
+      await _deleteChat(chat);
+    }
   }
 
-  Future<void> _deleteChat(ChatItem chat) async {
+  /// Delete a chat (v1.6.7): local wipe first, then — only for
+  /// "Delete for everyone" — the peer is told with a 'delete'
+  /// envelope carrying {"chat_delete": true}. It rides the normal
+  /// relay (ChatService.send enqueues it in the outbox first, so
+  /// deleting while offline still reaches the peer on reconnect;
+  /// the server stores the envelope for an offline peer and
+  /// delivers it on their next connect, exactly like a
+  /// per-message delete-for-both — no server change needed). The
+  /// peer's phone deletes the whole chat on receipt (see
+  /// [_deleteChatById] + ChatScreen's listener). LIMIT: the peer
+  /// must open the app to receive it — if they never open it,
+  /// their copy stays. The send happens AFTER the local wipe so
+  /// the outbox row is never cleared by it (ChatStore.clear
+  /// deletes outbox rows for the chat).
+  Future<void> _deleteChat(ChatItem chat, {bool forEveryone = false}) async {
+    await _deleteChatLocal(chat);
+    if (!forEveryone || chat.isGroup || chat.username.isEmpty) return;
+    ChatService.instance.send(
+      toUsername: chat.username,
+      text: jsonEncode({'chat_delete': true}),
+      kind: 'delete',
+    );
+    if (mounted) showInfoSnack(context, 'Deleted for everyone.');
+  }
+
+  /// A chat-delete envelope arrived from the peer (v1.6.7): they
+  /// deleted this whole chat for everyone. Delete it locally
+  /// exactly like my own Delete for me — and NEVER send a delete
+  /// back, or the two phones would ping-pong deletes forever.
+  /// The row may already be gone from the list; the history on
+  /// disk is wiped either way.
+  Future<void> _deleteChatById(String chatId, String username) async {
+    final i = _chats.indexWhere((c) => c.id == chatId);
+    if (i >= 0) {
+      await _deleteChatLocal(_chats[i]);
+    } else if (username.isNotEmpty) {
+      await _deleteChatLocal(_chatFor(username, ''));
+    } else {
+      await ChatStore.instance.clear(chatId);
+    }
+  }
+
+  /// Local wipe for one chat (was [_deleteChat] before v1.6.7):
+  /// SQLite messages + outbox rows, the contacts row, pin /
+  /// archive / hidden flags, the display-name override, and the
+  /// FriendRequestStore contact (1-1) so the next reload does
+  /// not rebuild the row — a later message from them arrives as
+  /// a fresh friend request, not a chat. Groups are remembered
+  /// in deleted_group_chats_v1 instead (no leave-group endpoint).
+  Future<void> _deleteChatLocal(ChatItem chat) async {
     // 1. Local history: SQLite messages + queued outbox rows for
     // this chat (ChatStore.clear is the existing delete path).
     await ChatStore.instance.clear(chat.id);
@@ -2032,9 +2268,25 @@ class _ChatListPageState extends State<ChatListPage>
     }
   }
 
+  /// Warm-resume reset (v1.6.7, HomeScreen): back to the plain
+  /// Chats list — search cleared (and unfocused) + filter All.
+  /// Called from Home's reset signal when the app comes back
+  /// after being backgrounded.
+  void resetToInbox() {
+    _clearSearch();
+    if (_filter != _InboxFilter.all) {
+      setState(() => _filter = _InboxFilter.all);
+    }
+  }
+
   void _clearSearch() {
     _searchTimer?.cancel();
     _searchCtrl.clear();
+    // v1.6.7: leaving the search also drops its focus — this is
+    // the return-from-chat path, where the popped chat's focused
+    // message field used to hand focus to this field and pop the
+    // keyboard up on the inbox without any tap.
+    _searchFocus.unfocus();
     setState(() {
       _searchQuery = '';
       _found = null;
@@ -2079,6 +2331,9 @@ class _ChatListPageState extends State<ChatListPage>
     // opened this chat.
     _clearSearch();
     _reloadFromStore();
+    // v1.6.7: a background update that finished while this chat
+    // was open shows its completed dialog now that Home is on top.
+    _maybeShowCompletedUpdate();
   }
 
   Future<void> _acceptRequest(String username) async {
@@ -2285,12 +2540,19 @@ class _ChatListPageState extends State<ChatListPage>
     Color? titleColor,
     Color? iconTileColor,
     Color? iconColor,
+    // v1.6.7: full dark-red card — the whole tile is
+    // AppColors.deleteRed with white text + white icon, the same
+    // treatment as the "Delete for everyone" card in
+    // chat_screen.dart _DeleteOptionsSheet. The old red icon on
+    // a red tile was invisible (red on red).
+    bool fullDanger = false,
   }) {
     final scheme = Theme.of(ctx).colorScheme;
     final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
+    final isFullDanger = fullDanger;
     return PressScale(
       child: Material(
-        color: scheme.surfaceContainerHigh,
+        color: isFullDanger ? AppColors.deleteRed : scheme.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(20),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -2306,13 +2568,17 @@ class _ChatListPageState extends State<ChatListPage>
                   width: tileSize,
                   height: tileSize,
                   decoration: BoxDecoration(
-                    color: iconTileColor ?? scheme.primaryContainer,
+                    color: isFullDanger
+                        ? Colors.white.withValues(alpha: 0.22)
+                        : (iconTileColor ?? scheme.primaryContainer),
                     borderRadius: BorderRadius.circular(16),
                   ),
                   child: Icon(
                     icon,
                     size: math.min(Responsive.wPct(ctx, 0.067), 26.0),
-                    color: iconColor ?? scheme.onPrimaryContainer,
+                    color: isFullDanger
+                        ? Colors.white
+                        : (iconColor ?? scheme.onPrimaryContainer),
                   ),
                 ),
                 SizedBox(width: Responsive.wPct(ctx, 0.035)),
@@ -2325,7 +2591,9 @@ class _ChatListPageState extends State<ChatListPage>
                         style: TextStyle(
                           fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
                           fontWeight: FontWeight.w600,
-                          color: titleColor ?? scheme.onSurface,
+                          color: isFullDanger
+                              ? Colors.white
+                              : (titleColor ?? scheme.onSurface),
                         ),
                       ),
                       const SizedBox(height: 2),
@@ -2333,7 +2601,9 @@ class _ChatListPageState extends State<ChatListPage>
                         subtitle,
                         style: TextStyle(
                           fontSize: math.min(Responsive.wPct(ctx, 0.036), 14.0),
-                          color: scheme.onSurfaceVariant,
+                          color: isFullDanger
+                              ? Colors.white.withValues(alpha: 0.85)
+                              : scheme.onSurfaceVariant,
                         ),
                       ),
                     ],
@@ -2342,7 +2612,7 @@ class _ChatListPageState extends State<ChatListPage>
                 Icon(
                   Icons.chevron_right_rounded,
                   size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
-                  color: scheme.onSurfaceVariant,
+                  color: isFullDanger ? Colors.white : scheme.onSurfaceVariant,
                 ),
               ],
             ),
@@ -3005,6 +3275,9 @@ class _ChatListPageState extends State<ChatListPage>
       builder: (context, value, _) {
         return TextField(
           controller: _searchCtrl,
+          // v1.6.7: never take focus / keyboard until tapped.
+          focusNode: _searchFocus,
+          autofocus: false,
           onChanged: _onSearchChanged,
           onSubmitted: (v) => _checkUser(v.trim().toLowerCase()),
           decoration: InputDecoration(

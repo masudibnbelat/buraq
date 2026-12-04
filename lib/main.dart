@@ -651,6 +651,13 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   /// When the app was last backgrounded (null = never / in use).
   DateTime? _backgroundedAt;
 
+  /// v1.6.7: true only when the app was REALLY backgrounded
+  /// (paused/hidden). Unlike [_backgroundedAt] this is set even
+  /// when the app lock is off, and it is consumed on the next
+  /// resume — so a later in-app resume (image picker, permission
+  /// dialog, notification tap) never re-triggers the reset.
+  bool _wasBackgrounded = false;
+
   /// One-time prompt guards (v1.6.0): the full-screen-intent
   /// dialog (item 9) and the battery-exemption dialog (item 10)
   /// are each shown at most once ever — a flag in
@@ -846,7 +853,36 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     NotificationService.isAppInForeground = state == AppLifecycleState.resumed;
+    // v1.6.7: 'inactive' is deliberately NOT here — it also fires
+    // for in-app dialogs, the image picker and permission sheets,
+    // which are not "leaving the app".
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _wasBackgrounded = true;
+    }
     if (state == AppLifecycleState.resumed) {
+      // v1.6.7: ALWAYS land on Chats after leaving the app —
+      // wherever the user was (Settings tab, a Request filter, a
+      // pushed chat), reopening shows the Chats list, All filter.
+      // Cold start already does this (Home mounts at tab 0);
+      // this is the warm-resume path. Skipped while a call or a
+      // share is live (popping their screen would kill them) and
+      // when the app was never backgrounded at all.
+      if (_wasBackgrounded && _loggedIn) {
+        _wasBackgrounded = false;
+        final callStatus = CallService.instance.status.value;
+        final shareState = ShareService.instance.state.value;
+        final inCall =
+            callStatus == CallStatus.calling ||
+            callStatus == CallStatus.connected ||
+            callStatus == CallStatus.incoming;
+        final sharing =
+            shareState == ShareState.live || shareState == ShareState.starting;
+        if (!inCall && !sharing) {
+          navigatorKey.currentState?.popUntil((r) => r.isFirst);
+          HomeScreen.requestResetToChats();
+        }
+      }
       // v1.4.15: back from PiP dismiss / background with a LIVE
       // call — re-bind the videos (they can come back black after
       // the view was recreated), make sure my camera is still

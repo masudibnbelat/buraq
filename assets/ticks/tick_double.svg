@@ -1,21 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="23" height="16" viewBox="0 0 23 16" fill="none">
-  <!-- Buraq tick: delivered (v1.6.18 overlap fix).
-       TWO circle badges where the second CLIMBS onto the
-       first — measured off the user's desired screenshot
-       (disc diameter ~33 px, centre distance ~18 px, i.e.
-       ~45% overlap; the right centre sits almost exactly
-       on the left disc's right edge). Centres 7.4 units
-       apart on a 13.54-unit diameter: 7.5 and 14.9 (was
-       11 apart, ~19% overlap, side by side). Drawn per
-       badge — left badge first, right badge on top — so
-       the right badge covers the tip of the left check:
-       one on top of the other, like his screenshot. Badge
-       geometry unchanged from v1.6.15 (ring 0.170 of R,
-       check stroke 0.22 of R, vertex (-0.117, +0.163)R).
-       Colour comes from `currentColor` via SvgPicture's
-       colorFilter in chat_screen.dart. -->
-  <circle cx="7.5" cy="8" r="6.77" stroke="currentColor" stroke-width="1.26"/>
-  <path d="M4.84 8.07 L6.63 9.21 L10.02 5.96" stroke="currentColor" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-  <circle cx="14.9" cy="8" r="6.77" stroke="currentColor" stroke-width="1.26"/>
-  <path d="M12.24 8.07 L14.03 9.21 L17.42 5.96" stroke="currentColor" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <!-- Buraq tick: delivered (v1.6.7 — the v1.6.18 overlap fix
+       did NOT actually overlap: both circles had fill="none",
+       so a stroke-only right circle could cover nothing and
+       the middle showed TWO arcs plus the tip of the left
+       check poking out (user's screenshot). Fixed here: the
+       right badge is now an OPAQUE disc filled with the own-
+       bubble colour #2D36EF, drawn AFTER the left badge, so
+       it covers the left circle's right arc and the left
+       check's tip — in the middle only ONE line remains, the
+       right badge's left arc: one badge stacked on top of
+       the other, like the icon the user showed. Geometry
+       unchanged (centres 7.5 and 14.9, r 6.77, ring 0.170
+       of R, check stroke 0.22 of R). Colours are EXPLICIT
+       in this file (grey = white 55% via stroke-opacity,
+       disc = #2D36EF) and chat_screen.dart renders it
+       WITHOUT a colorFilter — a srcIn filter would flatten
+       the opaque disc and both checks into one grey blob.
+       The tick only ever renders on the own bubble
+       (#2D36EF in both themes), so the disc fill always
+       matches its background. -->
+  <circle cx="7.5" cy="8" r="6.77" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1.26"/>
+  <path d="M4.84 8.07 L6.63 9.21 L10.02 5.96" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="14.9" cy="8" r="6.77" fill="#2D36EF" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1.26"/>
+  <path d="M12.24 8.07 L14.03 9.21 L17.42 5.96" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1.63" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 </svg>

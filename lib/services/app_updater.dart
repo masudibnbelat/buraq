@@ -4,11 +4,15 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+
+import 'call_service.dart';
 
 /// In-app update from GitHub releases — no Play Store, no manual
 /// download. The flow, exactly like Moan's updater:
@@ -102,6 +106,290 @@ class AppUpdater {
   /// the auto-show does not nag again for this version. A newer
   /// version still shows. Explicit opens from Settings ignore this.
   static const _skippedVersionKey = 'skipped_update_version_v1';
+
+  /// Background download (v1.6.7): a completed download is
+  /// remembered in SharedPreferences (version + file + byte
+  /// count) so a dismissed modal, a navigation away, or an app
+  /// restart still offers Install — never a stale/partial file:
+  /// the byte count must match before it is offered.
+  static const _bgVersionKey = 'updater_bg_version';
+  static const _bgPathKey = 'updater_bg_path';
+  static const _bgTotalKey = 'updater_bg_total_bytes';
+  static const _bgSizeKey = 'updater_bg_size_bytes';
+  static const _bgFileKey = 'updater_bg_filename';
+
+  /// A background download that FAILED (v1.6.7): its version is
+  /// remembered so the next app launch retries it at once, instead
+  /// of waiting out the 24h auto-check throttle.
+  static const _bgFailedVersionKey = 'updater_bg_failed_version';
+
+  // --- Background-download state (v1.6.7) -----------------------
+  // The update dialog + Home read this, never a second download.
+  // [downloadChanged] bumps on every progress/state change; the
+  // dialog listens to it and mirrors these fields live.
+
+  /// The release currently downloading / downloaded in the
+  /// background, null when nothing is.
+  UpdateInfo? backgroundUpdate;
+
+  /// 0..1 progress of the background download.
+  double backgroundProgress = 0;
+
+  /// Bytes received / total, live speed (bytes/sec).
+  int backgroundReceived = 0;
+  int backgroundTotal = 0;
+  double backgroundSpeed = 0;
+
+  /// Local APK path once the background download finished AND
+  /// verified (byte count == expected size). Null otherwise.
+  String? backgroundDownloadedPath;
+
+  /// Plain-language failure of the background download, if any.
+  String? backgroundError;
+
+  /// Bumped on every background-download progress/state change.
+  final ValueNotifier<int> downloadChanged = ValueNotifier<int>(0);
+
+  bool _bgDownloading = false;
+  Future<void>? _bgFuture;
+
+  /// True while a background download is running.
+  bool get isBackgroundDownloading => _bgDownloading;
+
+  void _notifyDownloadChanged() => downloadChanged.value++;
+
+  /// Screen wakelock for the download + install (v1.6.7): the
+  /// screen must not lock while an update is downloading — the
+  /// user asked for this explicitly. Held only by the updater;
+  /// released when the download finishes/fails, or when the
+  /// installer opens (see [installApk]).
+  bool _wakelockHeld = false;
+
+  Future<void> _holdWakelock() async {
+    if (_wakelockHeld) return;
+    _wakelockHeld = true;
+    try {
+      await WakelockPlus.enable();
+    } catch (_) {
+      // The download still works with the screen off — the
+      // wakelock is a nicety, never a failure.
+    }
+  }
+
+  Future<void> _releaseWakelock() async {
+    if (!_wakelockHeld) return;
+    _wakelockHeld = false;
+    // Never steal the call's wakelock: if a call is live, the
+    // screen must stay on for the call — CallService owns the
+    // wakelock then and releases it when the call ends.
+    try {
+      final s = CallService.instance.status.value;
+      if (s == CallStatus.calling ||
+          s == CallStatus.connected ||
+          s == CallStatus.incoming) {
+        return;
+      }
+    } catch (_) {}
+    try {
+      await WakelockPlus.disable();
+    } catch (_) {}
+  }
+
+  /// Start downloading [info] in the background (v1.6.7): silent,
+  /// no dialog, no toast — Home calls this as soon as an update
+  /// is found. Safe to call twice: a download already running
+  /// for the same version is joined, never duplicated; an already
+  /// verified download for this version returns at once. The
+  /// caller does NOT await this (Home fires and forgets); the
+  /// dialog + Home observe [downloadChanged]. Completes by
+  /// setting [backgroundDownloadedPath] (verified) or
+  /// [backgroundError]. The wakelock is held for the whole
+  /// download and released in [_runBackgroundDownload].
+  Future<void> startBackgroundDownload(UpdateInfo info) async {
+    if (backgroundDownloadedPath != null &&
+        backgroundUpdate?.version == info.version) {
+      final f = File(backgroundDownloadedPath!);
+      if (await f.exists()) {
+        final total = backgroundTotal > 0 ? backgroundTotal : info.sizeBytes;
+        if (total <= 0 || await f.length() == total) return;
+      }
+      backgroundDownloadedPath = null;
+    }
+    if (_bgDownloading) {
+      if (backgroundUpdate?.version == info.version && _bgFuture != null) {
+        await _bgFuture;
+      }
+      // A different version is downloading — leave it alone.
+      return;
+    }
+    _bgDownloading = true;
+    backgroundUpdate = info;
+    backgroundDownloadedPath = null;
+    backgroundError = null;
+    backgroundReceived = 0;
+    backgroundTotal = info.sizeBytes;
+    backgroundProgress = 0;
+    backgroundSpeed = 0;
+    _notifyDownloadChanged();
+    await _holdWakelock();
+    _bgFuture = _runBackgroundDownload(info);
+    try {
+      await _bgFuture;
+    } finally {
+      _bgDownloading = false;
+      _bgFuture = null;
+    }
+  }
+
+  Future<void> _runBackgroundDownload(UpdateInfo info) async {
+    try {
+      final path = await downloadApk(info, (received, total, speed) {
+        backgroundReceived = received;
+        backgroundTotal = total;
+        backgroundProgress = total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
+        backgroundSpeed = speed;
+        _notifyDownloadChanged();
+      });
+      if (path == null) {
+        backgroundError =
+            'Download failed. Check your connection and try again.';
+        await _saveFailedVersion(info.version);
+      } else {
+        backgroundDownloadedPath = path;
+        backgroundProgress = 1.0;
+        if (backgroundTotal > 0) backgroundReceived = backgroundTotal;
+        await _clearFailedVersion();
+        await _saveCompletedPrefs(info, path);
+      }
+    } catch (_) {
+      backgroundError ??=
+          'Download failed. Check your connection and try again.';
+      await _saveFailedVersion(info.version);
+    } finally {
+      await _releaseWakelock();
+      _notifyDownloadChanged();
+    }
+  }
+
+  /// A completed download remembered from an earlier run (v1.6.7):
+  /// returns the UpdateInfo when the saved file is still there,
+  /// still for a NEWER version than installed, and its byte count
+  /// still matches — otherwise clears the stale record and
+  /// returns null. Also mirrors the result into the in-memory
+  /// fields so the dialog shows Install at once. The download URL
+  /// is empty — nothing is downloaded again; only Install uses it.
+  Future<UpdateInfo?> pendingCompletedUpdate() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final version = prefs.getString(_bgVersionKey);
+      final path = prefs.getString(_bgPathKey);
+      final total = prefs.getInt(_bgTotalKey) ?? 0;
+      if (version == null || version.isEmpty || path == null || path.isEmpty) {
+        return null;
+      }
+      final current = await currentVersion();
+      if (!_isNewer(version, current)) {
+        await _clearCompletedPrefs();
+        return null;
+      }
+      final file = File(path);
+      if (!await file.exists()) {
+        await _clearCompletedPrefs();
+        return null;
+      }
+      if (total > 0 && await file.length() != total) {
+        await _clearCompletedPrefs();
+        return null;
+      }
+      final info = UpdateInfo(
+        tag: 'v$version',
+        version: version,
+        notes: '',
+        downloadUrl: '',
+        fileName: prefs.getString(_bgFileKey) ?? 'buraq-update.apk',
+        sizeBytes: prefs.getInt(_bgSizeKey) ?? total,
+      );
+      backgroundUpdate = info;
+      backgroundDownloadedPath = path;
+      backgroundTotal = total;
+      backgroundReceived = total;
+      backgroundProgress = 1.0;
+      backgroundError = null;
+      return info;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Verified local path for [info]'s completed download, or null
+  /// (not downloaded, or stale/partial — never offered). Checks
+  /// the in-memory download first, then the persisted record.
+  Future<String?> completedPathFor(UpdateInfo info) async {
+    if (backgroundUpdate?.version == info.version &&
+        backgroundDownloadedPath != null) {
+      final f = File(backgroundDownloadedPath!);
+      if (await f.exists()) {
+        final total = backgroundTotal > 0 ? backgroundTotal : info.sizeBytes;
+        if (total <= 0 || await f.length() == total) {
+          return backgroundDownloadedPath;
+        }
+      }
+      backgroundDownloadedPath = null;
+    }
+    final pending = await pendingCompletedUpdate();
+    if (pending != null && pending.version == info.version) {
+      return backgroundDownloadedPath;
+    }
+    return null;
+  }
+
+  /// Version of a background download that failed on an earlier
+  /// run (v1.6.7), or null. Home retries it on the next launch.
+  Future<String?> failedBackgroundVersion() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.getString(_bgFailedVersionKey);
+      return (v == null || v.isEmpty) ? null : v;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _saveFailedVersion(String version) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_bgFailedVersionKey, version);
+    } catch (_) {}
+  }
+
+  Future<void> _clearFailedVersion() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_bgFailedVersionKey);
+    } catch (_) {}
+  }
+
+  Future<void> _saveCompletedPrefs(UpdateInfo info, String path) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_bgVersionKey, info.version);
+      await prefs.setString(_bgPathKey, path);
+      await prefs.setInt(_bgTotalKey, backgroundTotal);
+      await prefs.setInt(_bgSizeKey, info.sizeBytes);
+      await prefs.setString(_bgFileKey, info.fileName);
+    } catch (_) {}
+  }
+
+  Future<void> _clearCompletedPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_bgVersionKey);
+      await prefs.remove(_bgPathKey);
+      await prefs.remove(_bgTotalKey);
+      await prefs.remove(_bgSizeKey);
+      await prefs.remove(_bgFileKey);
+    } catch (_) {}
+  }
 
   bool _checkedThisLaunch = false;
 
@@ -427,7 +715,7 @@ class AppUpdater {
   Future<String?> downloadApk(
     UpdateInfo info,
     void Function(int receivedBytes, int totalBytes, double bytesPerSecond)
-        onProgress,
+    onProgress,
   ) async {
     final client = http.Client();
     try {
@@ -440,8 +728,9 @@ class AppUpdater {
       // 302s to objects.githubusercontent.com) and learn the real
       // size + whether Range requests are supported.
       final probe = await _probeUrl(client, info.downloadUrl);
-      final total =
-          probe.contentLength > 0 ? probe.contentLength : info.sizeBytes;
+      final total = probe.contentLength > 0
+          ? probe.contentLength
+          : info.sizeBytes;
 
       // Shared progress state: throttled to ~4 reports/sec so the
       // screen rebuilds a few times a second, not per chunk.
@@ -455,14 +744,11 @@ class AppUpdater {
         final elapsedMs = now.difference(lastReportAt).inMilliseconds;
         if (!finalReport && elapsedMs < 250) return;
         final deltaBytes = received - lastReportedBytes;
-        final instant =
-            elapsedMs > 0 ? deltaBytes / (elapsedMs / 1000) : 0.0;
-        speedEma =
-            speedEma == 0 ? instant : speedEma * 0.6 + instant * 0.4;
+        final instant = elapsedMs > 0 ? deltaBytes / (elapsedMs / 1000) : 0.0;
+        speedEma = speedEma == 0 ? instant : speedEma * 0.6 + instant * 0.4;
         lastReportAt = now;
         lastReportedBytes = received;
-        final elapsedSec =
-            now.difference(startedAt).inMilliseconds / 1000;
+        final elapsedSec = now.difference(startedAt).inMilliseconds / 1000;
         final speed = finalReport
             ? (elapsedSec > 0 ? received / elapsedSec : speedEma)
             : speedEma;
@@ -486,13 +772,7 @@ class AppUpdater {
       // failure falls through to the single-stream download.
       var ok = false;
       if (probe.acceptsRanges && total >= 8 * 1024 * 1024) {
-        ok = await _downloadInSegments(
-          client,
-          probe.url,
-          total,
-          path,
-          onBytes,
-        );
+        ok = await _downloadInSegments(client, probe.url, total, path, onBytes);
       }
       if (!ok) {
         // Fresh single-stream attempt (same as the old path, but
@@ -546,8 +826,9 @@ class AppUpdater {
         }
         if (res.statusCode == 200) {
           contentLength = res.contentLength ?? -1;
-          acceptsRanges =
-              (res.headers['accept-ranges'] ?? '').contains('bytes');
+          acceptsRanges = (res.headers['accept-ranges'] ?? '').contains(
+            'bytes',
+          );
         }
         break;
       } catch (_) {
@@ -702,14 +983,28 @@ class AppUpdater {
   static const _installChannel = MethodChannel('burak/install');
 
   Future<bool> installApk(String path) async {
+    // v1.6.7: the screen stays awake for the install too — the
+    // installer is a separate app, so the wakelock is released
+    // 2 minutes after it opens (long enough to tap through it),
+    // never held forever. If the installer never opened, the
+    // wakelock is released at once.
+    await _holdWakelock();
+    bool ok = false;
     try {
-      final ok = await _installChannel.invokeMethod<bool>('installApk', {
-        'path': path,
-      });
-      return ok ?? false;
+      ok =
+          await _installChannel.invokeMethod<bool>('installApk', {
+            'path': path,
+          }) ??
+          false;
     } catch (_) {
-      return false;
+      ok = false;
     }
+    if (ok) {
+      unawaited(Future.delayed(const Duration(minutes: 2), _releaseWakelock));
+    } else {
+      await _releaseWakelock();
+    }
+    return ok;
   }
 
   Future<List<String>> _supportedAbis() async {
