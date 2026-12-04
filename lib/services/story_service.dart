@@ -1,6 +1,10 @@
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 
 import '../config/api_config.dart';
 import 'api_client.dart';
@@ -206,22 +210,141 @@ class StoryService {
         kind: ApiErrorKind.network,
       );
     }
+    // The story is gone — drop its cached media too.
+    await clearCachedMedia(storyId);
   }
 
-  /// Raw story media bytes (photo/video), authenticated. The server
-  /// serves the story file, not the download-once media blob.
-  Future<List<int>> storyMediaBytes(String token, ServerStory story) async {
+  // -- Media cache (v2.0.4, story viewer was unusably slow) --------
+  //
+  // Why this exists: the viewer used to download the FULL photo /
+  // video bytes on every open, after first awaiting the view POST —
+  // on the user's ~1 KB/s mobile data a photo took minutes (or hit
+  // the 60s timeout and failed outright), so the viewer sat on a
+  // black spinner and felt like it had no animation at all. The
+  // feed bubbles already download the newest photo per author for
+  // their thumbs — with a shared cache that download IS the
+  // prefetch, and tapping the story opens from cache at once.
+  //
+  // Story media is immutable per id (a story is never edited), so
+  // no freshness window is needed — same bytes for the id, forever.
+  // Photos: memory (last 8, LRU) + disk. Videos: disk only (too
+  // big for memory). Disk lives in the temp dir (`story_media/`),
+  // so the OS may evict it — a miss just re-downloads. No new
+  // dependency: only http + path_provider, both already in pubspec.
+  // The cache is static because StoryService is constructed fresh
+  // at every call site (thumb, viewer) — an instance field would
+  // never be shared between them.
+
+  /// Last 8 photo byte-arrays, insertion-ordered (oldest first).
+  static final LinkedHashMap<String, Uint8List> _photoMem =
+      LinkedHashMap<String, Uint8List>();
+  static const _memMax = 8;
+
+  /// Downloads in flight, by story id — the thumb and the viewer
+  /// asking for the same story at the same time share one download
+  /// instead of fetching the same bytes twice.
+  static final Map<String, Future<Uint8List>> _inFlight = {};
+
+  static String _safeId(String id) =>
+      id.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+
+  static Future<File> _cacheFile(ServerStory story, String ext) async {
+    final dir = await getTemporaryDirectory();
+    return File('${dir.path}/story_media/${_safeId(story.id)}$ext');
+  }
+
+  static void _rememberPhoto(String id, Uint8List bytes) {
+    _photoMem.remove(id);
+    _photoMem[id] = bytes;
+    while (_photoMem.length > _memMax) {
+      _photoMem.remove(_photoMem.keys.first);
+    }
+  }
+
+  /// One network fetch, shared by concurrent callers for the same
+  /// story id. The entry is dropped when it settles so a later
+  /// retry (after a failure) can fetch again.
+  static Future<Uint8List> _download(String token, ServerStory story) {
+    final existing = _inFlight[story.id];
+    if (existing != null) return existing;
+    // whenComplete runs on success AND failure, and the returned
+    // future still carries the original value/error to its awaiters.
+    final fut = _fetchBytes(
+      token,
+      story,
+    ).whenComplete(() => _inFlight.remove(story.id));
+    _inFlight[story.id] = fut;
+    return fut;
+  }
+
+  static Future<Uint8List> _fetchBytes(String token, ServerStory story) async {
     final url = story.mediaUrl.startsWith('http')
         ? story.mediaUrl
         : '${ApiConfig.baseUrl}${story.mediaUrl}';
-    final res = await _client
-        .get(Uri.parse(url), headers: _auth(token))
+    final res = await http
+        .get(Uri.parse(url), headers: {'Authorization': 'Bearer $token'})
         .timeout(ApiConfig.longTimeout);
     if (res.statusCode >= 200 && res.statusCode < 300) return res.bodyBytes;
     throw ApiException(
       'Could not load story media (${res.statusCode}).',
       kind: ApiErrorKind.serverError,
     );
+  }
+
+  /// Raw story media bytes (photo/video), authenticated. The server
+  /// serves the story file, not the download-once media blob.
+  /// Cached: memory + disk, so a story opened twice (or whose thumb
+  /// already fetched it in the feed) loads at once, no download.
+  Future<Uint8List> storyMediaBytes(String token, ServerStory story) async {
+    // Memory hit.
+    final mem = _photoMem[story.id];
+    if (mem != null) return mem;
+    // Disk hit.
+    final file = await _cacheFile(story, '.bin');
+    if (await file.exists()) {
+      try {
+        final bytes = await file.readAsBytes();
+        _rememberPhoto(story.id, bytes);
+        return bytes;
+      } catch (_) {
+        // Corrupt cache file — fall through to the network.
+      }
+    }
+    // Network (shared with any in-flight fetch for this story).
+    final bytes = await _download(token, story);
+    _rememberPhoto(story.id, bytes);
+    try {
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(bytes);
+    } catch (_) {}
+    return bytes;
+  }
+
+  /// Cached video file for a story (temp `story_media/<id>.mp4`).
+  /// The file is the cache: it is NOT deleted when the viewer
+  /// closes, so reopening the story plays at once, no download.
+  Future<File> storyMediaFile(String token, ServerStory story) async {
+    final file = await _cacheFile(story, '.mp4');
+    if (await file.exists()) return file;
+    final bytes = await _download(token, story);
+    try {
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(bytes);
+    } catch (_) {}
+    return file;
+  }
+
+  /// Drop one story's cached media (memory + disk). Called when the
+  /// story is deleted; a no-op when nothing is cached.
+  static Future<void> clearCachedMedia(String storyId) async {
+    _photoMem.remove(storyId);
+    try {
+      final dir = await getTemporaryDirectory();
+      for (final ext in ['.bin', '.mp4']) {
+        final f = File('${dir.path}/story_media/${_safeId(storyId)}$ext');
+        if (await f.exists()) await f.delete();
+      }
+    } catch (_) {}
   }
 
   Future<Map<String, dynamic>> _get(String path, String token) async {

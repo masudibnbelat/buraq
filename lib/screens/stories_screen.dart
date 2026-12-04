@@ -1288,7 +1288,7 @@ class _ServerPhotoCardThumbState extends State<_ServerPhotoCardThumb> {
       StoryService()
           .storyMediaBytes(token, widget.story)
           .then((b) {
-            if (mounted) setState(() => _bytes = Uint8List.fromList(b));
+            if (mounted) setState(() => _bytes = b);
           })
           .catchError((_) {});
     }
@@ -1302,7 +1302,13 @@ class _ServerPhotoCardThumbState extends State<_ServerPhotoCardThumb> {
         child: const Center(child: Icon(Icons.photo_rounded)),
       );
     }
-    return Image.memory(_bytes!, fit: BoxFit.cover);
+    // v2.0.4: decode at grid size, not full resolution — the full
+    // bytes are only needed by the viewer.
+    return Image.memory(
+      _bytes!,
+      fit: BoxFit.cover,
+      cacheWidth: Responsive.wPct(context, 1.0).toInt(),
+    );
   }
 }
 
@@ -2276,7 +2282,7 @@ class _ServerPhotoThumbState extends State<_ServerPhotoThumb> {
       StoryService()
           .storyMediaBytes(token, widget.story)
           .then((b) {
-            if (mounted) setState(() => _bytes = Uint8List.fromList(b));
+            if (mounted) setState(() => _bytes = b);
           })
           .catchError((_) {});
     }
@@ -2301,6 +2307,8 @@ class _ServerPhotoThumbState extends State<_ServerPhotoThumb> {
         width: widget.size,
         height: widget.size,
         fit: BoxFit.cover,
+        // v2.0.4: decode at thumb size, not full resolution.
+        cacheWidth: (widget.size * 2).toInt(),
       ),
     );
   }
@@ -2349,7 +2357,14 @@ class _StoryViewerState extends State<_StoryViewer> {
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
-        title: Text('${s.timeLeft} · ${s.visibilityLabel}'),
+        // v2.0.4: viewer title smaller (user, 2026-12-05) — the
+        // default AppBar title (22) dominated the header.
+        title: Text(
+          '${s.timeLeft} · ${s.visibilityLabel}',
+          style: TextStyle(
+            fontSize: math.min(Responsive.wPct(context, 0.04), 15.0),
+          ),
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.delete_outline_rounded),
@@ -2452,7 +2467,6 @@ class _ServerStoryViewer extends StatefulWidget {
 class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   int _index = 0;
   Uint8List? _bytes;
-  String? _tmpVideoPath;
   VideoPlayerController? _videoCtrl;
   bool _videoReady = false;
   bool _loading = true;
@@ -2499,28 +2513,24 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     });
     await _videoCtrl?.dispose();
     _videoCtrl = null;
-    if (_tmpVideoPath != null) {
-      try {
-        await File(_tmpVideoPath!).delete();
-      } catch (_) {}
-      _tmpVideoPath = null;
-    }
     if (token != null) {
-      try {
-        await StoryService().viewStory(token, story.id);
-      } catch (_) {}
+      // v2.0.4: the view is recorded fire-and-forget — awaiting it
+      // first cost a whole round trip before the media download
+      // even started, half of the slow open on weak data.
+      StoryService().viewStory(token, story.id).ignore();
       if (story.kind == 'photo' || story.kind == 'video') {
         try {
-          final b = await StoryService().storyMediaBytes(token, story);
-          if (!mounted) return;
           if (story.kind == 'photo') {
-            setState(() => _bytes = Uint8List.fromList(b));
+            // Cached (memory/disk) — instant when the feed thumb
+            // already fetched this story, or it was opened before.
+            final b = await StoryService().storyMediaBytes(token, story);
+            if (!mounted) return;
+            setState(() => _bytes = b);
           } else {
-            final dir = await getTemporaryDirectory();
-            final path = '${dir.path}/story_${story.id}.mp4';
-            await File(path).writeAsBytes(b);
-            _tmpVideoPath = path;
-            final c = VideoPlayerController.file(File(path));
+            // Cached video file — no download when already seen.
+            final file = await StoryService().storyMediaFile(token, story);
+            if (!mounted) return;
+            final c = VideoPlayerController.file(file);
             _videoCtrl = c;
             await c.initialize();
             if (!mounted) return;
@@ -2534,8 +2544,28 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
           if (mounted) setState(() => _mediaError = _errorFor(e, story));
         }
       }
+      // Warm the next story's media into the cache while this one
+      // shows — one ahead only, never the whole list. Runs for text
+      // stories too, and even when this story failed to load.
+      _prefetchNext();
     }
     if (mounted) setState(() => _loading = false);
+  }
+
+  /// Next story's media, warmed into the shared cache while this
+  /// one plays — one ahead only (mobile data: never prefetch the
+  /// whole list). A swipe to the next story then opens at once.
+  void _prefetchNext() {
+    final token = _token;
+    if (token == null) return;
+    final next = _index + 1;
+    if (next >= widget.author.stories.length) return;
+    final s = widget.author.stories[next];
+    if (s.kind == 'photo') {
+      StoryService().storyMediaBytes(token, s).ignore();
+    } else if (s.kind == 'video') {
+      StoryService().storyMediaFile(token, s).ignore();
+    }
   }
 
   void _go(int delta) {
@@ -2622,11 +2652,8 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   @override
   void dispose() {
     _videoCtrl?.dispose();
-    if (_tmpVideoPath != null) {
-      try {
-        File(_tmpVideoPath!).delete();
-      } catch (_) {}
-    }
+    // v2.0.4: the cached video file stays on disk (temp
+    // `story_media/`) so reopening the story plays at once.
     super.dispose();
   }
 
@@ -2639,10 +2666,15 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
+        // v2.0.4: viewer title smaller (user, 2026-12-05) — the
+        // default AppBar title (22) dominated the header.
         title: Text(
           '${widget.author.displayName.isEmpty ? widget.author.username : widget.author.displayName}'
           ' · ${s.timeLeft} · ${s.visibilityLabel}'
           '${total > 1 ? '  (${_index + 1}/$total)' : ''}',
+          style: TextStyle(
+            fontSize: math.min(Responsive.wPct(context, 0.04), 15.0),
+          ),
         ),
         actions: [
           if (_index > 0)
@@ -2661,7 +2693,19 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
       ),
       body: Center(
         child: _loading
-            ? const CircularProgressIndicator(color: Colors.white)
+            // v2.0.4: a first-time (uncached) load shows a labelled
+            // spinner instead of a bare one on black.
+            ? const Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(color: Colors.white),
+                  SizedBox(height: 16),
+                  Text(
+                    'Loading…',
+                    style: TextStyle(color: Colors.white70, fontSize: 14),
+                  ),
+                ],
+              )
             : s.kind == 'text'
             ? Container(
                 width: double.infinity,
@@ -2689,7 +2733,14 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
             ? (_bytes == null
                   ? _mediaErrorWidget()
                   : InteractiveViewer(
-                      child: Image.memory(_bytes!, fit: BoxFit.contain),
+                      child: Image.memory(
+                        _bytes!,
+                        fit: BoxFit.contain,
+                        // v2.0.4: decode at ~2x screen width, not
+                        // full camera resolution — faster first paint,
+                        // less memory.
+                        cacheWidth: Responsive.wPct(context, 2.0).toInt(),
+                      ),
                     ))
             : _videoReady && _videoCtrl != null
             ? GestureDetector(

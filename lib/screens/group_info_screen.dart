@@ -1005,8 +1005,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             // The photo is the same GroupAvatar the chat list and
             // the inbox header use (v1.8.9). Tap the photo to
             // open it full screen (v1.9.4) — Back + Save; the
-            // camera badge (and the 'Change group photo' row
-            // below) still changes the photo.
+            // camera badge still changes the photo (v2.0.4:
+            // the 'Change group photo' row below is gone —
+            // the badge is the only photo control now).
             ScaleTransition(
               scale: _avatarIn,
               child: FadeTransition(
@@ -1182,11 +1183,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                             title: const Text('Add member'),
                             onTap: _addMembers,
                           ),
-                          ListTile(
-                            leading: const Icon(Icons.photo_camera_rounded),
-                            title: const Text('Change group photo'),
-                            onTap: _changePhoto,
-                          ),
+                          // v2.0.4: the 'Change group photo' row is
+                          // gone — the camera badge on the photo
+                          // above opens the same sheet (gallery /
+                          // camera / avatar / Remove photo).
                         ],
                       ),
                     ),
@@ -1208,8 +1208,12 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       ),
                     ),
                     const SizedBox(height: 12),
+                    // v2.0.4: more air around the Members
+                    // section — the header's vertical padding is
+                    // 12 (was 8), matching the 12 px section
+                    // gaps used elsewhere on this page.
                     Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
                       child: Text(
                         'Members (${_members.length})',
                         style: const TextStyle(fontWeight: FontWeight.bold),
@@ -1321,7 +1325,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                         ],
                       ),
                     ),
-                    const SizedBox(height: 16),
+                    // v2.0.4: more air below the members card
+                    // before Leave group (was 16).
+                    const SizedBox(height: 24),
                     // v1.7.0: the shared pill component — danger,
                     // large, full width. (Was scheme.error bright
                     // red; the pill's dark red matches Delete.)

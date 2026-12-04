@@ -2030,28 +2030,28 @@ class _ChatListPageState extends State<ChatListPage>
     }
   }
 
-  /// Eye triple-tap window (v1.9.0): Flutter's built-in
-  /// double-tap only waits ~300 ms between taps, and a normal
-  /// "tap… tap" is slower than that — so taps are counted by
-  /// hand. The window is 350 ms between taps: a deliberate
-  /// triple-tap lands comfortably inside it, while the
-  /// single-tap share menu now appears after only ~0.35 s
-  /// (v1.8.0's 600 ms wait is what made the menu feel late —
-  /// and the late menu is what made him tap extra times and
-  /// open the vault by accident). Three taps inside the
-  /// window open Black Hole; one or two taps never do.
+  /// Eye triple-tap window (v1.9.0, window shortened to 200 ms
+  /// in v2.0.4 — the 350 ms wait is what made the menu feel
+  /// late): Flutter's built-in double-tap only waits ~300 ms
+  /// between taps, and a normal "tap… tap" is slower than
+  /// that — so taps are counted by hand. The window is 200 ms
+  /// between taps: a deliberate fast triple-tap lands inside
+  /// it, while the single-tap share menu now appears after
+  /// only ~0.2 s. Three taps inside the window open Black
+  /// Hole; one or two taps never do.
   DateTime? _eyeLastTap;
   int _eyeTapCount = 0;
   Timer? _eyeSingleTapTimer;
 
-  /// Eye tap (v1.9.0): the third tap inside 350 ms opens Black
-  /// Hole at once; otherwise the tap count opens the share menu
-  /// when the window closes. A slow tap (gap over 350 ms)
-  /// restarts the count, so slow taps can never open the vault.
+  /// Eye tap (v1.9.0, 200 ms window since v2.0.4): the third
+  /// tap inside 200 ms opens Black Hole at once; otherwise the
+  /// tap count opens the share menu when the window closes. A
+  /// slow tap (gap over 200 ms) restarts the count, so slow
+  /// taps can never open the vault.
   void _onEyeTap(BuildContext btnCtx) {
     final now = DateTime.now();
     if (_eyeLastTap != null &&
-        now.difference(_eyeLastTap!).inMilliseconds < 350) {
+        now.difference(_eyeLastTap!).inMilliseconds < 200) {
       _eyeTapCount++;
     } else {
       _eyeTapCount = 1;
@@ -2064,7 +2064,7 @@ class _ChatListPageState extends State<ChatListPage>
       _openBlackHole();
       return;
     }
-    _eyeSingleTapTimer = Timer(const Duration(milliseconds: 350), () {
+    _eyeSingleTapTimer = Timer(const Duration(milliseconds: 200), () {
       _eyeTapCount = 0;
       _eyeLastTap = null;
       if (mounted) _showShareMenu(btnCtx);
@@ -3069,10 +3069,11 @@ class _ChatListPageState extends State<ChatListPage>
                         // double-tap. Single tap = share menu,
                         // triple-tap = Black Hole (PIN gate).
                         // v1.9.0: the taps are counted by hand
-                        // (_onEyeTap, 350 ms window) — Flutter's
-                        // built-in window (~300 ms) was too tight
-                        // for a real tap… tap, and v1.8.0's 600 ms
-                        // wait made the menu feel late.
+                        // (_onEyeTap, 200 ms window since v2.0.4)
+                        // — Flutter's built-in window (~300 ms)
+                        // was too tight for a real tap… tap, and
+                        // the old 350 ms wait made the menu feel
+                        // late.
                         Builder(
                           builder: (btnCtx) => Tooltip(
                             message: 'Share',

@@ -124,6 +124,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// (v1.9.9) — the bell above is the only mute control.
   bool _muted = false;
 
+  /// Buddie (friend) state for the visitor (v2.0.4): the Add
+  /// Buddie pill below the action row. Mirrors the member
+  /// modal's logic — same request envelope, same store.
+  bool _isFriend = false;
+  bool _hasOutgoing = false;
+  bool _hasIncoming = false;
+  bool _requestSent = false;
+  bool _sendingRequest = false;
+
   String get _chatId => 'live-$_username';
 
   String get _disappearingLabel {
@@ -212,6 +221,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _loadOwnProfile();
     } else {
       _loadVisitorProfile();
+    }
+    // Buddie state seed (v2.0.4): the store is loaded at app
+    // start (main.dart), so the in-memory sets are already the
+    // truth — read them synchronously so a friend's profile
+    // never flashes the Add Buddie pill. _loadVisitorProfile
+    // re-reads them after await load() as the async backstop.
+    if (!_isMine) {
+      final store = FriendRequestStore.instance;
+      _isFriend = store.isAccepted(_username);
+      _hasOutgoing = store.isOutgoingPending(_username);
+      _hasIncoming = store.hasIncoming(_username);
     }
     // Disappearing-timer sync (v1.6.0): if the peer changes the
     // timer while this profile is open, refresh the row at once.
@@ -312,6 +332,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Future<void> _loadVisitorProfile() async {
     setState(() => _loading = true);
+    // Buddie state (v2.0.4): the request store is the source of
+    // truth for friend / pending — re-read after load() so a
+    // request accepted or declined elsewhere is reflected here.
+    await FriendRequestStore.instance.load();
+    if (mounted) {
+      final store = FriendRequestStore.instance;
+      setState(() {
+        _isFriend = store.isAccepted(_username);
+        _hasOutgoing = store.isOutgoingPending(_username);
+        _hasIncoming = store.hasIncoming(_username);
+      });
+    }
     final prefs = await SharedPreferences.getInstance();
     final secs = prefs.getInt('chat_disappearing_secs_$_chatId') ?? 0;
     // Chat accent REMOVED (v1.1.35): delete any colour an older
@@ -1097,6 +1129,34 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (mounted) setState(() => _muted = next);
   }
 
+  /// Send a buddie (friend) request (v2.0.4): the same 'request'
+  /// envelope a first message sends — it arrives in their Request
+  /// filter with Accept / Delete, exactly like the member modal's
+  /// request and a request sent from a chat.
+  Future<void> _sendBuddieRequest() async {
+    if (_sendingRequest) return;
+    setState(() => _sendingRequest = true);
+    try {
+      ChatService.instance.send(
+        toUsername: _username,
+        text: "Hi! I'd like to add you as a buddie.",
+        kind: 'request',
+      );
+      await FriendRequestStore.instance.markOutgoing(_username);
+      if (!mounted) return;
+      setState(() {
+        _requestSent = true;
+        _hasOutgoing = true;
+        _sendingRequest = false;
+      });
+      showInfoSnack(context, 'Buddie request sent.');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _sendingRequest = false);
+      showInfoSnack(context, 'Could not send the request. Try again.');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -1188,7 +1248,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         _actionButton(
-                          icon: Icons.message_rounded,
+                          // v2.0.4: the Chats tab's bubble glyph
+                          // (Icons.chat_bubble_rounded), not the
+                          // envelope — same icon as the bottom nav.
+                          icon: Icons.chat_bubble_rounded,
                           label: 'Message',
                           onTap: _openChat,
                         ),
@@ -1215,6 +1278,45 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         ),
                       ],
                     ),
+                    // Add Buddie (v2.0.4): full-width primary pill
+                    // BELOW the action row — never a 5th button in
+                    // the row. Same request as the member modal and
+                    // a first message: a 'request' envelope, and
+                    // the other side accepts from their Request
+                    // filter. Friends and own profile: no pill.
+                    if (!_isFriend &&
+                        !_hasIncoming &&
+                        !_hasOutgoing &&
+                        !_requestSent) ...[
+                      SizedBox(height: Responsive.heightOf(context) * 0.02),
+                      BuraqPillButton(
+                        icon: Icons.person_add_rounded,
+                        label: 'Add Buddie',
+                        onPressed: _sendingRequest ? null : _sendBuddieRequest,
+                        variant: BuraqPillVariant.primary,
+                        fullWidth: true,
+                        large: true,
+                        busy: _sendingRequest,
+                      ),
+                    ] else if (!_isFriend &&
+                        (_hasOutgoing || _requestSent)) ...[
+                      SizedBox(height: Responsive.heightOf(context) * 0.02),
+                      const BuraqPillButton(
+                        icon: Icons.check_rounded,
+                        label: 'Request sent',
+                        onPressed: null,
+                        variant: BuraqPillVariant.neutral,
+                        fullWidth: true,
+                        large: true,
+                      ),
+                    ] else if (!_isFriend && _hasIncoming) ...[
+                      SizedBox(height: Responsive.heightOf(context) * 0.02),
+                      Text(
+                        'They sent you a request — accept it from the Request filter.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                    ],
                   ],
                   SizedBox(height: Responsive.heightOf(context) * 0.025),
                   // No Copy link / Share row here any more
@@ -1677,7 +1779,9 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   ProfileActionButton(
-                    icon: Icons.message_rounded,
+                    // v2.0.4: the Chats tab's bubble glyph, same
+                    // as the main profile's Message button.
+                    icon: Icons.chat_bubble_rounded,
                     label: 'Message',
                     onTap: _openChat,
                   ),
