@@ -14,17 +14,17 @@ import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 
-/// Screen Share + Camera Share + Microphone Share from inside an
-/// inbox, WITHOUT a call.
+/// Screen Share + Camera Share from inside an inbox, WITHOUT a
+/// call.
 ///
-/// Real WebRTC (ShareService). Screen/camera are video-only — NO
-/// audio track, NO mic permission, ever. Microphone (v1.7.6) is
-/// audio-only — NO video track, NO video renderer: the host gets
-/// a live mic-level meter instead of a video box, and the viewer
-/// hears the audio with no black video box. The host gets a share
-/// link (room id + password) that works until the host stops
-/// sharing. The viewer pastes the link here (Join tab) and sees
-/// the live video / hears the live audio.
+/// Real WebRTC (ShareService). v1.7.9: BOTH shares carry a mic
+/// audio track as well as video — the mic is an opt-in toggle
+/// (OFF by default) on both shares, for host and viewer. The
+/// old separate Microphone kind (v1.7.6) is gone: it lives
+/// inside the two shares now, as Camera/Mic on/off toggles. The
+/// host gets a share link (room id + password) that works until
+/// the host stops sharing. The viewer pastes the link here (Join
+/// tab) and sees the live video / hears the live audio.
 ///
 /// Redesign (v1.4.12): the old screen was a long wall of text and
 /// buttons and the share itself never showed video — the viewer got
@@ -50,8 +50,9 @@ import '../widgets/responsive.dart';
 /// * Animated: fade+slide entry (see [route]), a pulsing LIVE
 ///   dot, a viewer-joined/left chip that slides in and out, and
 ///   a Start↔Stop crossfade. All cheap, % sizes, both themes.
-/// * Microphone kind: mic panel with a real level meter (host)
-///   and a listening animation (viewer), no video box anywhere.
+/// * Mic toggles (v1.7.9): camera shares get Camera on/off +
+///   Mic on/off pills; screen shares get the Mic on/off pill.
+///   Mic is OFF by default in both.
 class ShareScreen extends StatefulWidget {
   const ShareScreen({
     super.key,
@@ -66,10 +67,11 @@ class ShareScreen extends StatefulWidget {
   final String chatName;
 
   /// Which side this phone shares (host tab). Camera Share needs
-  /// camera permission only; Screen Share asks Android for
-  /// MediaProjection every time (system rule); Microphone Share
-  /// asks for the microphone. The viewer side ignores this until
-  /// the join answer says the real kind (see [_effectiveKind]).
+  /// camera permission (+ mic when the host turns the mic on);
+  /// Screen Share asks Android for MediaProjection every time
+  /// (system rule) and the mic when the host turns it on. The
+  /// viewer side ignores this until the join answer says the
+  /// real kind (see [_effectiveKind]).
   final ShareKind kind;
 
   /// The 1-1 chat peer (host tab). Null for LINK MODE (inbox menu):
@@ -150,7 +152,6 @@ class _ShareScreenState extends State<ShareScreen> {
   /// system UI hidden); tap again to come back. The video uses
   /// contain fit: as large as the screen allows, whole frame
   /// visible, nothing cropped or stretched. Video kinds only —
-  /// a microphone share has no video to go fullscreen with.
   bool _fullscreen = false;
 
   bool get _isViewer => _joinMode;
@@ -162,22 +163,18 @@ class _ShareScreenState extends State<ShareScreen> {
   /// viewer tab uses the kind the server answered in /share/join
   /// once joined — the chat "Join share" button can only guess
   /// "screen" (a link carries no kind), so without this a camera
-  /// or microphone link opened as a screen share with the wrong
-  /// title, icon and preview. Before the join lands, the widget
-  /// kind is the fallback (the invite banner already passes the
-  /// real kind from the invite).
+  /// link opened as a screen share with the wrong title, icon
+  /// and preview. Before the join lands, the widget kind is the
+  /// fallback (the invite banner already passes the real kind
+  /// from the invite).
   ShareKind get _effectiveKind =>
       _isViewer ? (_service.kind ?? widget.kind) : widget.kind;
 
-  bool get _isMic => _effectiveKind == ShareKind.microphone;
+  bool get _isCamera => _effectiveKind == ShareKind.camera;
 
   /// Viewer is live but no remote track has arrived yet — the old
   /// black box. Shows "Connecting…" instead of pretending it works.
-  /// v1.7.6: reads [ShareService.remoteTrackSeen], not the video
-  /// renderer's srcObject — a microphone share has no renderer,
-  /// so the old check never cleared.
-  bool get _waitingForMedia =>
-      _live && _isViewer && !_service.remoteTrackSeen;
+  bool get _waitingForMedia => _live && _isViewer && !_service.remoteTrackSeen;
 
   @override
   void initState() {
@@ -220,7 +217,7 @@ class _ShareScreenState extends State<ShareScreen> {
   }
 
   void _toggleFullscreen() {
-    if (!_live || _isMic) return;
+    if (!_live) return;
     setState(() => _fullscreen = !_fullscreen);
     if (_fullscreen) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
@@ -330,11 +327,9 @@ class _ShareScreenState extends State<ShareScreen> {
     if (session == null || peer == null) return;
     final inviteText = switch (widget.kind) {
       ShareKind.screen =>
-        'Sharing my screen with you (live video, no audio): ${session.link}',
+        'Sharing my screen with you (live video, mic off by default — tap Mic to speak): ${session.link}',
       ShareKind.camera =>
-        'Sharing my camera with you (live video, no audio): ${session.link}',
-      ShareKind.microphone =>
-        'Sharing my microphone with you (live audio, no video): ${session.link}',
+        'Sharing my camera with you (live video, mic off by default — tap Mic to speak): ${session.link}',
     };
     ChatService.instance.send(toUsername: peer, text: inviteText);
     if (mounted) {
@@ -345,13 +340,11 @@ class _ShareScreenState extends State<ShareScreen> {
   String get _title => switch (_effectiveKind) {
     ShareKind.screen => 'Screen Share',
     ShareKind.camera => 'Camera Share',
-    ShareKind.microphone => 'Microphone Share',
   };
 
   String get _startLabel => switch (widget.kind) {
     ShareKind.screen => 'Start screen sharing',
     ShareKind.camera => 'Start camera sharing',
-    ShareKind.microphone => 'Start microphone sharing',
   };
 
   String get _shareSubject => 'tabut ${widget.kind.noun} share';
@@ -366,24 +359,14 @@ class _ShareScreenState extends State<ShareScreen> {
         final time = _elapsedLabel(elapsed);
         final text = _live
             ? _isViewer
-                  ? _isMic
-                        ? 'Listening to ${widget.chatName} · $time'
-                        : 'Watching ${widget.chatName} · $time'
+                  ? 'Watching ${widget.chatName} · $time'
                   : widget.peerUsername == null
-                  ? _isMic
-                        ? 'Sharing mic to anyone with the link · $time'
-                        : 'Sharing to anyone with the link · $time'
-                  : _isMic
-                  ? 'Sharing mic to ${widget.chatName} · $time'
+                  ? 'Sharing to anyone with the link · $time'
                   : 'Sharing to ${widget.chatName} · $time'
             : _starting
             ? 'Starting…'
             : _isViewer
-            ? _isMic
-                  ? 'Paste a share link to listen.'
-                  : 'Paste a share link to watch.'
-            : _isMic
-            ? 'Live audio · anyone with the link can listen — in the app or any browser.'
+            ? 'Paste a share link to watch.'
             : 'Live · anyone with the link can watch — in the app or any browser.';
         return Text(
           text,
@@ -399,7 +382,7 @@ class _ShareScreenState extends State<ShareScreen> {
     final scheme = Theme.of(context).colorScheme;
     // FULLSCREEN (v1.4.14): only the video, edge to edge. Tap
     // anywhere to come back to the controls. Video kinds only.
-    if (_fullscreen && _live && !_isMic) {
+    if (_fullscreen && _live) {
       return Scaffold(
         backgroundColor: Colors.black,
         body: GestureDetector(
@@ -474,10 +457,7 @@ class _ShareScreenState extends State<ShareScreen> {
                     }),
             ),
             const SizedBox(height: 16),
-            if (_isMic)
-              _micPanel()
-            else
-              _previewBox(scheme, widget.kind == ShareKind.screen),
+            _previewBox(scheme, widget.kind == ShareKind.screen),
             const SizedBox(height: 12),
             // One short status line per state — only this line
             // rebuilds on the elapsed tick (v1.7.6).
@@ -494,18 +474,16 @@ class _ShareScreenState extends State<ShareScreen> {
                   builder: (context, viewer, _) {
                     return AnimatedSwitcher(
                       duration: const Duration(milliseconds: 250),
-                      transitionBuilder: (child, animation) =>
-                          FadeTransition(
-                            opacity: animation,
-                            child: SlideTransition(
-                              position:
-                                  Tween<Offset>(
-                                    begin: const Offset(0, 0.3),
-                                    end: Offset.zero,
-                                  ).animate(animation),
-                              child: child,
-                            ),
-                          ),
+                      transitionBuilder: (child, animation) => FadeTransition(
+                        opacity: animation,
+                        child: SlideTransition(
+                          position: Tween<Offset>(
+                            begin: const Offset(0, 0.3),
+                            end: Offset.zero,
+                          ).animate(animation),
+                          child: child,
+                        ),
+                      ),
                       child: viewer.isEmpty
                           ? Text(
                               'Waiting for a viewer…',
@@ -526,7 +504,7 @@ class _ShareScreenState extends State<ShareScreen> {
                                 ),
                                 const SizedBox(width: 6),
                                 Text(
-                                  '@$viewer is ${_isMic ? 'listening' : 'watching'}',
+                                  '@$viewer is watching',
                                   style: const TextStyle(
                                     fontSize: 13,
                                     fontWeight: FontWeight.w600,
@@ -548,41 +526,114 @@ class _ShareScreenState extends State<ShareScreen> {
                 ),
               ),
             ],
-            if (!_isViewer && !_isMic && _live) ...[
+            // v1.7.9 — HOST toggles (mic lives inside both shares
+            // now, OFF by default). Camera shares: Camera on/off
+            // + Mic on/off + Switch camera. Screen shares: Mic
+            // on/off only. The mic pill + level strip listen to
+            // micMuted, so button + meter follow the real state
+            // at once. Tapping Mic on the first time captures
+            // the mic (permission prompt) and starts sending.
+            if (!_isViewer && _live) ...[
               const SizedBox(height: 12),
               Center(
                 child: Wrap(
                   spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
                   children: [
-                    const Chip(label: Text('Front camera')),
-                    const Chip(
-                      label: Text('No mic'),
-                      avatar: Icon(Icons.mic_off, size: 16),
+                    if (_isCamera)
+                      ValueListenableBuilder<bool>(
+                        valueListenable: _service.cameraEnabled,
+                        builder: (context, camOn, _) {
+                          return BuraqPillButton(
+                            icon: camOn
+                                ? Icons.videocam_rounded
+                                : Icons.videocam_off_rounded,
+                            label: camOn ? 'Camera on' : 'Camera off',
+                            onPressed: _service.toggleCamera,
+                            variant: camOn
+                                ? BuraqPillVariant.neutral
+                                : BuraqPillVariant.danger,
+                          );
+                        },
+                      ),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _service.micMuted,
+                      builder: (context, muted, _) {
+                        return BuraqPillButton(
+                          icon: muted
+                              ? Icons.mic_off_rounded
+                              : Icons.mic_rounded,
+                          label: muted ? 'Mic off' : 'Mic on',
+                          onPressed: () => _service.toggleMicMute(),
+                          variant: muted
+                              ? BuraqPillVariant.neutral
+                              : BuraqPillVariant.success,
+                        );
+                      },
                     ),
-                    ActionChip(
-                      label: const Text('Switch camera'),
-                      onPressed: () => _service.switchCamera(),
-                    ),
+                    if (_isCamera)
+                      ActionChip(
+                        label: const Text('Switch camera'),
+                        onPressed: () => _service.switchCamera(),
+                      ),
                   ],
                 ),
               ),
+              // Live mic level, only while the mic is on — the
+              // real level from ShareService.micLevel.
+              ValueListenableBuilder<bool>(
+                valueListenable: _service.micMuted,
+                builder: (context, muted, _) {
+                  if (muted) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: SizedBox(
+                      height: 20,
+                      width: Responsive.wPct(context, 0.55),
+                      child: _MicLevelBars(
+                        level: _service.micLevel,
+                        maxHeight: 20,
+                      ),
+                    ),
+                  );
+                },
+              ),
             ],
-            if (!_isViewer && _isMic && _live) ...[
+            // v1.7.8/1.7.9 — VIEWER mute (both shares carry audio
+            // now): mutes what they HEAR, the host keeps sharing.
+            if (_isViewer && _live) ...[
               const SizedBox(height: 12),
-              const Center(
-                child: Wrap(
-                  spacing: 8,
-                  children: [
-                    Chip(
-                      label: Text('Mic only'),
-                      avatar: Icon(Icons.mic_rounded, size: 16),
-                    ),
-                    Chip(
-                      label: Text('No video'),
-                      avatar: Icon(Icons.videocam_off_rounded, size: 16),
-                    ),
-                  ],
-                ),
+              ValueListenableBuilder<bool>(
+                valueListenable: _service.micMuted,
+                builder: (context, muted, _) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Center(
+                        child: BuraqPillButton(
+                          icon: muted
+                              ? Icons.mic_off_rounded
+                              : Icons.mic_rounded,
+                          label: muted ? 'Unmute' : 'Mute',
+                          onPressed: () => _service.toggleMicMute(),
+                          variant: muted
+                              ? BuraqPillVariant.danger
+                              : BuraqPillVariant.neutral,
+                        ),
+                      ),
+                      if (muted)
+                        const Padding(
+                          padding: EdgeInsets.only(top: 6),
+                          child: Text(
+                            'Muted — tap Unmute to listen again.',
+                            style: TextStyle(fontSize: 12),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
             ],
             if (_isViewer) ...[
@@ -635,9 +686,9 @@ class _ShareScreenState extends State<ShareScreen> {
                             key: const ValueKey('start'),
                             icon: Icons.play_arrow_rounded,
                             label: _isViewer ? 'Join share' : _startLabel,
-                            onPressed: _busy ? null : (_isViewer
-                                ? _joinFromLink
-                                : _startSharing),
+                            onPressed: _busy
+                                ? null
+                                : (_isViewer ? _joinFromLink : _startSharing),
                             variant: BuraqPillVariant.primary,
                             fullWidth: true,
                             large: true,
@@ -676,9 +727,7 @@ class _ShareScreenState extends State<ShareScreen> {
                               children: [
                                 const Text(
                                   'Share link — opens in any browser, no app needed.',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                  style: TextStyle(fontWeight: FontWeight.w600),
                                 ),
                                 const SizedBox(height: 8),
                                 SelectableText(
@@ -738,85 +787,6 @@ class _ShareScreenState extends State<ShareScreen> {
             ],
           ],
         ),
-      ),
-    );
-  }
-
-  /// v1.7.6 — MICROPHONE panel (host + viewer). There is NO video
-  /// box here on purpose: a black video rectangle for an audio
-  /// share would read as "broken video". Instead: a pulsing mic
-  /// icon, the live level bars (host: the REAL mic level from
-  /// ShareService.micLevel; viewer: a gentle idle animation —
-  /// there is no remote level stat to read, so the viewer bars
-  /// never pretend to be a meter), and the LIVE badge + timer.
-  Widget _micPanel() {
-    final barHeight = Responsive.hPct(context, 0.055).clamp(28.0, 44.0);
-    return Container(
-      height: Responsive.hPct(context, 0.38),
-      decoration: BoxDecoration(
-        color: Colors.black,
-        borderRadius: BorderRadius.circular(20),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          Center(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                _PulsingMicIcon(
-                  size: Responsive.wPct(context, 0.22).clamp(64.0, 96.0),
-                  active: _live,
-                ),
-                SizedBox(height: Responsive.hPct(context, 0.02)),
-                SizedBox(
-                  height: barHeight,
-                  width: Responsive.wPct(context, 0.62),
-                  child: _live && !_isViewer
-                      // Host: real level, ~10 updates/second.
-                      ? _MicLevelBars(
-                          level: _service.micLevel,
-                          maxHeight: barHeight,
-                        )
-                      // Viewer: listening animation, not a meter.
-                      : _IdleMicBars(maxHeight: barHeight),
-                ),
-                SizedBox(height: Responsive.hPct(context, 0.015)),
-                Text(
-                  _waitingForMedia
-                      ? 'Connecting…'
-                      : _live
-                      ? _isViewer
-                            ? 'Listening live'
-                            : 'Microphone live — speak to test it'
-                      : _isViewer
-                      ? 'No live audio yet — join a share below.'
-                      : 'Your mic level shows here once sharing starts.',
-                  style: const TextStyle(color: Colors.white54),
-                  textAlign: TextAlign.center,
-                ),
-                if (_waitingForMedia) ...[
-                  const SizedBox(height: 12),
-                  const SizedBox(
-                    width: 24,
-                    height: 24,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white70,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (_live)
-            Positioned(
-              top: 12,
-              left: 12,
-              child: _LiveBadge(connecting: _waitingForMedia),
-            ),
-        ],
       ),
     );
   }
@@ -887,6 +857,34 @@ class _ShareScreenState extends State<ShareScreen> {
                     ],
                   ],
                 ),
+              ),
+            // v1.7.9: host turned the camera off — the video
+            // track is disabled (black frame), so say so plainly
+            // instead of looking broken. Audio keeps flowing.
+            if (_live && !_isViewer && _isCamera)
+              ValueListenableBuilder<bool>(
+                valueListenable: _service.cameraEnabled,
+                builder: (context, camOn, _) {
+                  if (camOn) return const SizedBox.shrink();
+                  return const Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          Icons.videocam_off_rounded,
+                          size: 48,
+                          color: Colors.white54,
+                        ),
+                        SizedBox(height: 8),
+                        Text(
+                          'Camera off — audio only',
+                          style: TextStyle(color: Colors.white54),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                    ),
+                  );
+                },
               ),
             if (_live)
               Positioned(
@@ -987,102 +985,6 @@ class _LiveBadgeState extends State<_LiveBadge>
   }
 }
 
-/// v1.7.6 — the mic icon with a slow breathing ring while live.
-/// The ring is a single repeating scale+fade — cheap, and it
-/// reads as "the mic is on" even in silence (when the level bars
-/// sit at their floor).
-class _PulsingMicIcon extends StatefulWidget {
-  const _PulsingMicIcon({required this.size, required this.active});
-  final double size;
-  final bool active;
-
-  @override
-  State<_PulsingMicIcon> createState() => _PulsingMicIconState();
-}
-
-class _PulsingMicIconState extends State<_PulsingMicIcon>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _ring = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1600),
-  );
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.active) _ring.repeat();
-  }
-
-  @override
-  void didUpdateWidget(_PulsingMicIcon oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.active && !_ring.isAnimating) {
-      _ring.repeat();
-    } else if (!widget.active && _ring.isAnimating) {
-      _ring.stop();
-    }
-  }
-
-  @override
-  void dispose() {
-    _ring.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final ringColor = AppColors.ownBubble;
-    return SizedBox(
-      width: widget.size * 1.6,
-      height: widget.size * 1.6,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          if (widget.active)
-            AnimatedBuilder(
-              animation: _ring,
-              builder: (context, _) {
-                final t = _ring.value;
-                return Container(
-                  width: widget.size * (1.0 + 0.55 * t),
-                  height: widget.size * (1.0 + 0.55 * t),
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: ringColor.withValues(alpha: 0.55 * (1 - t)),
-                      width: 2,
-                    ),
-                  ),
-                );
-              },
-            ),
-          Container(
-            width: widget.size,
-            height: widget.size,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: widget.active
-                  ? AppColors.ownBubble
-                  : Colors.white.withValues(alpha: 0.16),
-            ),
-            child: Icon(
-              Icons.mic_rounded,
-              size: widget.size * 0.5,
-              color: Colors.white,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// v1.7.6 — HOST mic level bars, driven by the REAL mic level
-/// ([ShareService.micLevel], ~10 updates/second). 24 bars; each
-/// bar's height is the level scaled by its own fixed phase, so
-/// speech makes the row dance and silence lets it fall to its
-/// floor. Only this row rebuilds on a level tick — the rest of
-/// the screen never hears it.
 class _MicLevelBars extends StatelessWidget {
   const _MicLevelBars({required this.level, required this.maxHeight});
   final ValueNotifier<double> level;
@@ -1111,79 +1013,12 @@ class _MicLevelBars extends StatelessWidget {
                     // silence still shows a faint row.
                     height:
                         (0.12 +
-                                levelValue *
-                                    (0.35 +
-                                        0.65 *
-                                            (0.5 +
-                                                0.5 *
-                                                    math.sin(i * 1.7)))) *
-                            maxHeight,
+                            levelValue *
+                                (0.35 +
+                                    0.65 * (0.5 + 0.5 * math.sin(i * 1.7)))) *
+                        maxHeight,
                     decoration: BoxDecoration(
                       color: AppColors.ownBubble,
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        );
-      },
-    );
-  }
-}
-
-/// v1.7.6 — VIEWER mic bars. There is no remote audio-level stat
-/// in WebRTC for the receiver, so these bars never pretend to be
-/// a meter: a slow travelling wave that says "audio is flowing".
-/// One repeating controller, no per-tick rebuilds of the page.
-class _IdleMicBars extends StatefulWidget {
-  const _IdleMicBars({required this.maxHeight});
-
-  /// The bars never grow taller than the box holding them.
-  final double maxHeight;
-
-  @override
-  State<_IdleMicBars> createState() => _IdleMicBarsState();
-}
-
-class _IdleMicBarsState extends State<_IdleMicBars>
-    with SingleTickerProviderStateMixin {
-  static const int _bars = 24;
-  late final AnimationController _wave = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1400),
-  )..repeat();
-
-  @override
-  void dispose() {
-    _wave.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _wave,
-      builder: (context, _) {
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            for (var i = 0; i < _bars; i++)
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 1.5),
-                  child: Container(
-                    height:
-                        (0.2 +
-                                0.55 *
-                                    (0.5 +
-                                        0.5 *
-                                            math.sin(
-                                              i * 0.9 - _wave.value * 2 * math.pi,
-                                            ))) *
-                            widget.maxHeight,
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.75),
                       borderRadius: BorderRadius.circular(3),
                     ),
                   ),

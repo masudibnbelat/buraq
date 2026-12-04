@@ -6275,17 +6275,48 @@ class _VideoBubbleState extends State<_VideoBubble> {
     return '$min:${sec.toString().padLeft(2, '0')}';
   }
 
+  /// v1.7.8 — STANDARD video size (user repro 2026-12-04: a sent
+  /// video arrived as a tiny bubble — the 12.4 MB portrait video
+  /// in his screenshot was ~65dp wide). The old code let
+  /// AspectRatio size itself inside IntrinsicWidth with no width
+  /// at all, so it collapsed. Now the bubble has an explicit
+  /// size: width 62% of the screen (min 200dp, capped by the
+  /// bubble max), height = width / aspect clamped 150–320dp; a
+  /// portrait video taller than 320dp keeps its aspect by
+  /// narrowing to height*aspect (180dp × 320dp — tall and
+  /// readable, not tiny). Landscape keeps the full width.
+  (double, double) _standardSize(double aspect) {
+    final screenW = Responsive.widthOf(context);
+    final maxW = Responsive.bubbleMaxWidth(context) - 24;
+    var w = math.min(maxW, math.max(200.0, screenW * 0.62));
+    var h = w / aspect;
+    if (h > 320) {
+      h = 320;
+      w = h * aspect;
+    } else if (h < 150) {
+      h = 150;
+    }
+    return (w, h);
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!_ready || _controller == null) {
+      // Loading placeholder at the standard size, so the bubble
+      // never jumps from tiny to full-size when the first frame
+      // lands (v1.7.8 — the old placeholder was the small
+      // 120–180dp image box).
+      final (w, h) = _standardSize(9 / 16);
       return Container(
-        height: Responsive.bubbleMediaHeight(context),
-        width: Responsive.bubbleMediaWidth(context),
+        height: h,
+        width: w,
         alignment: Alignment.center,
         child: const CircularProgressIndicator(),
       );
     }
     final c = _controller!;
+    final aspect = c.value.aspectRatio > 0 ? c.value.aspectRatio : 16 / 9;
+    final (w, h) = _standardSize(aspect);
     final chipLabel = [
       if (widget.sizeBytes > 0) _formatSize(widget.sizeBytes),
       if (widget.durationSec > 0)
@@ -6293,44 +6324,50 @@ class _VideoBubbleState extends State<_VideoBubble> {
       else if (c.value.duration.inSeconds > 0)
         _formatDuration(c.value.duration.inSeconds),
     ].join(' • ');
-    return Stack(
-      alignment: Alignment.center,
-      children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: AspectRatio(
-            aspectRatio: c.value.aspectRatio,
-            child: VideoPlayer(c),
+    return SizedBox(
+      width: w,
+      height: h,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          // AspectRatio inside the fixed SizedBox: w/h already
+          // equals the aspect in the normal case, so it fills
+          // the box exactly; in the clamped-min-height case it
+          // letterboxes (whole frame visible, never cropped or
+          // stretched — same rule as the share viewer).
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: AspectRatio(aspectRatio: aspect, child: VideoPlayer(c)),
           ),
-        ),
-        Container(
-          decoration: const BoxDecoration(
-            color: Colors.black45,
-            shape: BoxShape.circle,
-          ),
-          child: const Icon(
-            Icons.play_arrow_rounded,
-            size: 40,
-            color: Colors.white,
-          ),
-        ),
-        if (chipLabel.isNotEmpty)
-          Positioned(
-            left: 6,
-            bottom: 6,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: Colors.black54,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
-                chipLabel,
-                style: const TextStyle(color: Colors.white, fontSize: 11),
-              ),
+          Container(
+            decoration: const BoxDecoration(
+              color: Colors.black45,
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.play_arrow_rounded,
+              size: 40,
+              color: Colors.white,
             ),
           ),
-      ],
+          if (chipLabel.isNotEmpty)
+            Positioned(
+              left: 6,
+              bottom: 6,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  chipLabel,
+                  style: const TextStyle(color: Colors.white, fontSize: 11),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

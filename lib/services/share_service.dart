@@ -14,21 +14,25 @@ import 'chat_service.dart';
 import 'turn_credentials.dart';
 import 'voice_service.dart';
 
-/// v1.7.6: microphone is the third kind — audio only, no video
-/// track, no video renderer. Everything else (session, link,
-/// invite, join, bye, revoke) is the same flow as screen/camera.
-enum ShareKind { screen, camera, microphone }
+/// v1.7.9: TWO kinds only — screen and camera. The separate
+/// microphone kind (v1.7.6) is REMOVED by the user's call:
+/// microphone is now an OPTION inside camera share (camera on/off
+/// + mic on/off toggles), not a third menu item. A camera share
+/// carries BOTH tracks (video + mic audio) in one PeerConnection.
+/// 'microphone' still parses to camera, so a link/invite sent by
+/// an older build (1.7.6–1.7.8) opens as a camera share with
+/// audio instead of crashing.
+enum ShareKind { screen, camera }
 
 /// Parses a kind name from the server / a signal frame. Unknown
 /// names fall back to screen (an old server never sends anything
 /// else, so a new kind from a new server still opens as video
 /// rather than crashing). Used for BOTH the invite and the join
-/// answer — v1.7.5 parsed only 'camera' vs 'screen' in two
-/// places, so a microphone invite/join silently became a screen
-/// share (wrong title, wrong icon, video box for audio).
+/// answer.
 ShareKind shareKindFromName(String? name) => switch (name) {
   'camera' => ShareKind.camera,
-  'microphone' => ShareKind.microphone,
+  // v1.7.9: old microphone sessions are camera shares now.
+  'microphone' => ShareKind.camera,
   _ => ShareKind.screen,
 };
 
@@ -37,7 +41,6 @@ extension ShareKindLabel on ShareKind {
   String get noun => switch (this) {
     ShareKind.screen => 'screen',
     ShareKind.camera => 'camera',
-    ShareKind.microphone => 'microphone',
   };
 }
 
@@ -80,14 +83,14 @@ class ShareException implements Exception {
   String toString() => message;
 }
 
-/// Screen Share + Camera Share + Microphone Share from inside an
-/// inbox, WITHOUT a call.
+/// Screen Share + Camera Share from inside an inbox, WITHOUT a
+/// call.
 ///
-/// Real WebRTC. Screen/camera are video-only — NO audio track, NO
-/// mic permission, ever. Microphone (v1.7.6) is the mirror image:
-/// audio-only — NO video track, NO video renderer, the host screen
-/// shows a live mic-level meter instead of a video box, and the
-/// viewer hears the audio with no black video box.
+/// Real WebRTC. v1.7.9: BOTH kinds carry a mic audio track as
+/// well as video — mic is an opt-in toggle (OFF by default) on
+/// both shares, for host and viewer. The old separate
+/// Microphone kind (v1.7.6) is gone: it lives inside the two
+/// shares now.
 /// Signaling rides the existing WebSocket exactly like CallService:
 /// the server relays `signal` frames live (SDP/ICE are opaque to it,
 /// never stored). Media is peer-to-peer over Google's free STUN with
@@ -148,10 +151,36 @@ class ShareService {
   final ValueNotifier<Duration> elapsed = ValueNotifier(Duration.zero);
 
   /// v1.7.6 — host microphone level, 0.0 (silent) … 1.0 (loud),
-  /// ~10x/second while a microphone share is live. Driven by the
+  /// ~10x/second while a camera share is live. Driven by the
   /// REAL mic amplitude (see [_startMicLevel]). The host screen
   /// draws its level bars from this; nothing else reads it.
   final ValueNotifier<double> micLevel = ValueNotifier(0);
+
+  /// v1.7.8 — microphone MUTE (host + viewer) for camera shares
+  /// (v1.7.9: mic lives inside camera share now). The host mutes
+  /// what they SEND (their local mic track disabled — the viewer
+  /// hears silence, the level meter falls to zero); the viewer
+  /// mutes what they HEAR (their remote audio track disabled —
+  /// the host keeps sharing, only this phone goes quiet). One
+  /// notifier drives both screens' Mute/Unmute button. Toggled
+  /// by [toggleMicMute]; cleared in [_cleanup] / [reset].
+  final ValueNotifier<bool> micMuted = ValueNotifier(false);
+
+  /// v1.7.9 — CAMERA on/off (host, camera shares only). True =
+  /// the camera is sending; false = the host turned the camera
+  /// off (video track disabled, audio keeps flowing — the share
+  /// becomes audio-only until they turn it back on). Toggled by
+  /// [toggleCamera]; cleared in [_cleanup] / [reset]. The
+  /// capture watchdog never fires while this is false (see
+  /// [_armCaptureWatchdog]).
+  final ValueNotifier<bool> cameraEnabled = ValueNotifier(true);
+
+  /// The remote audio track (viewer side, camera shares) — kept
+  /// so [toggleMicMute] can disable what the viewer hears. The
+  /// native WebRTC layer plays remote audio automatically, so
+  /// there is no element to mute: disabling the track is the
+  /// mute. Null for the host, and for screen shares (no audio).
+  MediaStreamTrack? _remoteAudioTrack;
 
   /// v1.7.6 — the viewer currently watching (host side, '' =
   /// nobody). Set on `share-join`, cleared when the viewer leaves
@@ -186,7 +215,9 @@ class ShareService {
   /// v1.7.6 — the viewer-joined chip, plus the mic level meter,
   /// both live in the service so the screen can listen to them
   /// without rebuilding the whole page every second.
-  bool get isMicrophone => kind == ShareKind.microphone;
+  /// v1.7.9: true when this share carries mic audio — BOTH
+  /// kinds now (screen + camera), off by default.
+  bool get hasAudio => kind == ShareKind.camera || kind == ShareKind.screen;
 
   /// v1.7.6 — the mic level meter. A second, passive AudioRecord
   /// (the `record` package's `startStream`: PCM only, NO file, NO
@@ -286,19 +317,15 @@ class ShareService {
   }
 
   /// Viewer-side watchdog: joining "succeeds" (server session +
-  /// signal) but no media track ever arrives = a black LIVE box
-  /// (or, for microphone, a silent "Listening…" that never hears
-  /// anything). After 25 s, say so plainly instead of leaving it.
-  /// v1.7.6: the message names the media — the old text always
-  /// said "no video arrived", even for a microphone share.
+  /// signal) but no media track ever arrives = a black LIVE box.
+  /// After 25 s, say so plainly instead of leaving it.
   void _armRemoteTrackWatchdog() {
     _remoteTrackTimer?.cancel();
     _remoteTrackSeen = false;
     _remoteTrackTimer = Timer(const Duration(seconds: 25), () async {
       if (_remoteTrackSeen || state.value != ShareState.live) return;
-      final media = isMicrophone ? 'audio' : 'video';
       lastError =
-          'Connected, but no $media arrived. The sharer may have stopped, '
+          'Connected, but no video arrived. The sharer may have stopped, '
           'or the connection is blocked — try again on Wi-Fi.';
       await stopShare();
       state.value = ShareState.error;
@@ -310,11 +337,9 @@ class ShareService {
   /// earlier (uninitialised renderer) crashed/closed the app.
   bool get renderersReady => _renderersReady;
 
-  /// v1.7.6: true once a remote track arrived (video OR audio).
+  /// v1.7.6: true once a remote track arrived (video or audio).
   /// ShareScreen's "Connecting…" state reads this instead of
-  /// guessing from `remoteRenderer.srcObject` — for a microphone
-  /// share there is no renderer and no srcObject, so the old
-  /// check would have said "Connecting…" forever.
+  /// guessing from `remoteRenderer.srcObject`.
   bool get remoteTrackSeen => _remoteTrackSeen;
 
   String get _myUsername => AuthService.instance.username ?? '';
@@ -346,15 +371,14 @@ class ShareService {
   /// service before v1.4.14 — that was the camera-survival bug.
   static const _shareChannel = MethodChannel('burak/share');
 
-  /// Start the foreground service for [kind] ("screen"/"camera"/
-  /// "microphone"). v1.7.6: microphone sends kind "microphone" —
-  /// the native service starts with FOREGROUND_SERVICE_TYPE_
-  /// MICROPHONE (Android 14 needs the matching type, and the
-  /// manifest must declare it — see MediaProjectionService.kt).
-  /// Before v1.7.6 there was no microphone kind, and an unknown
-  /// kind would have fallen through to the mediaProjection type,
-  /// which Android 14 refuses without a projection token — the
-  /// mic share would have died the moment the app backgrounded.
+  /// Start the foreground service for [kind] ("screen"/"camera").
+  /// v1.7.9: BOTH kinds also capture the mic, so the native
+  /// service starts with the microphone type combined in
+  /// (screen = mediaProjection|microphone, camera =
+  /// camera|microphone — see MediaProjectionService.kt). Android
+  /// 14 needs the matching type, and the manifest must declare
+  /// it; without it the mic stops the moment the app
+  /// backgrounds.
   Future<void> _startShareService() async {
     try {
       await _shareChannel.invokeMethod<bool>('startShareService', {
@@ -379,7 +403,7 @@ class ShareService {
 
   // -- host -----------------------------------------------------------
 
-  /// Start sharing my screen / camera / microphone.
+  /// Start sharing my screen / camera.
   ///
   /// With [peerUsername] given (1-1 chat menu): the peer gets a
   /// share-invite signal and only they can join. With it null
@@ -395,11 +419,9 @@ class ShareService {
   /// capture at all, and the screen showed an uninitialised
   /// renderer — which closed the app.
   ///
-  /// v1.7.6 — microphone on an OLD server (0.6.15): the server
-  /// rejects kind "microphone" at /share/create, and that failure
-  /// is surfaced as a plain "needs server 0.6.16" message instead
-  /// of a crash or a generic error (see [_createSession]).
-  /// Screen/camera are unchanged and still work on 0.6.15.
+  /// v1.7.9: camera shares capture video + mic audio together
+  /// (both on by default — the host turns either off with the
+  /// Camera / Mic toggles). Screen shares stay video-only.
   Future<ShareSession?> startShare({
     String? peerUsername,
     required String peerDisplayName,
@@ -414,6 +436,10 @@ class ShareService {
     this.kind = kind;
     _roleIsHost = true;
     lastError = '';
+    // v1.7.9: a fresh share starts with camera on + MIC OFF
+    // (user's call — mic is an opt-in toggle in both shares).
+    cameraEnabled.value = true;
+    micMuted.value = true;
     state.value = ShareState.starting;
     try {
       final created = await _createSession(peerUsername ?? '', kind);
@@ -423,9 +449,11 @@ class ShareService {
       // only built when a viewer joins (see _offerToViewer), so no
       // ICE candidate is ever sent into the void.
       await _captureLocal();
-      // Microphone only: start the passive level meter now that
-      // the real capture is live (best-effort, never throws).
-      if (kind == ShareKind.microphone) await _startMicLevel();
+      // Both kinds: start the passive level meter now that the
+      // real capture is live (best-effort, never throws). The
+      // host screen draws its mic level bars from it; the meter
+      // sits at zero while the mic is off (default).
+      await _startMicLevel();
       if (peerUsername != null && peerUsername.isNotEmpty) {
         // Tell the peer a share is waiting (no password in the signal).
         ChatService.instance.sendSignal(
@@ -628,24 +656,28 @@ class ShareService {
     final wasLive =
         state.value == ShareState.live || state.value == ShareState.starting;
     final roomId = session?.roomId;
-    var byeSent = false;
+    final wasHost = _roleIsHost;
     if (wasLive && peerUsername.isNotEmpty) {
       _sendSignal({
         'kind': 'share-bye',
         'room_id': roomId ?? '',
         'from': _myUsername,
       });
-      byeSent = true;
     }
-    if (byeSent && _roleIsHost) {
-      await Future.delayed(const Duration(milliseconds: 350));
-    }
-    if (_roleIsHost && roomId != null) {
-      try {
-        await _postJson('/share/revoke', {'room_id': roomId});
-      } catch (_) {
-        // Link expiry (1h) kills it anyway; never block stopping.
-      }
+    // v1.7.8 — STOP MUST BE INSTANT (the reported "Stop button
+    // doesn't work"). The old code AWAITED the /share/revoke
+    // POST (60 s timeout, Render free tier often asleep) AND a
+    // 350 ms delay BEFORE cleaning up or setting state=ended —
+    // so the Stop button sat disabled with _busy=true for up to
+    // a minute and looked dead. Now: the revoke is fire-and-
+    // forget (unawaited — it reads session?.roomId synchronously
+    // on entry, before session is cleared below; the link dies
+    // on the server within the call, and link expiry kills it
+    // anyway), and the local cleanup + ended state happen at
+    // once. The bye above already went out on the live socket,
+    // and the server pushes share-bye on revoke too.
+    if (wasHost && roomId != null) {
+      unawaited(_revokeSession());
     }
     await _cleanup();
     // The foreground service goes away with the share — _cleanup
@@ -658,6 +690,8 @@ class ShareService {
     peerDisplayName = '';
     viewerUsername.value = '';
     incomingInvite.value = null;
+    micMuted.value = true;
+    cameraEnabled.value = true;
     unawaited(_clearPersistedShare());
   }
 
@@ -668,13 +702,146 @@ class ShareService {
       lastError = '';
       elapsed.value = Duration.zero;
       micLevel.value = 0;
+      micMuted.value = true;
+      cameraEnabled.value = true;
       viewerUsername.value = '';
     }
   }
 
+  /// v1.7.8/1.7.9 — mic on/off, BOTH shares, BOTH sides.
+  /// Host: enables/disables the local mic track (sending stops,
+  /// the share stays live, the meter drops to zero). The mic
+  /// starts OFF (v1.7.9, user's call) — the first "on" captures
+  /// the mic if no track exists yet (permission may have been
+  /// denied at start, or the start-time capture failed) and
+  /// renegotiates with the viewer if one is already connected.
+  /// Viewer: disables the remote audio track (hearing stops, the
+  /// host is unaffected). Never throws; a failed capture just
+  /// leaves the mic off.
+  Future<void> toggleMicMute() async {
+    if (state.value != ShareState.live) return;
+    final turningOn = micMuted.value;
+    try {
+      if (_roleIsHost) {
+        if (turningOn && _localAudioTrack == null) {
+          // No mic track yet — capture one now.
+          final ok = await _captureMicTrack();
+          if (!ok) return;
+        }
+        for (final t in _localStream?.getAudioTracks() ?? const []) {
+          t.enabled = turningOn;
+        }
+        if (!turningOn) micLevel.value = 0;
+      } else {
+        _remoteAudioTrack?.enabled = turningOn;
+      }
+    } catch (_) {
+      return;
+    }
+    micMuted.value = !turningOn;
+  }
+
+  /// The host's local mic track, if one was captured (null while
+  /// the mic is off AND never captured, or when the mic capture
+  /// failed at start).
+  MediaStreamTrack? get _localAudioTrack =>
+      _localStream?.getAudioTracks().firstOrNull;
+
+  /// v1.7.9 — camera on/off (host, camera shares only). Turns
+  /// the video track off (audio keeps flowing — the share becomes
+  /// audio-only until the camera comes back on). The capture
+  /// watchdog never fires while the camera is off (see
+  /// [_armCaptureWatchdog]). Never throws.
+  void toggleCamera() {
+    if (kind != ShareKind.camera) return;
+    if (state.value != ShareState.live || !_roleIsHost) return;
+    final off = cameraEnabled.value;
+    try {
+      for (final t in _localStream?.getVideoTracks() ?? const []) {
+        t.enabled = !off;
+      }
+    } catch (_) {
+      return;
+    }
+    cameraEnabled.value = !off;
+  }
+
+  /// Capture the mic as a separate audio track and attach it to
+  /// the live local stream (screen shares: the screen capture has
+  /// no audio of its own; camera shares: the start-time
+  /// audio+video capture failed on the audio side). The track
+  /// starts DISABLED (mic is off by default) — the caller
+  /// enables it. Returns false when the mic could not be opened
+  /// (denied / no mic) — the share goes on video-only. If a
+  /// viewer is already connected, the PC is renegotiated so the
+  /// new track reaches them.
+  Future<bool> _captureMicTrack() async {
+    if (_localStream == null) return false;
+    MediaStream? mic;
+    try {
+      mic = await navigator.mediaDevices.getUserMedia({
+        'audio': true,
+        'video': false,
+      });
+    } catch (_) {
+      return false;
+    }
+    final track = mic.getAudioTracks().firstOrNull;
+    if (track == null) {
+      try {
+        await mic.dispose();
+      } catch (_) {}
+      return false;
+    }
+    track.enabled = false;
+    track.onEnded = () {
+      // OS killed the mic — mark it off, video keeps flowing.
+      if (_roleIsHost && state.value == ShareState.live) {
+        micMuted.value = true;
+        micLevel.value = 0;
+      }
+    };
+    try {
+      await _localStream!.addTrack(track);
+      // The stream alone does not reach the viewer — the track
+      // must also be a sender on the live PC (unified plan).
+      if (_pc != null) {
+        await _pc!.addTrack(track, _localStream!);
+      }
+    } catch (_) {
+      try {
+        await track.stop();
+      } catch (_) {}
+      return false;
+    }
+    await _renegotiate();
+    return true;
+  }
+
+  /// Re-offer the current tracks to the connected viewer (host
+  /// only, after a track was added mid-share — the mic turned on
+  /// late). The viewer answers a re-offer exactly like the first
+  /// one ([_handleOffer]), so no viewer change was needed.
+  Future<void> _renegotiate() async {
+    final pc = _pc;
+    if (pc == null || !_roleIsHost || state.value != ShareState.live) {
+      return;
+    }
+    try {
+      final offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      _sendSignal({
+        'kind': 'share-offer',
+        'room_id': session?.roomId ?? '',
+        'sdp': offer.toMap(),
+        'from': _myUsername,
+      });
+    } catch (_) {}
+  }
+
   Future<void> switchCamera() async {
-    // Microphone has no video track — nothing to switch.
-    if (kind == ShareKind.microphone) return;
+    // Screen has no camera track — nothing to switch.
+    if (kind != ShareKind.camera) return;
     final tracks = _localStream?.getVideoTracks() ?? <MediaStreamTrack>[];
     if (tracks.isNotEmpty) {
       try {
@@ -685,13 +852,10 @@ class ShareService {
 
   // -- WebRTC plumbing (same patterns as CallService) -------------------
 
-  /// v1.7.6: microphone shares have no video anywhere, so the
-  /// renderers are never initialised for them — initialising a
-  /// renderer the UI never shows is wasted native work, and an
-  /// uninitialised renderer must never be handed to RTCVideoView
-  /// (see ShareScreen, which checks [isMicrophone] first).
+  /// Both kinds have video now, so the renderers are always
+  /// initialised. An uninitialised renderer must never be handed
+  /// to RTCVideoView (ShareScreen checks [_renderersReady]).
   Future<void> _ensureRenderers() async {
-    if (isMicrophone) return;
     if (!_renderersReady) {
       await localRenderer.initialize();
       await remoteRenderer.initialize();
@@ -699,23 +863,30 @@ class ShareService {
     }
   }
 
-  /// Capture the local screen/camera/microphone (host only) and
-  /// show it in the local preview. Called by [startShare] BEFORE
-  /// going live, so the preview renderer is never shown
-  /// uninitialised. Safe to call twice — the second call reuses
-  /// the captured stream.
+  /// Capture the local screen/camera (host only) and show it in
+  /// the local preview. Called by [startShare] BEFORE going live,
+  /// so the preview renderer is never shown uninitialised. Safe
+  /// to call twice — the second call reuses the captured stream.
   ///
-  /// v1.7.6 — microphone: audio-only getUserMedia (audio: true,
-  /// video: false), NO video track, NO renderer attach. The old
-  /// "VIDEO ONLY — no audio track, no mic permission, ever" rule
-  /// still holds for screen/camera; microphone is the deliberate
-  /// exception, and it is the only kind that asks for the mic.
+  /// v1.7.9 — BOTH kinds carry a mic track, OFF by default:
+  /// * Camera: one getUserMedia, video + mic together. The mic
+  ///   track is disabled right after capture (mic off). If the
+  ///   combined capture fails, retry video-only — a denied mic
+  ///   permission must never kill a camera share; the Mic toggle
+  ///   retries the mic later ([_captureMicTrack]).
+  /// * Screen: getDisplayMedia (video only) + a separate mic
+  ///   capture ([_captureMicTrack]). A mic failure never kills
+  ///   the screen share — it just starts with no mic track, and
+  ///   the Mic toggle retries.
+  /// If the OS ends a mic track out from under us, the mic just
+  /// goes off (flutter_webrtc 1.7.0 has no `readyState` —
+  /// onEnded is the ended signal); the video share goes on.
   ///
-  /// v1.7.6 — camera cap: the old call asked for an uncapped
-  /// camera (whatever the sensor offers, often 1080p+ at 30 fps)
-  /// and sent it uncapped — the same uncapped-video stutter the
-  /// calls fixed in v1.1.18/v1.6.11. Camera share now asks for
-  /// 720p @ 24 fps ideal and the sender is capped below
+  /// Camera cap: the old call asked for an uncapped camera
+  /// (whatever the sensor offers, often 1080p+ at 30 fps) and
+  /// sent it uncapped — the same uncapped-video stutter the calls
+  /// fixed in v1.1.18/v1.6.11. Camera share now asks for 720p @
+  /// 24 fps ideal and the sender is capped below
   /// ([_applyVideoSenderCap]). Screen capture keeps the system
   /// defaults (getDisplayMedia constraints are ignored by
   /// Android's MediaProjection anyway) and gets its sender cap
@@ -739,35 +910,8 @@ class ShareService {
           'Screen capture was not allowed ($e). Try Camera Share instead.',
         );
       }
-    } else if (kind == ShareKind.microphone) {
-      // Microphone share: start the foreground service FIRST too
-      // (microphone FGS type — without it Android stops the mic
-      // when the app is backgrounded, same as the camera bug
-      // v1.4.14 fixed for camera share).
-      await _startShareService();
-      try {
-        _localStream = await navigator.mediaDevices.getUserMedia({
-          'audio': true,
-          'video': false,
-        });
-      } catch (e) {
-        throw ShareException(
-          'Could not open the microphone ($e). Check the microphone permission.',
-        );
-      }
-      // No video track, no renderer — the host screen shows the
-      // mic level meter, not a video box. If the OS ends the mic
-      // track out from under us, end the share cleanly instead
-      // of streaming silence (flutter_webrtc 1.7.0 has no
-      // `readyState` — onEnded is the ended signal).
-      for (final track in _localStream!.getAudioTracks()) {
-        track.onEnded = () {
-          if (_roleIsHost && state.value == ShareState.live) {
-            unawaited(stopShare());
-          }
-        };
-      }
-      return;
+      // Mic is a separate capture for screen — best-effort.
+      await _captureMicTrack();
     } else {
       // Camera share: start the foreground service FIRST too
       // (v1.4.14 — camera had no service, so backgrounding or a
@@ -775,7 +919,7 @@ class ShareService {
       await _startShareService();
       try {
         _localStream = await navigator.mediaDevices.getUserMedia({
-          'audio': false,
+          'audio': true,
           'video': {
             'facingMode': 'user',
             'width': {'ideal': 1280},
@@ -783,10 +927,35 @@ class ShareService {
             'frameRate': {'ideal': 24},
           },
         });
-      } catch (e) {
-        throw ShareException(
-          'Could not open the camera ($e). Check the camera permission.',
-        );
+      } catch (_) {
+        // Combined capture failed — most often a denied mic
+        // permission. Retry video-only; the mic can be added
+        // later from the Mic toggle.
+        try {
+          _localStream = await navigator.mediaDevices.getUserMedia({
+            'audio': false,
+            'video': {
+              'facingMode': 'user',
+              'width': {'ideal': 1280},
+              'height': {'ideal': 720},
+              'frameRate': {'ideal': 24},
+            },
+          });
+        } catch (e) {
+          throw ShareException(
+            'Could not open the camera ($e). Check the camera permission.',
+          );
+        }
+      }
+      // Mic off by default: disable the audio track now.
+      for (final track in _localStream!.getAudioTracks()) {
+        track.enabled = false;
+        track.onEnded = () {
+          if (_roleIsHost && state.value == ShareState.live) {
+            micMuted.value = true;
+            micLevel.value = 0;
+          }
+        };
       }
     }
     localRenderer.srcObject = _localStream;
@@ -849,20 +1018,21 @@ class ShareService {
   /// cannot come back without the system prompt, so end the share
   /// cleanly (viewers get share-bye, never a frozen frame).
   ///
-  /// v1.7.6 — two fixes here:
-  /// * Microphone was invisible to this watchdog: it only looked
-  ///   at video tracks, and a mic share has none, so a dead mic
-  ///   track (OS revoked the mic, track ended) left the host
-  ///   "LIVE" streaming silence forever. The mic branch now
-  ///   watches the audio track instead — ended (or muted twice
-  ///   in a row) ends the share cleanly, same as screen.
-  /// * Camera re-capture order: the old code captured the fresh
-  ///   stream FIRST and only stopped the old tracks after — but
-  ///   the camera is exclusive, so the still-held (muted) track
-  ///   could make the fresh getUserMedia fail with "camera busy"
-  ///   and the re-capture that was supposed to save the share
-  ///   ended it instead. The old tracks are now stopped +
-  ///   disposed BEFORE the fresh capture.
+  /// v1.7.9: the watchdog never fires while the host turned the
+  /// camera OFF on purpose (track disabled by the toggle, not by
+  /// the OS) — otherwise a deliberate camera-off would look like
+  /// a dead capture and re-capture/end the share. The mic has no
+  /// watchdog: a dead mic ends via the track's onEnded handler in
+  /// [_captureLocal] / [_captureMicTrack] and only turns the mic
+  /// off, never the share.
+  ///
+  /// Camera re-capture order: the old code captured the fresh
+  /// stream FIRST and only stopped the old tracks after — but
+  /// the camera is exclusive, so the still-held (muted) track
+  /// could make the fresh getUserMedia fail with "camera busy"
+  /// and the re-capture that was supposed to save the share
+  /// ended it instead. The old tracks are now stopped +
+  /// disposed BEFORE the fresh capture.
   void _armCaptureWatchdog() {
     _captureWatchdog?.cancel();
     _mutedPolls = 0;
@@ -870,27 +1040,9 @@ class ShareService {
       if (!_roleIsHost || state.value != ShareState.live || _recapturing) {
         return;
       }
-      if (kind == ShareKind.microphone) {
-        final audioTracks = _localStream?.getAudioTracks() ?? const [];
-        // No audio track at all, or the OS muted it (revoked the
-        // mic) twice in a row — the mic is gone. (There is no
-        // `readyState` in flutter_webrtc 1.7.0 — the ended case is
-        // caught by the track's onEnded handler in _captureLocal.)
-        final dead =
-            audioTracks.isEmpty ||
-            audioTracks.any((t) => t.muted == true);
-        if (!dead) {
-          _mutedPolls = 0;
-          return;
-        }
-        _mutedPolls++;
-        if (_mutedPolls < 2) return;
-        _mutedPolls = 0;
-        // The mic is gone and cannot come back without a new
-        // permission/capture — end it for everyone, cleanly.
-        unawaited(stopShare());
-        return;
-      }
+      // Host turned the camera off on purpose — not a dead
+      // capture, leave it alone.
+      if (kind == ShareKind.camera && !cameraEnabled.value) return;
       final tracks = _localStream?.getVideoTracks() ?? const [];
       final muted = tracks.isNotEmpty && tracks.every((t) => t.muted == true);
       if (!muted) {
@@ -925,6 +1077,21 @@ class ShareService {
                 } catch (_) {}
               }
             }
+          }
+          // v1.7.9: the re-capture also made a fresh (disabled)
+          // mic track — if the mic was on, swap it in too and
+          // enable it, so a camera recovery does not silently
+          // mute the host.
+          final freshAudio = _localStream?.getAudioTracks().firstOrNull;
+          if (freshAudio != null && _pc != null) {
+            for (final sender in await _pc!.getSenders()) {
+              if (sender.track?.kind == 'audio') {
+                try {
+                  await sender.replaceTrack(freshAudio);
+                } catch (_) {}
+              }
+            }
+            if (!micMuted.value) freshAudio.enabled = true;
           }
         } catch (_) {
           // Re-capture failed (camera busy / gone) — end cleanly
@@ -963,17 +1130,24 @@ class ShareService {
     _pc!.onTrack = (event) {
       // v1.7.6: a late onTrack after the share already ended used
       // to attach a dead stream to the remote renderer. Only a
-      // live share may attach it. Audio (microphone) needs no
-      // renderer at all — the native WebRTC layer plays it
-      // automatically — and the mic renderer was never
-      // initialised, so attaching would throw.
+      // live share may attach it. v1.7.9: BOTH tracks can arrive
+      // (video + mic audio) — video goes to the remote renderer,
+      // audio is kept so the viewer Mute button can disable what
+      // they hear (the native WebRTC layer plays it
+      // automatically). A mute tapped before the track arrived
+      // is honoured.
       if (event.streams.isNotEmpty && state.value == ShareState.live) {
-        // The remote track actually arrived — the viewer genuinely
-        // sees the screen/camera (or hears the mic) now. Attach
-        // video to the (already initialised) remote renderer.
         _remoteTrackSeen = true;
         _remoteTrackTimer?.cancel();
-        if (!isMicrophone) remoteRenderer.srcObject = event.streams[0];
+        final stream = event.streams[0];
+        if (stream.getVideoTracks().isNotEmpty) {
+          remoteRenderer.srcObject = stream;
+        }
+        final audio = stream.getAudioTracks().firstOrNull;
+        if (audio != null) {
+          _remoteAudioTrack = audio;
+          audio.enabled = !micMuted.value;
+        }
       }
     };
     _pc!.onConnectionState = (state) {
@@ -1035,16 +1209,11 @@ class ShareService {
       // whole phone screen at whatever the encoder feels like —
       // on mobile data that is what stalled the viewer's video.
       // Screen text needs more bits than a face: 1.5 Mbps / 24 fps;
-      // camera: 1.2 Mbps / 24 fps (720p ask above). Audio
-      // (microphone) is Opus at its default — never capped.
-      if (!isMicrophone) {
-        unawaited(
-          _applyVideoSenderCap(
-            kind == ShareKind.screen ? 1500000 : 1200000,
-            24,
-          ),
-        );
-      }
+      // camera: 1.2 Mbps / 24 fps (720p ask above). Audio is
+      // Opus at its default — never capped.
+      unawaited(
+        _applyVideoSenderCap(kind == ShareKind.screen ? 1500000 : 1200000, 24),
+      );
     } else {
       unawaited(_flushPendingOffer());
     }
@@ -1282,7 +1451,14 @@ class ShareService {
     // v1.7.6: the mic level meter stops with the share — a
     // leaked AudioRecord would keep the mic open (and the
     // privacy dot lit) after the share ended.
-    await _stopMicLevel();
+    // v1.7.8: bounded — a stuck recorder cancel must never
+    // hold Stop up (same instant-stop rule as the revoke).
+    try {
+      await _stopMicLevel().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    _remoteAudioTrack = null;
+    micMuted.value = true;
+    cameraEnabled.value = true;
     viewerUsername.value = '';
     try {
       await _pc?.close();
@@ -1312,42 +1488,15 @@ class ShareService {
     String viewerUsername,
     ShareKind kind,
   ) async {
-    // v1.7.6 — microphone on server 0.6.15: the server does not
-    // know kind "microphone" yet (0.6.16 adds it) and rejects the
-    // create. That is a version mismatch, not a crash and not a
-    // network error — say so plainly. Only rewrite the message
-    // when the server's answer actually smells like a kind
-    // rejection; a timeout / unreachable server keeps its own
-    // message so the user is not misled.
-    try {
-      final data = await _postJson('/share/create', {
-        'viewer_username': viewerUsername,
-        'kind': kind.name,
-      });
-      return ShareSession(
-        roomId: data['room_id'] as String,
-        password: data['password'] as String,
-        expiresAt: (data['expires_at'] as num).toInt(),
-      );
-    } on ShareException catch (e) {
-      if (kind == ShareKind.microphone && _looksLikeKindRejection(e.message)) {
-        throw ShareException(
-          'Microphone share needs server 0.6.16 — this server does '
-          'not know it yet. Screen and camera share still work.',
-        );
-      }
-      rethrow;
-    }
-  }
-
-  static bool _looksLikeKindRejection(String message) {
-    final m = message.toLowerCase();
-    return m.contains('kind') ||
-        m.contains('microphone') ||
-        m.contains('unknown') ||
-        m.contains('invalid') ||
-        m.contains('unsupported') ||
-        m.contains('400');
+    final data = await _postJson('/share/create', {
+      'viewer_username': viewerUsername,
+      'kind': kind.name,
+    });
+    return ShareSession(
+      roomId: data['room_id'] as String,
+      password: data['password'] as String,
+      expiresAt: (data['expires_at'] as num).toInt(),
+    );
   }
 
   /// Minimal POST helper (ApiClient is owned by the coordinator — see

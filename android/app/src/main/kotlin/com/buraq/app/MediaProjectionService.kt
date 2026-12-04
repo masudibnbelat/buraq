@@ -20,8 +20,8 @@ import androidx.core.app.NotificationCompat
 /// Android 12/13 the capture is killed as soon as the app leaves
 /// the foreground without one). Camera share needs the camera
 /// service type or Android stops the camera when the app is
-/// backgrounded; microphone share (v1.7.6) needs the microphone
-/// type or Android stops the mic. flutter_webrtc's capture itself had no service
+/// backgrounded; v1.7.9 both shares also capture the mic, so the
+/// microphone type is combined in too. flutter_webrtc's capture itself had no service
 /// behind it — on the realme 7 Pro the app was simply closed the
 /// moment sharing started.
 ///
@@ -78,10 +78,19 @@ class MediaProjectionService : Service() {
                 // would stop the mic the moment the app
                 // backgrounded. The manifest must declare the
                 // microphone type too (it does since v1.7.6).
+                // v1.7.9: BOTH shares carry a mic track now (off
+                // by default), so the service combines the
+                // microphone type in: screen = mediaProjection |
+                // microphone, camera = camera | microphone. Without
+                // the microphone type Android 14 stops the mic the
+                // moment the app backgrounds. The "microphone"
+                // branch stays for old builds (1.7.6-1.7.8) that
+                // still send that kind.
                 val type = when (kind) {
                     "camera" -> {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                         } else {
                             0
                         }
@@ -94,7 +103,12 @@ class MediaProjectionService : Service() {
                         }
                     }
                     else -> {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        } else {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        }
                     }
                 }
                 if (type != 0) {

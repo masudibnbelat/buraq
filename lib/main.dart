@@ -37,7 +37,7 @@ final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 // the update install as a new app and wipe chats/login).
 // See README.md.
 //
-// Live API: https://buraq-server-mnj7.onrender.com (see
+// Live API: https://tabut.onrender.com (see
 // lib/config/api_config.dart). Login state is the real server token
 // (shared_preferences).
 //
@@ -536,6 +536,10 @@ Future<void> handleNotificationTap(String payload) async {
     unawaited(NotificationService.instance.cancelMessage(chatId));
     final chat = await _chatForNotification(chatId);
     if (chat != null) {
+      // v1.7.8: already looking at this chat (e.g. a second tap
+      // on the same notification) — pushing a second copy of
+      // the same ChatScreen would stack it on itself.
+      if (ChatService.currentOpenChatId == chat.id) return;
       nav.push(MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)));
     }
     // Unknown chat: stay on Home.
@@ -546,6 +550,22 @@ Future<void> handleNotificationTap(String payload) async {
 /// Resolve a notification chat id to a ChatItem, or null when it
 /// cannot be resolved (then the tap just opens Home). `chatId` is
 /// a username, or `group-<id>` for groups.
+///
+/// v1.7.8 — THE NOTIFICATION-TAP BUG (user repro 2026-12-04:
+/// tapping a message notification only opened Home, never the
+/// chat). Every sender of these payloads uses the FULL chat id
+/// `live-<username>` — Home's _onIncoming posts
+/// 'message:live-asif', the FCM background handler posts
+/// 'message:live-asif', and the server's FCM contract is
+/// chat_id 'live-<username>' — but this function treated the
+/// whole string as a bare username and asked the store
+/// isAccepted('live-asif'), which is never true, so it returned
+/// null for EVERY 1-1 message tap and the tap fell through to
+/// Home. Now the 'live-' prefix is stripped first. And the
+/// store check is a guard, not a gate: a notification is itself
+/// proof a message exists from this person, so an unknown-to-
+/// the-store username still opens its chat instead of dropping
+/// the tap (e.g. store not loaded yet on a cold start).
 Future<ChatItem?> _chatForNotification(String chatId) async {
   if (chatId.isEmpty) return null;
   if (chatId.startsWith('group-')) {
@@ -562,14 +582,15 @@ Future<ChatItem?> _chatForNotification(String chatId) async {
       groupId: groupId,
     );
   }
-  final username = chatId;
-  final store = FriendRequestStore.instance;
-  await store.load();
-  if (!store.isAccepted(username) &&
-      !store.isOutgoingPending(username) &&
-      !store.hasIncoming(username)) {
-    return null;
-  }
+  final username = chatId.startsWith('live-')
+      ? chatId.substring('live-'.length)
+      : chatId;
+  if (username.isEmpty) return null;
+  // Warm the store (best-effort) for the avatar/name lookup
+  // ChatScreen does on mount — but never let it veto the tap.
+  try {
+    await FriendRequestStore.instance.load();
+  } catch (_) {}
   return ChatItem(
     id: 'live-$username',
     name: username,

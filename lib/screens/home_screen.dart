@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
-import '../services/app_lock_service.dart';
 import '../services/auth_service.dart';
 import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
@@ -26,7 +25,7 @@ import '../utils/time_format.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
-import 'app_lock_screen.dart';
+import 'black_hole_screen.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
 import 'group_call_screen.dart';
@@ -189,7 +188,6 @@ class _HomeScreenState extends State<HomeScreen> {
     // screen share).
     final label = switch (kind) {
       'camera' => 'camera',
-      'microphone' => 'microphone',
       _ => 'screen',
     };
     showInfoSnack(
@@ -338,7 +336,7 @@ class ChatListPage extends StatefulWidget {
 
 /// Inbox filter pills under the search bar (v1.1.26, People added
 /// v1.4.2): All / People / Group / Request.
-enum _InboxFilter { all, people, group, request, hidden }
+enum _InboxFilter { all, people, group, request }
 
 class _ChatListPageState extends State<ChatListPage>
     with SingleTickerProviderStateMixin {
@@ -452,8 +450,9 @@ class _ChatListPageState extends State<ChatListPage>
   Set<String> _pinnedIds = {};
   // Archived chats: hidden from the main list, shown under "Archived".
   Set<String> _archivedIds = {};
-  // Hidden chats: hidden from the main list AND from Archived.
-  // Opening them needs the app-lock PIN when the app lock is on.
+  // Black Hole chats (v1.7.10): hidden from the main list AND
+  // from Archived. They live ONLY in the Black Hole vault — the
+  // Hidden filter pill is gone — behind the vault's own PIN.
   Set<String> _hiddenIds = {};
   // Deleted groups: no leave-group endpoint exists, so a deleted
   // group is remembered locally and skipped when groups reload
@@ -461,7 +460,6 @@ class _ChatListPageState extends State<ChatListPage>
   // FriendRequestStore — see _deleteChat).
   Set<String> _deletedGroupIds = {};
   bool _showArchived = false;
-  bool _hiddenUnlocked = false;
   // + button animation (v1.4.10): true while the New chat/group
   // sheet is open — the + rotates 45° into an ×, then back.
   bool _newSheetOpen = false;
@@ -835,6 +833,7 @@ class _ChatListPageState extends State<ChatListPage>
     _searchTimer?.cancel();
     _typingTimer?.cancel();
     _profileRetryTimer?.cancel();
+    _eyeSingleTapTimer?.cancel();
     _listController.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -1821,9 +1820,11 @@ class _ChatListPageState extends State<ChatListPage>
     if (mounted) setState(() => _archivedIds = archived);
   }
 
-  /// Hide: removes the chat from the main list AND from Archived.
-  /// It lives in the Hidden filter only, which asks for the
-  /// app-lock PIN when the app lock is turned on.
+  /// Black Hole (v1.7.10): moves a chat into / out of the vault.
+  /// The chat leaves the main list AND Archived, and only the
+  /// Black Hole page (double-tap the eye, PIN gate) shows it
+  /// again. Storage is the same `hidden_chats_v1` set as before
+  /// — only the UI name changed from "Hide chat".
   Future<void> _toggleHidden(ChatItem chat) async {
     final prefs = await SharedPreferences.getInstance();
     final hidden = Set<String>.of(_hiddenIds);
@@ -1834,55 +1835,96 @@ class _ChatListPageState extends State<ChatListPage>
     }
     await prefs.setStringList('hidden_chats_v1', hidden.toList());
     if (mounted) {
-      setState(() {
-        _hiddenIds = hidden;
-        if (hidden.contains(chat.id)) _hiddenUnlocked = false;
-      });
+      setState(() => _hiddenIds = hidden);
     }
   }
 
-  /// Hidden filter gate (v1.4.5): tapping the Hidden pill locks
-  /// the app — the full app-lock screen appears, and unlocking
-  /// it opens the Hidden filter. No app lock set -> opens
-  /// directly. Already unlocked this session -> opens at once.
-  /// 3 wrong PIN tries close the app.
-  Future<void> _openHiddenFilter() async {
-    if (_hiddenUnlocked) {
-      setState(() => _filter = _InboxFilter.hidden);
+  /// Eye double-tap window (v1.8.0): Flutter's built-in
+  /// double-tap only waits ~300 ms between taps, and a normal
+  /// "tap… tap" is slower than that — so the first tap kept
+  /// opening the share menu instead. These count taps by hand
+  /// with a 600 ms window.
+  DateTime? _eyeLastTap;
+  Timer? _eyeSingleTapTimer;
+
+  /// Eye tap (v1.8.0): a second tap inside 600 ms opens Black
+  /// Hole at once; otherwise the single tap opens the share menu
+  /// when the window closes. The menu then opens ~0.6 s after a
+  /// single tap — the price of a double-tap a hand can actually
+  /// land.
+  void _onEyeTap(BuildContext btnCtx) {
+    final now = DateTime.now();
+    if (_eyeLastTap != null &&
+        now.difference(_eyeLastTap!).inMilliseconds < 600) {
+      _eyeSingleTapTimer?.cancel();
+      _eyeLastTap = null;
+      _openBlackHole();
       return;
     }
-    if (!AppLockService.instance.enabled) {
-      setState(() {
-        _hiddenUnlocked = true;
-        _filter = _InboxFilter.hidden;
-      });
-      return;
-    }
-    // The pop must happen exactly once: a second pop would remove
-    // Home itself and leave a black screen (see AppLockScreen).
-    var popped = false;
-    final ok = await Navigator.push<bool>(
+    _eyeLastTap = now;
+    _eyeSingleTapTimer?.cancel();
+    _eyeSingleTapTimer = Timer(const Duration(milliseconds: 600), () {
+      _eyeLastTap = null;
+      if (mounted) _showShareMenu(btnCtx);
+    });
+  }
+
+  /// Black Hole entry (v1.7.10): double-tap the eye in the Home
+  /// header. The vault screen asks for its PIN every time — no
+  /// remembered unlock — and shows the hidden chats.
+  Future<void> _openBlackHole() async {
+    final hiddenChats = _chats.where((c) => _hiddenIds.contains(c.id)).toList();
+    await Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (routeCtx) => AppLockScreen(
-          mode: AppLockMode.unlock,
-          title: 'Hidden chats',
-          onSuccess: () {
-            if (popped) return;
-            popped = true;
-            Navigator.pop(routeCtx, true);
-          },
-          maxAttempts: 3,
-          onTooManyAttempts: () => exit(0),
+        builder: (_) => BlackHoleScreen(
+          hiddenChats: hiddenChats,
+          onOpenChat: _openChat,
+          onRemove: _toggleHidden,
         ),
       ),
     );
-    if (ok == true && mounted) {
-      setState(() {
-        _hiddenUnlocked = true;
-        _filter = _InboxFilter.hidden;
-      });
-    }
+  }
+
+  /// Share menu (v1.7.10): the eye is a plain icon now (a
+  /// PopupMenuButton would swallow the double-tap), so a single
+  /// tap opens the same two items through showMenu, anchored
+  /// under the button.
+  Future<void> _showShareMenu(BuildContext btnCtx) async {
+    final box = btnCtx.findRenderObject() as RenderBox?;
+    final scheme = Theme.of(btnCtx).colorScheme;
+    final position = box == null
+        ? const RelativeRect.fromLTRB(100, 100, 100, 100)
+        : RelativeRect.fromLTRB(
+            box.localToGlobal(Offset.zero).dx,
+            box.localToGlobal(Offset.zero).dy + box.size.height,
+            MediaQuery.of(btnCtx).size.width -
+                box.localToGlobal(Offset.zero).dx -
+                box.size.width,
+            0,
+          );
+    final value = await showMenu<String>(
+      context: btnCtx,
+      position: position,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      elevation: 8,
+      color: scheme.surfaceContainerHigh,
+      items: [
+        _shareMenuItem(
+          btnCtx,
+          value: 'share-screen',
+          icon: Icons.desktop_windows_rounded,
+          label: 'Share screen',
+        ),
+        _shareMenuItem(
+          btnCtx,
+          value: 'share-camera',
+          icon: Icons.videocam_rounded,
+          label: 'Share camera',
+        ),
+      ],
+    );
+    if (value != null) _onInboxMenu(value);
   }
 
   /// Long-press chat menu (v1.6.1, restyled like the Forward
@@ -1965,10 +2007,12 @@ class _ChatListPageState extends State<ChatListPage>
                   icon: hidden
                       ? Icons.visibility_rounded
                       : Icons.visibility_off_rounded,
-                  title: hidden ? 'Unhide chat' : 'Hide chat',
+                  title: hidden
+                      ? 'Remove from Black Hole'
+                      : 'Add to Black Hole',
                   subtitle: hidden
                       ? 'Show this chat in the main list'
-                      : 'Hide this chat from the main list',
+                      : 'Move this chat into the Black Hole vault',
                   onTap: () {
                     Navigator.pop(ctx);
                     _toggleHidden(chat);
@@ -2456,17 +2500,6 @@ class _ChatListPageState extends State<ChatListPage>
             kind: ShareKind.camera,
           ),
         );
-      case 'share-microphone':
-        // v1.7.6: microphone share — same flow as the others
-        // (create session → link → host screen → stop/revoke),
-        // audio only, no video anywhere.
-        Navigator.push(
-          context,
-          ShareScreen.route(
-            chatName: 'Anyone with the link',
-            kind: ShareKind.microphone,
-          ),
-        );
     }
   }
 
@@ -2704,14 +2737,12 @@ class _ChatListPageState extends State<ChatListPage>
     // only (no groups) — INCLUDING requests I sent; Group =
     // groups only; Request = incoming requests ONLY (cards, not
     // rows — while a request is unaccepted it shows nowhere
-    // else); Hidden = hidden chats only (from _chats —
-    // visibleChats excludes them).
+    // else). Hidden chats are NOT a filter any more (v1.7.10) —
+    // they live only in the Black Hole vault.
     final filteredChats = switch (_filter) {
       _InboxFilter.group => visibleChats.where((c) => c.isGroup).toList(),
       _InboxFilter.people => visibleChats.where((c) => !c.isGroup).toList(),
       _InboxFilter.request => <ChatItem>[],
-      _InboxFilter.hidden =>
-        _chats.where((c) => _hiddenIds.contains(c.id)).toList(),
       _InboxFilter.all => visibleChats,
     };
     final pinnedChats = filteredChats
@@ -2790,48 +2821,37 @@ class _ChatListPageState extends State<ChatListPage>
                                 ),
                           ),
                         ),
-                        // Inbox eye menu (v1.4.4: was a 3-dot menu) —
+                        // Inbox eye (v1.4.4: was a 3-dot menu) —
                         // Share lives here (CalNyx-style link
                         // share): anyone with the link can watch /
                         // listen, no chat needed. No "Join a share"
                         // item any more — the join tab already lives
-                        // INSIDE Share screen, Share camera and
-                        // Share microphone.
-                        PopupMenuButton<String>(
-                          icon: const Icon(Icons.visibility_rounded),
-                          tooltip: 'Share',
-                          onSelected: _onInboxMenu,
-                          // Modern menu (v1.1.14): big rounded corners,
-                          // soft shadow, generous padding, each item
-                          // with a tinted rounded icon tile + label.
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(20),
+                        // INSIDE Share screen and Share camera.
+                        // v1.7.10: the eye is rotated 90° (its
+                        // corners point up/down now, so it reads
+                        // tall), and it is a plain icon — a
+                        // PopupMenuButton would swallow the
+                        // double-tap. Single tap = share menu,
+                        // double-tap = Black Hole (PIN gate).
+                        // v1.8.0: the double-tap is counted by hand
+                        // (_onEyeTap, 600 ms window) — Flutter's
+                        // built-in window (~300 ms) was too tight
+                        // for a real tap… tap.
+                        Builder(
+                          builder: (btnCtx) => Tooltip(
+                            message: 'Share',
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => _onEyeTap(btnCtx),
+                              child: const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: RotatedBox(
+                                  quarterTurns: 1,
+                                  child: Icon(Icons.visibility_rounded),
+                                ),
+                              ),
+                            ),
                           ),
-                          elevation: 8,
-                          color: scheme.surfaceContainerHigh,
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          itemBuilder: (ctx) => [
-                            _shareMenuItem(
-                              ctx,
-                              value: 'share-screen',
-                              icon: Icons.desktop_windows_rounded,
-                              label: 'Share screen',
-                            ),
-                            _shareMenuItem(
-                              ctx,
-                              value: 'share-camera',
-                              icon: Icons.videocam_rounded,
-                              label: 'Share camera',
-                            ),
-                            // v1.7.6: microphone share — same flow
-                            // as the others, audio only.
-                            _shareMenuItem(
-                              ctx,
-                              value: 'share-microphone',
-                              icon: Icons.mic_rounded,
-                              label: 'Share microphone',
-                            ),
-                          ],
                         ),
                       ],
                     ),
@@ -2952,19 +2972,14 @@ class _ChatListPageState extends State<ChatListPage>
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                   child: Card(
                     child: ListTile(
-                      leading: Icon(
-                        switch (invite.kind) {
-                          ShareKind.camera => Icons.videocam_rounded,
-                          ShareKind.microphone => Icons.mic_rounded,
-                          ShareKind.screen => Icons.desktop_windows_rounded,
-                        },
-                        color: scheme.primary,
-                      ),
+                      leading: Icon(switch (invite.kind) {
+                        ShareKind.camera => Icons.videocam_rounded,
+                        ShareKind.screen => Icons.desktop_windows_rounded,
+                      }, color: scheme.primary),
                       title: Text(
                         '@${invite.hostUsername} is sharing '
                         '${switch (invite.kind) {
                           ShareKind.camera => 'their camera',
-                          ShareKind.microphone => 'their microphone',
                           ShareKind.screen => 'their screen',
                         }}',
                       ),
@@ -3082,18 +3097,6 @@ class _ChatListPageState extends State<ChatListPage>
                         padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
                         child: Text(
                           'No people yet — tap + to message someone.',
-                        ),
-                      ),
-                  ] else if (_filter == _InboxFilter.hidden) ...[
-                    if (pinnedChats.isNotEmpty || otherChats.isNotEmpty) ...[
-                      const SectionTitle('Hidden'),
-                      ...pinnedChats.map(_chatTile),
-                      ...otherChats.map(_chatTile),
-                    ] else
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(16, 24, 16, 8),
-                        child: Text(
-                          'No hidden chats — long-press a chat, then Hide.',
                         ),
                       ),
                   ] else ...[
@@ -3235,19 +3238,18 @@ class _ChatListPageState extends State<ChatListPage>
   }
 
   /// Filter pills under the search bar (v1.1.26, People added
-  /// v1.4.2, Hidden added v1.4.5): All / People / Group / Request
-  /// / Hidden. Small pills; selected = filled primary, unselected
-  /// = grey surface. Tapping one filters the list (see build());
-  /// Hidden goes through the app-lock gate first.
+  /// v1.4.2): All / People / Group / Request. Small pills;
+  /// selected = filled primary, unselected = grey surface.
+  /// Tapping one filters the list (see build()). Hidden was a
+  /// pill here until v1.7.10 — now the vault is the eye.
   Widget _filterPills(ColorScheme scheme) {
     const labels = {
       _InboxFilter.all: 'All',
       _InboxFilter.people: 'People',
       _InboxFilter.group: 'Group',
       _InboxFilter.request: 'Request',
-      _InboxFilter.hidden: 'Hidden',
     };
-    // Horizontally scrollable (v1.4.5): five pills no longer fit a
+    // Horizontally scrollable (v1.4.5): the pills no longer fit a
     // narrow phone in one row.
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
@@ -3262,13 +3264,8 @@ class _ChatListPageState extends State<ChatListPage>
     );
   }
 
-  /// A pill tap: Hidden goes through the lock gate, the rest
-  /// switch at once (v1.4.5).
+  /// A pill tap switches the filter at once (v1.4.5).
   void _onFilterTap(_InboxFilter f) {
-    if (f == _InboxFilter.hidden) {
-      unawaited(_openHiddenFilter());
-      return;
-    }
     setState(() => _filter = f);
   }
 

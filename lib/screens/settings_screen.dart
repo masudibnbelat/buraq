@@ -1514,36 +1514,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 Responsive.wPct(context, 0.06),
                                 22.0,
                               ),
+                              // v1.7.8: height 1.0 — the default
+                              // line height added blank above and
+                              // below the glyphs, which read as
+                              // gap between name and @username.
+                              height: 1.0,
                               fontWeight: FontWeight.bold,
                               color: scheme.onSurface,
                             ),
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        IconButton(
-                          icon: const Icon(Icons.edit_rounded, size: 18),
-                          tooltip: 'Change display name',
-                          padding: EdgeInsets.zero,
-                          // v1.7.3: min 36 -> 32 — the 36px pen
-                          // put ~5px of blank above/below the
-                          // 22px name text, which read as dead
-                          // space between DP and name and between
-                          // name and @username.
-                          // v1.7.5: min 32 -> 28 — the name ->
-                          // @username gap was STILL too big: each
-                          // row is as tall as its pen, so the
-                          // 32px pens left ~3px of blank under
-                          // the 22px name line and ~6px above the
-                          // 16px @username line (~9-10px of gap
-                          // between the glyphs). At 28px the rows
-                          // are 28px tall and that gap is ~5-6px.
-                          // 28px is still a full tap target (the
-                          // task floor); icon size unchanged (18).
-                          constraints: const BoxConstraints(
-                            minWidth: 28,
-                            minHeight: 28,
+                        // v1.7.8: the pen is a plain icon with 2px
+                        // vertical padding, NOT an IconButton —
+                        // IconButton forces a 28px+ row, and that
+                        // row height WAS the gap: ~3px under the
+                        // 22px name + ~6px above the 16px
+                        // @username (~9px between the glyphs,
+                        // which is why v1.7.5's 28px pens still
+                        // looked unchanged). Now each row is only
+                        // as tall as its text, leaving ~2px
+                        // between the glyphs. Icon size unchanged.
+                        Tooltip(
+                          message: 'Change display name',
+                          child: GestureDetector(
+                            onTap: _editDisplayName,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Icon(Icons.edit_rounded, size: 18),
+                            ),
                           ),
-                          onPressed: _editDisplayName,
                         ),
                       ],
                     ),
@@ -1559,6 +1562,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 Responsive.wPct(context, 0.042),
                                 16.0,
                               ),
+                              // v1.7.8: height 1.0, same as the
+                              // name above — the other half of
+                              // the gap (see the name pen note).
+                              height: 1.0,
                               color: scheme.onSurfaceVariant,
                             ),
                             overflow: TextOverflow.ellipsis,
@@ -1569,20 +1576,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         // availability. The display-name pen
                         // above edits the name, this one edits
                         // @username itself.
-                        // v1.7.5: min 32 -> 28, same as the name
-                        // pen — the other half of the name ->
-                        // @username gap (see the name pen note).
-                        // 28px is still a full tap target; icon
-                        // size unchanged (16).
-                        IconButton(
-                          icon: const Icon(Icons.edit_outlined, size: 16),
-                          tooltip: 'Change username',
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 28,
-                            minHeight: 28,
+                        // v1.7.8: plain icon, not IconButton —
+                        // same 28px-row fix as the name pen.
+                        Tooltip(
+                          message: 'Change username',
+                          child: GestureDetector(
+                            onTap: _editUsername,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Icon(Icons.edit_outlined, size: 16),
+                            ),
                           ),
-                          onPressed: _editUsername,
                         ),
                       ],
                     ),

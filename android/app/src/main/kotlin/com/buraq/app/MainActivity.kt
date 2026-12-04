@@ -330,7 +330,9 @@ class MainActivity : FlutterActivity() {
         // the service for BOTH kinds (screen = mediaProjection,
         // camera = camera type) — camera share never had a service
         // before, so backgrounding stopped the camera at once.
-        // v1.7.6: a third kind, microphone = microphone type.
+        // v1.7.9: both kinds also capture the mic (off by
+        // default) — the service combines the microphone type
+        // in for screen and camera (see MediaProjectionService).
         // The old start/stopProjectionService names still work
         // (screen). Dart calls start BEFORE the capture and stop
         // when the share ends. Both calls always answer true/false
