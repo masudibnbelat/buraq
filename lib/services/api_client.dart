@@ -597,6 +597,21 @@ class ApiClient {
     'new_password': newPassword,
   }, timeout: ApiConfig.longTimeout);
 
+  /// Delete the account (Settings → Delete account): username +
+  /// recovery words ONLY — no password, no token. The words are
+  /// the credential, verified server-side against the stored
+  /// Argon2id hash (5/hour per user). Wrong words throw an
+  /// ApiException with the server's message; words not set throws
+  /// the server's 404. Call this BEFORE wiping anything locally
+  /// — a failed delete must change nothing on the phone.
+  Future<void> deleteAccount({
+    required String username,
+    required String recoveryWords,
+  }) async => _post('/account/delete', {
+    'username': username,
+    'recovery_words': recoveryWords,
+  }, timeout: ApiConfig.longTimeout);
+
   Future<Map<String, dynamic>> createShare(
     String token,
     String viewerUsername,

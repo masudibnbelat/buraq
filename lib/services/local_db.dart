@@ -340,6 +340,18 @@ class LocalDb {
     await db.delete('outbox', where: 'chat_id = ?', whereArgs: [chatId]);
   }
 
+  /// Delete EVERYTHING local (account deletion only): all
+  /// messages, outbox rows, inbox rows and cached profiles. Never
+  /// used by log out (v1.1.26: log out keeps local history) —
+  /// only the delete-account flow wipes the phone.
+  Future<void> clearAll() async {
+    final db = await _database;
+    await db.delete('messages');
+    await db.delete('outbox');
+    await db.delete('contacts');
+    await db.delete('profiles');
+  }
+
   // -- outbox ------------------------------------------------------------
 
   Future<void> enqueue(OutboxMessage message) async {

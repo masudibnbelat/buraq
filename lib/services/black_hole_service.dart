@@ -155,4 +155,16 @@ class BlackHoleService {
     await _save();
     return true;
   }
+
+  /// Wipe the vault state (account deletion only): PIN hash/salt,
+  /// fail count and lockout go, in memory and in prefs — the
+  /// vault never opens again for this (deleted) account.
+  Future<void> clear() async {
+    await _ensureLoaded();
+    _hash = null;
+    _salt = null;
+    _fails = 0;
+    _lockedUntil = null;
+    await _save();
+  }
 }

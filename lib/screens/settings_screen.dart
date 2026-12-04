@@ -24,6 +24,7 @@ import '../widgets/settings_card.dart';
 import 'app_lock_screen.dart';
 import 'avatar_picker_sheet.dart';
 import 'avatar_viewer.dart';
+import 'delete_account_sheet.dart';
 import 'invite_sheet.dart';
 import 'linked_devices_sheet.dart';
 import 'media_gallery_panel.dart';
@@ -159,6 +160,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('Recovery words saved.')));
+      },
+    );
+  }
+
+  /// Delete account (Settings → Account): the danger sheet
+  /// verifies with the 1-3 secret words — NO phone screen lock,
+  /// NO password (the user's call). The server deletes the
+  /// account first; only then does the phone wipe its local data
+  /// (deleteAccountLocally) and sign out to the welcome screen
+  /// (widget.onLogout). A failed delete (wrong words, offline)
+  /// changes nothing on the phone.
+  void _openDeleteAccount() {
+    showDeleteAccountSheet(
+      context: context,
+      wordsSet: _wordsSet,
+      onSetWords: _openRecoveryWords,
+      onDeleted: () async {
+        await AuthService.instance.deleteAccountLocally();
+        widget.onLogout();
       },
     );
   }
@@ -1855,6 +1875,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     subtitle: 'Sign out of Tabut on this phone',
                     danger: true,
                     onTap: _confirmLogout,
+                  ),
+                  // Delete account: permanent — the sheet verifies
+                  // with the secret words, the server deletes the
+                  // account, then the phone wipes its local data
+                  // and signs out to welcome. Last row: the most
+                  // destructive action sits at the bottom.
+                  SettingsCardRow(
+                    icon: Icons.delete_forever_rounded,
+                    title: 'Delete account',
+                    subtitle: 'Permanently delete your account',
+                    danger: true,
+                    onTap: _openDeleteAccount,
                   ),
                 ],
               ),

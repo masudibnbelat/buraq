@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/api_config.dart';
 import 'api_client.dart';
+import 'black_hole_service.dart';
 import 'chat_service.dart';
 import 'friend_requests.dart';
+import 'local_db.dart';
 
 /// Result of the ONE unified user form (POST /auth/user-form).
 /// The server decides: username exists + password matches -> login;
@@ -277,6 +281,53 @@ class AuthService {
     if (savedUsername != null && savedUsername.isNotEmpty) {
       await prefs.setString('auth_last_username', savedUsername);
     }
+  }
+
+  /// Delete-account local wipe: everything this account left on
+  /// this phone goes — chats / messages / outbox / inbox /
+  /// profiles (LocalDb.clearAll), friend requests, the Black Hole
+  /// vault (PIN + hidden list), per-chat mutes / pins, group meta
+  /// + cached group photos, saved avatars + downloaded media,
+  /// display name, linked devices and the login prefill — then
+  /// the session itself (logout). Every step is best-effort: a
+  /// failed step never aborts the rest or throws, because the
+  /// server already deleted the account and the phone must end
+  /// signed out either way. Call ONLY after the server confirmed
+  /// the delete — never on a failed call.
+  Future<void> deleteAccountLocally() async {
+    Future<void> attempt(Future<void> Function() fn) async {
+      try {
+        await fn();
+      } catch (_) {}
+    }
+
+    await attempt(() => LocalDb.instance.clearAll());
+    await attempt(() => FriendRequestStore.instance.clear());
+    await attempt(() => BlackHoleService.instance.clear());
+    await attempt(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('hidden_chats_v1');
+      await prefs.remove('display_name_v1');
+      await prefs.remove('auth_last_username');
+      await prefs.remove('linked_devices_v1');
+      for (final key in prefs.getKeys().toList()) {
+        if (key.startsWith('chat_muted_v1_') ||
+            key.startsWith('chat_pins_v1_') ||
+            key.startsWith('group_meta_v1_') ||
+            key.startsWith('group_photo_') ||
+            key.startsWith('chat_msgs_v2_')) {
+          await prefs.remove(key);
+        }
+      }
+    });
+    await attempt(() async {
+      final docs = await getApplicationDocumentsDirectory();
+      final avatars = Directory('${docs.path}/avatars');
+      if (await avatars.exists()) await avatars.delete(recursive: true);
+      final media = Directory('${docs.path}/media');
+      if (await media.exists()) await media.delete(recursive: true);
+    });
+    await logout();
   }
 
   Future<void> _save(

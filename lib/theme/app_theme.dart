@@ -7,9 +7,13 @@ enum AppThemeMode { system, light, dark, amoled }
 
 class ThemeSettings {
   const ThemeSettings({
-    this.mode = AppThemeMode.system,
+    // Fresh install opens LIGHT (user request, 2026-12-05): no saved
+    // preference yet means explicit light, not system — the phone's
+    // dark mode must not make a first install open dark. A saved
+    // choice (ThemeController.load) always wins over this default.
+    this.mode = AppThemeMode.light,
     // Signal blue — one colour for the whole app, no presets.
-    // v1.4.5: blue #0073E7 (was #1D4ED8).
+    // 2026-12-05: blue #0079FF (user-picked; was #0073E7).
     this.seed = AppColors.appBlue,
     this.amoled = false,
   });
@@ -39,33 +43,33 @@ class AppColors {
   // -- Brand ---------------------------------------------------------
   /// App blue — kept for the few places the deep blue cannot go
   /// (v1.6.9: no longer the light primary — [ownBubble] is).
-  static const Color appBlue = Color(0xFF0073E7);
+  static const Color appBlue = Color(0xFF0079FF);
 
-  /// App blue lifted for dark surfaces (dark-theme primary, splash
-  /// spinner).
-  static const Color appBlueDark = Color(0xFF6191F3);
+  /// App blue for dark surfaces (dark-theme primary, splash
+  /// spinner) — same #0079FF as light (2026-12-05, user-picked).
+  static const Color appBlueDark = Color(0xFF0079FF);
 
   /// Seen-tick blue — the checks inside the filled tick discs
-  /// (v1.6.9: the same deep blue as [ownBubble]; on the white
-  /// discs it reads 7.3:1, as readable as the old #0073E7).
-  static const Color tickBlue = Color(0xFF2D36EF);
+  /// (2026-12-05: #0079FF, the same blue as [ownBubble]; on the
+  /// white discs it reads ~4.1:1).
+  static const Color tickBlue = Color(0xFF0079FF);
 
   /// Sent / delivered tick grey — white at 55% opacity.
   static const Color tickSentGrey = Color(0x8CFFFFFF);
 
   /// No-DP avatar background — dark mode (light mode uses [appBlue]).
-  static const Color avatarNoDpDark = Color(0xFF3D5A80);
+  static const Color avatarNoDpDark = Color(0xFF0079FF);
 
-  /// Own-message bubble — user-picked #2D36EF (v1.6.21). Rendered
-  /// EXACTLY, in both themes, with white text (contrast 7.3:1). No
-  /// darkening lerp any more — the 1.4.34 12%-towards-black lerp is
-  /// gone for the own bubble.
-  static const Color ownBubble = Color(0xFF2D36EF);
+  /// Own-message bubble — user-picked #0079FF (2026-12-05; was
+  /// #2D36EF). Rendered EXACTLY, in both themes, with white text
+  /// (contrast ~4.1:1). No darkening lerp any more — the 1.4.34
+  /// 12%-towards-black lerp is gone for the own bubble.
+  static const Color ownBubble = Color(0xFF0079FF);
 
-  /// Dark blue (the pre-1.4.5 primary) — kept for reference only
+  /// App blue (the pre-1.4.5 primary) — kept for reference only
   /// (v1.6.9: the FAB + filter pills now use [ownBubble] instead,
-  /// so there is one deep blue in the UI).
-  static const Color deepBlue = Color(0xFF1D4ED8);
+  /// so there is one blue in the UI).
+  static const Color deepBlue = Color(0xFF0079FF);
 
   /// Amber filter pill when a filter has pending requests.
   static const Color requestAmber = Color(0xFFB45309);
@@ -124,8 +128,8 @@ class AppColors {
   /// Light primary container (blue tint).
   static const Color primaryContainerLight = Color(0xFFDBE6FF);
 
-  /// Light on-primary-container (deep blue text on the tint).
-  static const Color onPrimaryContainerLight = Color(0xFF153A9E);
+  /// Light on-primary-container (blue text on the tint).
+  static const Color onPrimaryContainerLight = Color(0xFF0079FF);
 
   /// Dark surface lowest.
   static const Color surfaceDarkLowest = Color(0xFF121212);
@@ -274,10 +278,10 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
     final seed = seedOverride ?? value.seed;
     // SIGNAL LIGHT — exact, no fromSeed tinting (fromSeed made every
     // surface blue-grey). Page #FFFFFF, search/cards #F6F6F6,
-    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #2D36EF
-    // (v1.6.9: the ONE deep blue — AppColors.ownBubble — is the
-    // light-theme primary now, so every scheme.primary accent in
-    // light mode is the same deep blue as the own bubbles).
+    // divider #E9E9E9, text #1B1B1B, hint #848484, blue #0079FF
+    // (the ONE blue — AppColors.ownBubble — is the light-theme
+    // primary, so every scheme.primary accent in light mode is the
+    // same blue as the own bubbles).
     final scheme = ColorScheme.light(
       primary: AppColors.ownBubble,
       onPrimary: Colors.white,
@@ -321,7 +325,7 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
     final isAmoled = value.amoled || value.mode == AppThemeMode.amoled;
     // SIGNAL DARK — page #1B1B1B (Signal's dark canvas), surfaces
     // #232323 / #2B2B2B / #333333, divider #3B3B3B, secondary text
-    // #A7AFBC, blue lifted to #6191F3 so it reads on dark.
+    // #A7AFBC, blue #0079FF in both themes (user-picked 2026-12-05).
     var scheme = ColorScheme.dark(
       primary: AppColors.appBlueDark,
       onPrimary: Colors.white,
@@ -392,8 +396,8 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
         elevation: 0,
         centerTitle: false,
       ),
-      // Signal blue FAB with a white + in both themes (dark uses the
-      // lifted #6191F3 from the scheme, light the deep blue #2D36EF).
+      // Blue FAB with a white + in both themes (#0079FF in both
+      // themes since 2026-12-05).
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: scheme.primary,
         foregroundColor: Colors.white,
@@ -496,7 +500,7 @@ class ThemeController extends ValueNotifier<ThemeSettings> {
 
 /// Per-chat colour scheme (v1.1.35): there is NO per-chat accent
 /// any more — the feature was removed. Every chat uses the app
-/// theme's default buraq blue (#0073E7 light / #6191F3 dark).
+/// theme's default blue (#0079FF in both themes since 2026-12-05).
 /// This helper stays so call sites read one place, and so a
 /// previously saved custom accent can never leak back in.
 ColorScheme chatScheme(BuildContext context) => Theme.of(context).colorScheme;
