@@ -7,6 +7,38 @@ import '../services/app_lock_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
 
+/// A PIN store a lock screen can talk to (v1.8.1). The app lock
+/// uses [AppLockService]; Black Hole uses its own service — same
+/// screen design, different store. The screen never knows which
+/// one it is talking to.
+abstract class PinLockBackend {
+  Future<bool> verify(String pin);
+  Future<bool> setPin(String pin);
+  int get pinLength;
+  int get lockoutSecondsLeft;
+  int get failsLeft;
+}
+
+/// The app-lock backend: the [AppLockScreen] default when no
+/// [AppLockScreen.backend] is given, so every existing caller
+/// behaves exactly as before.
+class _AppLockBackend implements PinLockBackend {
+  @override
+  Future<bool> verify(String pin) => AppLockService.instance.verify(pin);
+
+  @override
+  Future<bool> setPin(String pin) => AppLockService.instance.setPassword(pin);
+
+  @override
+  int get pinLength => AppLockService.instance.pinLength;
+
+  @override
+  int get lockoutSecondsLeft => AppLockService.instance.lockoutSecondsLeft;
+
+  @override
+  int get failsLeft => AppLockService.instance.failsLeft;
+}
+
 /// App-lock screens — password ONLY. No fingerprint, no phone lock,
 /// no "use login password" option. The login password never opens
 /// this screen; only the custom app-lock password does.
@@ -37,10 +69,35 @@ class AppLockScreen extends StatefulWidget {
     this.title,
     this.maxAttempts,
     this.onTooManyAttempts,
+    this.backend,
+    this.medallion,
+    this.setupSubtitle,
+    this.unlockSubtitle,
+    this.onCancel,
   });
   final AppLockMode mode;
   final VoidCallback onSuccess;
   final String? title;
+
+  /// Which PIN store to talk to (v1.8.1). Null = the app lock —
+  /// every existing caller passes nothing and is untouched.
+  /// Black Hole passes its own backend.
+  final PinLockBackend? backend;
+
+  /// The medallion icon (v1.8.1). Null = the lock. Black Hole
+  /// passes its tall (rotated) eye here.
+  final Widget? medallion;
+
+  /// Subtitle overrides (v1.8.1). Null = the app-lock texts.
+  final String? setupSubtitle;
+  final String? unlockSubtitle;
+
+  /// Back out without unlocking (v1.8.1). When given, a Cancel
+  /// button shows even in unlock mode and calls this instead of
+  /// popping the route — Black Hole uses it to close its overlay.
+  /// Null = the old behaviour (Cancel only in setup/verify, and
+  /// it pops; unlock mode has no Cancel at all).
+  final VoidCallback? onCancel;
 
   /// Attempt cap (v1.4.5, Hidden filter gate): after this many
   /// wrong PINs in this screen, [onTooManyAttempts] runs instead
@@ -54,6 +111,12 @@ class AppLockScreen extends StatefulWidget {
 }
 
 class _AppLockScreenState extends State<AppLockScreen> {
+  static final _appLockBackend = _AppLockBackend();
+
+  /// The PIN store this screen talks to (v1.8.1): the caller's
+  /// backend, or the app lock when none was given.
+  PinLockBackend get _backend => widget.backend ?? _appLockBackend;
+
   final _passCtrl = TextEditingController();
   final _confirmCtrl = TextEditingController();
   final _passFocus = FocusNode();
@@ -142,7 +205,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
       }
       return;
     }
-    final knownLen = AppLockService.instance.pinLength;
+    final knownLen = _backend.pinLength;
     if (knownLen >= 4) {
       if (passLen == knownLen) {
         // Last digit typed — check it at once, no pause, no Done.
@@ -175,7 +238,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
   }
 
   void _refreshLockout() {
-    final left = AppLockService.instance.lockoutSecondsLeft;
+    final left = _backend.lockoutSecondsLeft;
     if (left != _lockoutLeft && mounted) setState(() => _lockoutLeft = left);
     if (left > 0) {
       _timer?.cancel();
@@ -202,7 +265,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
   /// fallback still decides "complete" there).
   int get _maxPinLen {
     if (widget.mode == AppLockMode.setup) return 4;
-    final known = AppLockService.instance.pinLength;
+    final known = _backend.pinLength;
     if (known > 0) return known;
     return 8;
   }
@@ -211,7 +274,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
   /// many. Unknown legacy length: the old growing row (4 to 8).
   int _boxCount(String shown) {
     if (widget.mode == AppLockMode.setup) return 4;
-    final known = AppLockService.instance.pinLength;
+    final known = _backend.pinLength;
     if (known > 0) return known;
     return math.max(4, shown.length).clamp(4, 8);
   }
@@ -249,7 +312,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
     });
     try {
       if (widget.mode == AppLockMode.setup) {
-        final ok = await AppLockService.instance.setPassword(pass);
+        final ok = await _backend.setPin(pass);
         if (!mounted) return;
         if (ok) {
           // One success only (v1.4.9): the setup branch NEVER set
@@ -267,7 +330,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
         }
         return;
       }
-      final ok = await AppLockService.instance.verify(pass);
+      final ok = await _backend.verify(pass);
       if (!mounted) return;
       if (ok) {
         _successFired = true;
@@ -288,10 +351,10 @@ class _AppLockScreenState extends State<AppLockScreen> {
             return;
           }
         }
-        final left = AppLockService.instance.lockoutSecondsLeft;
+        final left = _backend.lockoutSecondsLeft;
         final triesLeft = widget.maxAttempts != null
             ? widget.maxAttempts! - _wrongTries
-            : AppLockService.instance.failsLeft;
+            : _backend.failsLeft;
         setState(
           () => _error = left > 0
               ? 'Too many wrong tries. Try again in $left seconds.'
@@ -564,11 +627,15 @@ class _AppLockScreenState extends State<AppLockScreen> {
                                     width: 1,
                                   ),
                                 ),
-                                child: Icon(
-                                  Icons.lock_rounded,
-                                  size: 30,
-                                  color: scheme.primary.withValues(alpha: 0.75),
-                                ),
+                                child:
+                                    widget.medallion ??
+                                    Icon(
+                                      Icons.lock_rounded,
+                                      size: 30,
+                                      color: scheme.primary.withValues(
+                                        alpha: 0.75,
+                                      ),
+                                    ),
                               ),
                             ),
                             SizedBox(height: Responsive.hPct(context, 0.03)),
@@ -585,8 +652,10 @@ class _AppLockScreenState extends State<AppLockScreen> {
                             const SizedBox(height: 10),
                             Text(
                               widget.mode == AppLockMode.setup
-                                  ? 'Numbers only — exactly 4 digits. This PIN only locks this app. It is not your login password and not your phone lock.'
-                                  : 'Enter your numeric app-lock PIN.',
+                                  ? widget.setupSubtitle ??
+                                        'Numbers only — exactly 4 digits. This PIN only locks this app. It is not your login password and not your phone lock.'
+                                  : widget.unlockSubtitle ??
+                                        'Enter your numeric app-lock PIN.',
                               style: TextStyle(
                                 fontSize: 14,
                                 height: 1.5,
@@ -727,10 +796,13 @@ class _AppLockScreenState extends State<AppLockScreen> {
                                 ),
                                 textAlign: TextAlign.center,
                               ),
-                            if (widget.mode != AppLockMode.unlock) ...[
+                            if (widget.mode != AppLockMode.unlock ||
+                                widget.onCancel != null) ...[
                               const SizedBox(height: 8),
                               TextButton(
-                                onPressed: () => Navigator.pop(context),
+                                onPressed:
+                                    widget.onCancel ??
+                                    () => Navigator.pop(context),
                                 child: Text(
                                   'Cancel',
                                   style: TextStyle(

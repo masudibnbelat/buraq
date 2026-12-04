@@ -1869,21 +1869,19 @@ class _ChatListPageState extends State<ChatListPage>
     });
   }
 
-  /// Black Hole entry (v1.7.10): double-tap the eye in the Home
-  /// header. The vault screen asks for its PIN every time — no
-  /// remembered unlock — and shows the hidden chats.
-  Future<void> _openBlackHole() async {
-    final hiddenChats = _chats.where((c) => _hiddenIds.contains(c.id)).toList();
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => BlackHoleScreen(
-          hiddenChats: hiddenChats,
-          onOpenChat: _openChat,
-          onRemove: _toggleHidden,
-        ),
-      ),
-    );
+  /// Black Hole open (v1.8.1): the vault is an overlay INSIDE
+  /// the Chats tab, not a pushed route — Home's Scaffold (and
+  /// its bottom navbar) never goes away, so the app's own
+  /// interface stays exactly as it is. The vault screen asks
+  /// for its PIN every time — no remembered unlock.
+  bool _blackHoleOpen = false;
+
+  void _openBlackHole() {
+    setState(() => _blackHoleOpen = true);
+  }
+
+  void _closeBlackHole() {
+    if (mounted) setState(() => _blackHoleOpen = false);
   }
 
   /// Share menu (v1.7.10): the eye is a plain icon now (a
@@ -2725,6 +2723,24 @@ class _ChatListPageState extends State<ChatListPage>
 
   @override
   Widget build(BuildContext context) {
+    // Black Hole overlay (v1.8.1): replaces the whole Chats tab
+    // body — header, search, list — while Home's bottom navbar
+    // stays put underneath. System back closes the vault instead
+    // of leaving the app.
+    if (_blackHoleOpen) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _closeBlackHole();
+        },
+        child: BlackHoleScreen(
+          hiddenChats: _chats.where((c) => _hiddenIds.contains(c.id)).toList(),
+          onOpenChat: _openChat,
+          onRemove: _toggleHidden,
+          onClose: _closeBlackHole,
+        ),
+      );
+    }
     final requests = FriendRequestStore.instance.incomingList;
     final scheme = Theme.of(context).colorScheme;
     final visibleChats = _chats

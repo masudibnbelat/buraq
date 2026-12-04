@@ -1,12 +1,10 @@
 // Location: lib/screens/black_hole_screen.dart
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/models.dart';
 import '../services/black_hole_service.dart';
-import '../widgets/responsive.dart';
+import 'app_lock_screen.dart';
 
 /// Black Hole (v1.7.10) — the secret vault for hidden chats.
 ///
@@ -21,6 +19,15 @@ import '../widgets/responsive.dart';
 /// this page (Change PIN, behind the settings icon) — nowhere
 /// else in the app.
 ///
+/// DESIGN (v1.8.1): the PIN gate is the app-lock screen itself
+/// ([AppLockScreen] with the Black Hole backend — same aurora
+/// gradient, same digit boxes, same theme colours), only the
+/// medallion is the tall (rotated) eye instead of the lock. The
+/// vault list uses the app theme like every other screen — no
+/// hardcoded black. And the vault opens INSIDE the Chats tab
+/// (not as a pushed route), so the app's own interface — the
+/// bottom navbar included — stays exactly as it is.
+///
 /// The hidden chats themselves are the same `hidden_chats_v1`
 /// set Home already kept — only the UI names changed ("Add to
 /// Black Hole" instead of "Hide chat"), so chats hidden before
@@ -31,6 +38,7 @@ class BlackHoleScreen extends StatefulWidget {
     required this.hiddenChats,
     required this.onOpenChat,
     required this.onRemove,
+    required this.onClose,
   });
 
   /// Hidden chats at entry time (Home's `_hiddenIds`).
@@ -42,143 +50,57 @@ class BlackHoleScreen extends StatefulWidget {
   /// Take a chat OUT of the vault (Home's `_toggleHidden`).
   final Future<void> Function(ChatItem) onRemove;
 
+  /// Leave the vault (Home closes the overlay — the bottom
+  /// navbar never went away, so this just shows the chat list).
+  final VoidCallback onClose;
+
   @override
   State<BlackHoleScreen> createState() => _BlackHoleScreenState();
 }
 
+/// The Black Hole PIN store, as a lock-screen backend (v1.8.1).
+class _BlackHoleBackend implements PinLockBackend {
+  @override
+  Future<bool> verify(String pin) => BlackHoleService.instance.verify(pin);
+
+  @override
+  Future<bool> setPin(String pin) => BlackHoleService.instance.setPin(pin);
+
+  @override
+  int get pinLength => BlackHoleService.instance.pinLength;
+
+  @override
+  int get lockoutSecondsLeft => BlackHoleService.instance.lockoutLeftSeconds;
+
+  @override
+  int get failsLeft => BlackHoleService.instance.failsLeft;
+}
+
 class _BlackHoleScreenState extends State<BlackHoleScreen> {
-  final _service = BlackHoleService.instance;
-  final _pinCtrl = TextEditingController();
-  final _pinFocus = FocusNode();
+  static final _backend = _BlackHoleBackend();
 
   bool _pinSet = false;
   bool _loaded = false;
   bool _unlocked = false;
-  bool _busy = false;
-  String? _error;
-
-  /// Setup only: 0 = enter new PIN, 1 = confirm it.
-  int _setupStep = 0;
-  String _newPin = '';
 
   /// Local copy of the vault list — unhide removes a row here
   /// at once (Home persists it through [widget.onRemove]).
   late List<ChatItem> _chats;
 
-  int _lockoutLeft = 0;
-  Timer? _lockoutTimer;
-
   @override
   void initState() {
     super.initState();
     _chats = List<ChatItem>.of(widget.hiddenChats);
-    _pinCtrl.addListener(_onPinChanged);
     _load();
   }
 
   Future<void> _load() async {
-    await _service.ensureLoaded();
+    await BlackHoleService.instance.ensureLoaded();
     if (!mounted) return;
     setState(() {
-      _pinSet = _service.isPinSet;
+      _pinSet = BlackHoleService.instance.isPinSet;
       _loaded = true;
-      _lockoutLeft = _service.lockoutLeftSeconds;
     });
-    if (_lockoutLeft > 0) _startLockoutTimer();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 400), () {
-        if (mounted) _pinFocus.requestFocus();
-      });
-    });
-  }
-
-  @override
-  void dispose() {
-    _lockoutTimer?.cancel();
-    _pinCtrl.dispose();
-    _pinFocus.dispose();
-    super.dispose();
-  }
-
-  void _startLockoutTimer() {
-    _lockoutTimer?.cancel();
-    _lockoutTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted) return;
-      final left = _service.lockoutLeftSeconds;
-      setState(() => _lockoutLeft = left);
-      if (left <= 0) _lockoutTimer?.cancel();
-    });
-  }
-
-  void _onPinChanged() {
-    if (_error != null) setState(() => _error = null);
-    if (_pinCtrl.text.length == 4 && !_busy) {
-      _submitPin();
-    }
-  }
-
-  Future<void> _submitPin() async {
-    final pin = _pinCtrl.text;
-    if (pin.length != 4) return;
-    setState(() => _busy = true);
-    if (!_pinSet) {
-      // Setup: first entry stores the PIN, second confirms it.
-      if (_setupStep == 0) {
-        _newPin = pin;
-        _pinCtrl.clear();
-        setState(() {
-          _setupStep = 1;
-          _busy = false;
-        });
-        return;
-      }
-      if (pin != _newPin) {
-        _pinCtrl.clear();
-        setState(() {
-          _setupStep = 0;
-          _newPin = '';
-          _error = 'PINs do not match — try again.';
-          _busy = false;
-        });
-        return;
-      }
-      final ok = await _service.setPin(pin);
-      if (!mounted) return;
-      if (ok) {
-        setState(() {
-          _pinSet = true;
-          _unlocked = true;
-          _busy = false;
-        });
-      } else {
-        _pinCtrl.clear();
-        setState(() {
-          _error = 'PIN must be exactly 4 digits.';
-          _busy = false;
-        });
-      }
-      return;
-    }
-    // Unlock: verify against the stored hash.
-    final ok = await _service.verify(pin);
-    if (!mounted) return;
-    if (ok) {
-      setState(() {
-        _unlocked = true;
-        _busy = false;
-      });
-    } else {
-      _pinCtrl.clear();
-      final left = _service.lockoutLeftSeconds;
-      setState(() {
-        _lockoutLeft = left;
-        _error = left > 0
-            ? 'Too many wrong PINs — try again in $left s.'
-            : 'Wrong PIN — try again.';
-        _busy = false;
-      });
-      if (left > 0) _startLockoutTimer();
-    }
   }
 
   Future<void> _removeChat(ChatItem chat) async {
@@ -210,207 +132,117 @@ class _BlackHoleScreenState extends State<BlackHoleScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // The vault is always dark — black page, white text — in
-    // both themes. That is the point of the name.
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: _unlocked
-          ? AppBar(
-              backgroundColor: Colors.black,
-              foregroundColor: Colors.white,
-              title: const Text('Black Hole'),
-              actions: [
-                IconButton(
-                  icon: const Icon(Icons.settings_rounded),
-                  tooltip: 'Black Hole settings',
-                  onPressed: _showChangePin,
-                ),
-              ],
-            )
-          : null,
-      body: !_loaded
-          ? const Center(
-              child: CircularProgressIndicator(color: Colors.white70),
-            )
-          : _unlocked
-          ? _vaultList()
-          : _pinGate(),
-    );
+    if (!_loaded) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (!_unlocked) return _pinGate();
+    return _vaultList();
   }
 
-  /// The PIN gate: setup on first entry, unlock after that.
-  /// Every entry shows this — no remembered unlock.
+  /// The PIN gate: the app-lock screen itself (v1.8.1) — same
+  /// aurora gradient, same digit boxes, same theme colours —
+  /// with the Black Hole backend, the tall eye in the medallion,
+  /// and Cancel closing the vault. Setup on first entry, unlock
+  /// after that. Every entry shows this — no remembered unlock.
   Widget _pinGate() {
-    final title = !_pinSet
-        ? (_setupStep == 0 ? 'Set a Black Hole PIN' : 'Confirm your PIN')
-        : 'Black Hole';
-    final subtitle = !_pinSet
-        ? 'Only a 4-digit PIN — separate from App lock.'
-        : 'Enter your Black Hole PIN.';
-    return SafeArea(
-      child: Center(
-        child: SingleChildScrollView(
-          padding: EdgeInsets.symmetric(
-            horizontal: Responsive.wPct(context, 0.10),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 84,
-                height: 84,
-                decoration: const BoxDecoration(
-                  color: Color(0xFF1F1F1F),
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  Icons.visibility_off_rounded,
-                  size: 40,
-                  color: Colors.white,
-                ),
-              ),
-              const SizedBox(height: 24),
-              Text(
-                title,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                ),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                subtitle,
-                style: const TextStyle(color: Colors.white54, fontSize: 14),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 28),
-              SizedBox(
-                width: 200,
-                child: TextField(
-                  controller: _pinCtrl,
-                  focusNode: _pinFocus,
-                  enabled: _lockoutLeft <= 0 && !_busy,
-                  obscureText: true,
-                  obscuringCharacter: '•',
-                  keyboardType: TextInputType.number,
-                  textAlign: TextAlign.center,
-                  maxLength: 4,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 28,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 16,
-                  ),
-                  decoration: const InputDecoration(
-                    counterText: '',
-                    hintText: '••••',
-                    hintStyle: TextStyle(color: Colors.white24),
-                    enabledBorder: UnderlineInputBorder(
-                      borderSide: BorderSide(color: Colors.white24),
-                    ),
-                    focusedBorder: UnderlineInputBorder(
-                      borderSide: BorderSide(color: Colors.white),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              if (_lockoutLeft > 0)
-                Text(
-                  'Locked — try again in $_lockoutLeft s.',
-                  style: const TextStyle(color: Colors.redAccent),
-                )
-              else if (_error != null)
-                Text(
-                  _error!,
-                  style: const TextStyle(color: Colors.redAccent),
-                  textAlign: TextAlign.center,
-                )
-              else if (!_pinSet)
-                const Text(
-                  'You will need this PIN every time you open Black Hole.',
-                  style: TextStyle(color: Colors.white38, fontSize: 12),
-                  textAlign: TextAlign.center,
-                ),
-              if (_busy) ...[
-                const SizedBox(height: 16),
-                const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: Colors.white70,
-                  ),
-                ),
-              ],
-            ],
-          ),
+    final scheme = Theme.of(context).colorScheme;
+    return AppLockScreen(
+      mode: _pinSet ? AppLockMode.unlock : AppLockMode.setup,
+      title: _pinSet ? 'Black Hole' : 'Set a Black Hole PIN',
+      backend: _backend,
+      medallion: RotatedBox(
+        quarterTurns: 1,
+        child: Icon(
+          Icons.visibility_rounded,
+          size: 30,
+          color: scheme.primary.withValues(alpha: 0.75),
         ),
       ),
+      setupSubtitle:
+          'Numbers only — exactly 4 digits. This PIN only opens Black Hole. It is separate from App lock.',
+      unlockSubtitle: 'Enter your Black Hole PIN.',
+      onSuccess: () {
+        if (!mounted) return;
+        setState(() {
+          _pinSet = true;
+          _unlocked = true;
+        });
+      },
+      onCancel: widget.onClose,
     );
   }
 
   /// The vault list: hidden chats, tap to open, trailing button
-  /// to take one back out.
+  /// to take one back out. Theme colours throughout, like every
+  /// other screen — the bottom navbar below belongs to Home and
+  /// was never hidden.
   Widget _vaultList() {
-    if (_chats.isEmpty) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Text(
-            'Nothing in Black Hole yet.\nLong-press a chat, then Add to Black Hole.',
-            style: TextStyle(color: Colors.white54, fontSize: 15),
-            textAlign: TextAlign.center,
-          ),
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_rounded),
+          tooltip: 'Back',
+          onPressed: widget.onClose,
         ),
-      );
-    }
-    return ListView.separated(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      itemCount: _chats.length,
-      separatorBuilder: (_, _) =>
-          const Divider(height: 1, color: Color(0xFF2A2A2A), indent: 72),
-      itemBuilder: (context, i) {
-        final chat = _chats[i];
-        final initial = chat.name.isNotEmpty ? chat.name[0].toUpperCase() : '?';
-        return ListTile(
-          leading: CircleAvatar(
-            backgroundColor: chat.avatarColor,
-            child: Text(
-              initial,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
+        title: const Text('Black Hole'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.settings_rounded),
+            tooltip: 'Black Hole settings',
+            onPressed: _showChangePin,
+          ),
+        ],
+      ),
+      body: _chats.isEmpty
+          ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'Nothing in Black Hole yet.\nLong-press a chat, then Add to Black Hole.',
+                  textAlign: TextAlign.center,
+                ),
               ),
+            )
+          : ListView.separated(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              itemCount: _chats.length,
+              separatorBuilder: (_, _) => const Divider(height: 1, indent: 72),
+              itemBuilder: (context, i) {
+                final chat = _chats[i];
+                final initial = chat.name.isNotEmpty
+                    ? chat.name[0].toUpperCase()
+                    : '?';
+                return ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: chat.avatarColor,
+                    child: Text(
+                      initial,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  title: Text(
+                    chat.name,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    chat.lastMessage.isEmpty
+                        ? '@${chat.username}'
+                        : chat.lastMessage,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.remove_circle_outline_rounded),
+                    tooltip: 'Remove from Black Hole',
+                    onPressed: () => _removeChat(chat),
+                  ),
+                  onTap: () => widget.onOpenChat(chat),
+                );
+              },
             ),
-          ),
-          title: Text(
-            chat.name,
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          subtitle: Text(
-            chat.lastMessage.isEmpty ? '@${chat.username}' : chat.lastMessage,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white54),
-          ),
-          trailing: IconButton(
-            icon: const Icon(
-              Icons.remove_circle_outline_rounded,
-              color: Colors.white54,
-            ),
-            tooltip: 'Remove from Black Hole',
-            onPressed: () => _removeChat(chat),
-          ),
-          onTap: () => widget.onOpenChat(chat),
-        );
-      },
     );
   }
 }

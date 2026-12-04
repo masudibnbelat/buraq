@@ -44,6 +44,13 @@ class BlackHoleService {
   /// opens setup instead of the vault).
   bool get isPinSet => _hash != null && _salt != null;
 
+  /// The lock screen reads these through [PinLockBackend]
+  /// (v1.8.1): the Black Hole PIN is always exactly 4 digits.
+  int get pinLength => 4;
+
+  /// Wrong tries left before the 30-second lockout.
+  int get failsLeft => maxFails - _fails;
+
   bool get isLockedOut =>
       _lockedUntil != null && DateTime.now().isBefore(_lockedUntil!);
 
