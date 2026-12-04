@@ -1,9 +1,11 @@
 // Location: lib/screens/group_info_screen.dart
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -22,6 +24,7 @@ import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'group_call_screen.dart';
+import 'media_gallery_panel.dart';
 import 'profile_screen.dart';
 
 /// Group profile page (v1.4.12): tap a group header to get here.
@@ -79,8 +82,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   String? _photoUrl;
 
   /// Stable invite code for this group (v1.8.9) — one per group,
-  /// fetched once on open so the invite row + QR modal never wait
-  /// on the network when opened.
+  /// fetched once on open so the QR modal never waits on the
+  /// network when opened.
   String? _inviteCode;
 
   /// Shareable invite link for this group, or null until the code
@@ -170,7 +173,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       // Offline: the ChatItem values stay as the fallback.
     }
     // The invite code (stable per group) — fetched once, so the
-    // invite row + QR modal never wait on the network when opened.
+    // QR modal never waits on the network when opened.
     if (_inviteCode == null) {
       try {
         final invite = await ApiClient().createGroupInvite(token, _groupId);
@@ -209,31 +212,16 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     // Any member may rename (v1.8.9) — no admin gate. The server
     // is the source of truth, so the new name shows in the chat
     // list, the inbox header and on every member's phone.
-    final ctrl = TextEditingController(text: _displayName);
-    final name = await showDialog<String?>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Group name'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 32,
-          decoration: const InputDecoration(hintText: 'Group name'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          // v1.7.0: shared pill — primary (confirm side;
-          // Cancel stays a quiet TextButton).
-          BuraqPillButton(
-            label: 'Save',
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            variant: BuraqPillVariant.primary,
-          ),
-        ],
-      ),
+    // v1.9.0: the modern sheet, not the plain dialog.
+    final name = await _showEditTextSheet(
+      title: 'Group name',
+      subtitle: 'This name shows for everyone in the group.',
+      label: 'Group name',
+      icon: Icons.group_rounded,
+      initial: _displayName,
+      saveLabel: 'Save',
+      maxLength: 32,
+      emptyError: 'Enter a group name.',
     );
     if (name == null || name.isEmpty || !mounted) return;
     final token = AuthService.instance.token;
@@ -373,33 +361,16 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Future<void> _editNickname(String username) async {
-    final ctrl = TextEditingController(text: _meta?.nicknames[username] ?? '');
-    final nick = await showDialog<String?>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Nickname for @$username'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 32,
-          decoration: const InputDecoration(
-            hintText: 'Leave empty to use the username',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          // v1.7.0: shared pill — primary (confirm side;
-          // Cancel stays a quiet TextButton).
-          BuraqPillButton(
-            label: 'Save',
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            variant: BuraqPillVariant.primary,
-          ),
-        ],
-      ),
+    // v1.9.0: the same modern sheet as the group name.
+    final nick = await _showEditTextSheet(
+      title: 'Nickname for @$username',
+      subtitle: 'Leave empty to use the username.',
+      label: 'Nickname',
+      icon: Icons.edit_rounded,
+      initial: _meta?.nicknames[username] ?? '',
+      saveLabel: 'Save',
+      maxLength: 32,
+      allowEmpty: true,
     );
     if (nick == null || !mounted) return;
     // Any member may nickname any member (v1.8.9) — the nickname
@@ -416,6 +387,44 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         showInfoSnack(context, 'Could not set the nickname. Try again.');
       }
     }
+  }
+
+  /// Modern text-edit sheet (v1.9.0): the app's modern sheet
+  /// language (Black Hole / recovery-words sheets) — lifted
+  /// surfaceContainerHigh sheet, drag handle, filled rounded
+  /// field with no underline, primary pill. Replaces the old
+  /// plain AlertDialog for the group name and nicknames.
+  /// Returns the trimmed text, or null on dismiss.
+  Future<String?> _showEditTextSheet({
+    required String title,
+    required String subtitle,
+    required String label,
+    required IconData icon,
+    required String initial,
+    required String saveLabel,
+    required int maxLength,
+    bool allowEmpty = false,
+    String? emptyError,
+  }) {
+    return showModalBottomSheet<String?>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => _EditTextSheet(
+        title: title,
+        subtitle: subtitle,
+        label: label,
+        icon: icon,
+        initial: initial,
+        saveLabel: saveLabel,
+        maxLength: maxLength,
+        allowEmpty: allowEmpty,
+        emptyError: emptyError,
+      ),
+    );
   }
 
   Future<void> _leave() async {
@@ -473,41 +482,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     showInfoSnack(context, 'You left the group.');
   }
 
-  /// Change the group photo (v1.8.9): any member may do it. Pick
-  /// from the gallery or camera, resize to 512 px WebP (JPEG
-  /// fallback, same as the profile photo), upload — the new photo
-  /// shows in the chat list, the inbox header and here at once
-  /// (server photo version).
+  /// Change the group photo (v1.8.9): any member may do it.
+  /// v1.9.0: the source sheet is the big-tile sheet from the
+  /// profile photo flow, and the gallery is the SHARED photo
+  /// manager grid (MediaGalleryPanel, single-pick — newest
+  /// first, album switcher), not the plain system picker.
+  /// The camera still uses image_picker, and the upload path
+  /// below (resize to 512 px WebP, JPEG fallback, server
+  /// version bump) is unchanged — the new photo still shows
+  /// in the chat list, the inbox header and here at once.
   Future<void> _changePhoto() async {
-    final choice = await showModalBottomSheet<String>(
-      context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-      ),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo_library_rounded),
-              title: const Text('Choose from gallery'),
-              onTap: () => Navigator.pop(ctx, 'gallery'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.camera_alt_rounded),
-              title: const Text('Take a photo'),
-              onTap: () => Navigator.pop(ctx, 'camera'),
-            ),
-            if (_photoUrl != null)
-              ListTile(
-                leading: const Icon(Icons.delete_rounded),
-                title: const Text('Remove photo'),
-                onTap: () => Navigator.pop(ctx, 'remove'),
-              ),
-          ],
-        ),
-      ),
-    );
+    final choice = await _showPhotoSourceSheet();
     if (choice == null || !mounted) return;
     final token = AuthService.instance.token;
     if (token == null) return;
@@ -525,13 +510,25 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       }
       return;
     }
-    final picked = await ImagePicker().pickImage(
-      source: choice == 'camera' ? ImageSource.camera : ImageSource.gallery,
-      maxWidth: 1024,
-      maxHeight: 1024,
-    );
-    if (picked == null || !mounted) return;
-    final bytes = await picked.readAsBytes();
+    // Gallery: the shared inbox panel (single-pick, newest
+    // first). Camera: image_picker as before. Either way the
+    // bytes below go through the same convert + upload path.
+    Uint8List bytes;
+    if (choice == 'gallery') {
+      final entity = await _pickGroupPhotoFromGallery();
+      if (entity == null || !mounted) return;
+      final file = await entity.loadFile();
+      if (file == null || !mounted) return;
+      bytes = await file.readAsBytes();
+    } else {
+      final picked = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        maxWidth: 1024,
+        maxHeight: 1024,
+      );
+      if (picked == null || !mounted) return;
+      bytes = await picked.readAsBytes();
+    }
     final converted = await MediaConvert.convertAvatarForUpload(bytes);
     if (converted == null) {
       if (mounted) {
@@ -581,6 +578,198 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         showInfoSnack(context, 'Could not update the photo. Try again.');
       }
     }
+  }
+
+  /// Photo source sheet (v1.9.0): big tiles in the New chat
+  /// sheet's language — was plain ListTiles (Choose from
+  /// gallery / Take a photo). Same return contract as the old
+  /// sheet: 'gallery' | 'camera' | 'remove' (only when a
+  /// photo is set), null on dismiss.
+  Future<String?> _showPhotoSourceSheet() {
+    return showModalBottomSheet<String>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Theme.of(ctx).colorScheme.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                'Change group photo',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: Theme.of(ctx).colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Pick a new photo for this group.',
+                style: TextStyle(
+                  fontSize: 14,
+                  color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 16),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 40),
+                child: _photoSourceTile(
+                  ctx,
+                  icon: Icons.photo_rounded,
+                  title: 'Choose from gallery',
+                  subtitle: 'Latest photos first',
+                  onTap: () => Navigator.pop(ctx, 'gallery'),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 80),
+                child: _photoSourceTile(
+                  ctx,
+                  icon: Icons.camera_alt_rounded,
+                  title: 'Take a photo',
+                  subtitle: 'Use the camera',
+                  onTap: () => Navigator.pop(ctx, 'camera'),
+                ),
+              ),
+              if (_photoUrl != null) ...[
+                const SizedBox(height: 12),
+                SlideFadeIn(
+                  delay: const Duration(milliseconds: 120),
+                  child: _photoSourceTile(
+                    ctx,
+                    icon: Icons.delete_rounded,
+                    title: 'Remove photo',
+                    subtitle: 'Back to the group icon',
+                    danger: true,
+                    onTap: () => Navigator.pop(ctx, 'remove'),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// One big tile for the photo source sheet — the New chat
+  /// sheet tile (home_screen _newSheetTile), same as the
+  /// profile photo sheet (settings _avatarSheetTile): tinted
+  /// rounded icon tile, title + subtitle, chevron. % sizes
+  /// with the same caps. `danger` tints it red for Remove.
+  Widget _photoSourceTile(
+    BuildContext ctx, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+    bool danger = false,
+  }) {
+    final scheme = Theme.of(ctx).colorScheme;
+    final tileSize = math.min(Responsive.wPct(ctx, 0.13), 52.0);
+    return PressScale(
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: Responsive.wPct(ctx, 0.04),
+              vertical: Responsive.hPct(ctx, 0.018),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: tileSize,
+                  height: tileSize,
+                  decoration: BoxDecoration(
+                    color: danger
+                        ? scheme.errorContainer
+                        : scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: math.min(Responsive.wPct(ctx, 0.067), 26.0),
+                    color: danger
+                        ? scheme.onErrorContainer
+                        : scheme.onPrimaryContainer,
+                  ),
+                ),
+                SizedBox(width: Responsive.wPct(ctx, 0.035)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          fontSize: math.min(Responsive.wPct(ctx, 0.045), 17.0),
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: math.min(Responsive.wPct(ctx, 0.036), 14.0),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: math.min(Responsive.wPct(ctx, 0.06), 24.0),
+                  color: scheme.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Group-photo gallery (v1.9.0): the inbox gallery panel in
+  /// single-pick mode — the SAME picker as the profile photo
+  /// (settings _pickAvatarFromGallery) — a taller sheet (3/4
+  /// of the screen) with the Recents grid, newest first, and
+  /// an album switcher. Tapping a photo pops the sheet with
+  /// that asset; dismissing returns null and nothing changes.
+  Future<AssetEntity?> _pickGroupPhotoFromGallery() {
+    return showModalBottomSheet<AssetEntity?>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SizedBox(
+        height: MediaQuery.of(context).size.height * 0.75,
+        child: MediaGalleryPanel(
+          type: RequestType.image,
+          singleSelect: true,
+          onPickSingle: (entity) => Navigator.pop(ctx, entity),
+        ),
+      ),
+    );
   }
 
   /// Copy the invite link to the clipboard.
@@ -850,63 +1039,68 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Pinned messages (v1.6.23): a row with the
-                    // count — tap opens the modal listing this
-                    // group's pins; tapping one jumps the chat to it.
-                    ListTile(
-                      leading: const Icon(Icons.push_pin_rounded),
-                      title: const Text('Pinned messages'),
-                      subtitle: Text(
-                        pinnedCount == 0
-                            ? 'No pinned messages'
-                            : '$pinnedCount pinned',
+                    // v1.9.0: the actions above Media and Files
+                    // live in ONE bordered card — the same Card
+                    // as the Members card below — so the page
+                    // reads as neat sections instead of bare
+                    // rows. (The separate Invite link row is
+                    // gone: the AppBar QR icon + its modal
+                    // already show the link with Copy/Share.)
+                    Card(
+                      margin: EdgeInsets.zero,
+                      child: Column(
+                        children: [
+                          // Pinned messages (v1.6.23): a row with
+                          // the count — tap opens the modal
+                          // listing this group's pins; tapping
+                          // one jumps the chat to it.
+                          ListTile(
+                            leading: const Icon(Icons.push_pin_rounded),
+                            title: const Text('Pinned messages'),
+                            subtitle: Text(
+                              pinnedCount == 0
+                                  ? 'No pinned messages'
+                                  : '$pinnedCount pinned',
+                            ),
+                            trailing: const Icon(Icons.chevron_right_rounded),
+                            onTap: _showPinned,
+                          ),
+                          SwitchListTile(
+                            title: const Text('Mute notifications'),
+                            value: _meta?.muted ?? false,
+                            onChanged: (v) async {
+                              await _meta!.setMuted(v);
+                              if (mounted) setState(() {});
+                            },
+                          ),
+                          // Every member may change the name, add
+                          // members and change the photo (v1.8.9)
+                          // — no admin gate on any of these.
+                          ListTile(
+                            leading: const Icon(Icons.edit_rounded),
+                            title: const Text('Change group name'),
+                            onTap: _rename,
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.person_add_rounded),
+                            title: const Text('Add member'),
+                            onTap: _addMembers,
+                          ),
+                          ListTile(
+                            leading: const Icon(Icons.photo_camera_rounded),
+                            title: const Text('Change group photo'),
+                            onTap: _changePhoto,
+                          ),
+                        ],
                       ),
-                      trailing: const Icon(Icons.chevron_right_rounded),
-                      onTap: _showPinned,
                     ),
-                    SwitchListTile(
-                      title: const Text('Mute notifications'),
-                      value: _meta?.muted ?? false,
-                      onChanged: (v) async {
-                        await _meta!.setMuted(v);
-                        if (mounted) setState(() {});
-                      },
-                    ),
-                    // Every member may change the name, add
-                    // members, change the photo and copy the invite
-                    // link (v1.8.9) — no admin gate on any of these.
-                    ListTile(
-                      leading: const Icon(Icons.edit_rounded),
-                      title: const Text('Change group name'),
-                      onTap: _rename,
-                    ),
-                    ListTile(
-                      leading: const Icon(Icons.person_add_rounded),
-                      title: const Text('Add member'),
-                      onTap: _addMembers,
-                    ),
-                    ListTile(
-                      leading: const Icon(Icons.photo_camera_rounded),
-                      title: const Text('Change group photo'),
-                      onTap: _changePhoto,
-                    ),
-                    ListTile(
-                      leading: const Icon(Icons.link_rounded),
-                      title: const Text('Invite link'),
-                      subtitle: Text(
-                        _inviteLink ?? 'Loading…',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: const Icon(Icons.copy_rounded),
-                      onTap: _copyInviteLink,
-                    ),
-                    const Divider(),
+                    const SizedBox(height: 12),
                     // Media and Files (v1.6.23): Photos | Videos |
                     // Documents | Links for this group, grouped by
                     // date — behind this card's modal now, instead
                     // of the old inline grid.
                     Card(
+                      margin: EdgeInsets.zero,
                       child: ListTile(
                         leading: const Icon(Icons.perm_media_rounded),
                         title: const Text('Media and Files'),
@@ -917,7 +1111,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                         onTap: _showMediaFiles,
                       ),
                     ),
-                    const Divider(),
+                    const SizedBox(height: 12),
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       child: Text(
@@ -1060,6 +1254,165 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       ),
     );
   }
+}
+
+/// One text field on the modern sheet (v1.9.0): drag handle,
+/// title + subtitle, filled rounded field, error line, and a
+/// full-width primary pill. The counter is hidden
+/// (counterText: '') — the old dialog's "5/32" is gone.
+class _EditTextSheet extends StatefulWidget {
+  const _EditTextSheet({
+    required this.title,
+    required this.subtitle,
+    required this.label,
+    required this.icon,
+    required this.initial,
+    required this.saveLabel,
+    required this.maxLength,
+    required this.allowEmpty,
+    required this.emptyError,
+  });
+  final String title;
+  final String subtitle;
+  final String label;
+  final IconData icon;
+  final String initial;
+  final String saveLabel;
+  final int maxLength;
+  final bool allowEmpty;
+  final String? emptyError;
+
+  @override
+  State<_EditTextSheet> createState() => _EditTextSheetState();
+}
+
+class _EditTextSheetState extends State<_EditTextSheet> {
+  late final TextEditingController _ctrl = TextEditingController(
+    text: widget.initial,
+  );
+  String? _error;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final text = _ctrl.text.trim();
+    if (text.isEmpty && !widget.allowEmpty) {
+      setState(() => _error = widget.emptyError ?? 'Enter a name.');
+      return;
+    }
+    Navigator.pop(context, text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          Responsive.wPct(context, 0.05),
+          Responsive.hPct(context, 0.012),
+          Responsive.wPct(context, 0.05),
+          MediaQuery.of(context).viewInsets.bottom +
+              Responsive.hPct(context, 0.025),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: math.min(Responsive.wPct(context, 0.11), 40.0),
+                height: math.max(Responsive.hPct(context, 0.006), 4.0),
+                decoration: BoxDecoration(
+                  color: scheme.outlineVariant,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.018)),
+            Text(
+              widget.title,
+              style: TextStyle(
+                fontSize: math.min(Responsive.wPct(context, 0.05), 20.0),
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+              ),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.006)),
+            Text(
+              widget.subtitle,
+              style: TextStyle(
+                fontSize: math.min(Responsive.wPct(context, 0.036), 14.0),
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.02)),
+            TextField(
+              controller: _ctrl,
+              autofocus: true,
+              maxLength: widget.maxLength,
+              decoration: _editFieldDecoration(
+                label: widget.label,
+                icon: widget.icon,
+              ),
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _submit(),
+            ),
+            if (_error != null) ...[
+              SizedBox(height: Responsive.hPct(context, 0.012)),
+              Row(
+                children: [
+                  Icon(
+                    Icons.error_outline_rounded,
+                    size: 16,
+                    color: scheme.error,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _error!,
+                      style: TextStyle(fontSize: 13, color: scheme.error),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            SizedBox(height: Responsive.hPct(context, 0.02)),
+            BuraqPillButton(
+              label: widget.saveLabel,
+              onPressed: _submit,
+              variant: BuraqPillVariant.primary,
+              fullWidth: true,
+              large: true,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Filled input decoration — the app's modern input language
+/// (same as the Black Hole / recovery-words sheets): a filled
+/// rounded box with no underline, so the field lifts off the
+/// sheet background.
+InputDecoration _editFieldDecoration({required String label, IconData? icon}) {
+  return InputDecoration(
+    labelText: label,
+    prefixIcon: icon == null ? null : Icon(icon),
+    filled: true,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+    border: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(16),
+      borderSide: BorderSide.none,
+    ),
+    counterText: '',
+  );
 }
 
 /// One round action icon (v1.4.16 header): Message / Audio call /

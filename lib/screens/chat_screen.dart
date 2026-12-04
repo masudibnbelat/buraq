@@ -1137,6 +1137,34 @@ class _ChatScreenState extends State<ChatScreen>
     _liveConnected = live.isConnected;
     _incomingSub = live.incoming.listen((msg) {
       if (!mounted) return;
+      // Group event (v1.9.0): a member changed this group — the
+      // server fans the event out to every member, actor included.
+      // Render it as a system row, like the accept / decline
+      // rows. Dedup by envelope id: Home's listener upserts the
+      // same row into the store, and a reconnect can re-deliver
+      // a stored envelope.
+      if (_isGroup &&
+          msg.kind == 'group-event' &&
+          msg.groupId == widget.chat.groupId &&
+          msg.text.isNotEmpty) {
+        if (msg.id.isNotEmpty && _messages.any((m) => m.id == msg.id)) {
+          return;
+        }
+        final row = ChatMessage(
+          id: msg.id.isEmpty
+              ? 'event-${msg.groupId}-${msg.text.hashCode}'
+              : msg.id,
+          chatId: widget.chat.id,
+          text: msg.text,
+          isMine: false,
+          time: msg.time,
+          kind: MessageKind.system,
+        );
+        setState(() => _messages.add(row));
+        _persist();
+        _scrollToBottom();
+        return;
+      }
       // Groups: only kind 'group' for THIS group id belongs here.
       if (_isGroup) {
         if (msg.kind != 'group' || msg.groupId != widget.chat.groupId) {

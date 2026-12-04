@@ -1548,6 +1548,43 @@ class _ChatListPageState extends State<ChatListPage>
 
   void _onIncoming(LiveMessage msg) {
     final me = AuthService.instance.username;
+    // Group event (v1.9.0): a member changed the group — the
+    // server fans the event out to EVERY member, actor included,
+    // so the actor's own phone gets its row too. That is why
+    // this runs BEFORE the self-drop below (an event from me is
+    // still addressed to the group, not a peer message), and
+    // before NOTIFY (an event never buzzes or plays a tone).
+    // The row lands in the group's history + list preview,
+    // like the accept / decline rows for 1-1 chats.
+    if (msg.kind == 'group-event' &&
+        msg.groupId != null &&
+        msg.text.isNotEmpty) {
+      final groupId = msg.groupId!;
+      final groupChatId = 'group-$groupId';
+      final row = ChatMessage(
+        id: msg.id.isEmpty ? 'event-$groupId-${msg.text.hashCode}' : msg.id,
+        chatId: groupChatId,
+        text: msg.text,
+        isMine: false,
+        time: msg.time,
+        kind: MessageKind.system,
+      );
+      unawaited(() async {
+        await ChatStore.instance.upsert(groupChatId, row);
+        unawaited(_reloadFromStore());
+      }());
+      // Preview + unread, only while the group is still in the
+      // list — a removed member's phone drops the group, and
+      // their remove-event row must not bring it back.
+      if (_chats.any((c) => c.groupId == groupId)) {
+        _upsertGroup(
+          groupId,
+          msg.text,
+          unread: ChatService.currentOpenChatId == groupChatId ? 0 : 1,
+        );
+      }
+      return;
+    }
     if (msg.fromUsername.isEmpty || msg.fromUsername == me) return;
     final store = FriendRequestStore.instance;
     // Which chat this message belongs to — the same id ChatScreen
@@ -1985,31 +2022,42 @@ class _ChatListPageState extends State<ChatListPage>
     }
   }
 
-  /// Eye double-tap window (v1.8.0): Flutter's built-in
+  /// Eye triple-tap window (v1.9.0): Flutter's built-in
   /// double-tap only waits ~300 ms between taps, and a normal
-  /// "tap… tap" is slower than that — so the first tap kept
-  /// opening the share menu instead. These count taps by hand
-  /// with a 600 ms window.
+  /// "tap… tap" is slower than that — so taps are counted by
+  /// hand. The window is 350 ms between taps: a deliberate
+  /// triple-tap lands comfortably inside it, while the
+  /// single-tap share menu now appears after only ~0.35 s
+  /// (v1.8.0's 600 ms wait is what made the menu feel late —
+  /// and the late menu is what made him tap extra times and
+  /// open the vault by accident). Three taps inside the
+  /// window open Black Hole; one or two taps never do.
   DateTime? _eyeLastTap;
+  int _eyeTapCount = 0;
   Timer? _eyeSingleTapTimer;
 
-  /// Eye tap (v1.8.0): a second tap inside 600 ms opens Black
-  /// Hole at once; otherwise the single tap opens the share menu
-  /// when the window closes. The menu then opens ~0.6 s after a
-  /// single tap — the price of a double-tap a hand can actually
-  /// land.
+  /// Eye tap (v1.9.0): the third tap inside 350 ms opens Black
+  /// Hole at once; otherwise the tap count opens the share menu
+  /// when the window closes. A slow tap (gap over 350 ms)
+  /// restarts the count, so slow taps can never open the vault.
   void _onEyeTap(BuildContext btnCtx) {
     final now = DateTime.now();
     if (_eyeLastTap != null &&
-        now.difference(_eyeLastTap!).inMilliseconds < 600) {
-      _eyeSingleTapTimer?.cancel();
+        now.difference(_eyeLastTap!).inMilliseconds < 350) {
+      _eyeTapCount++;
+    } else {
+      _eyeTapCount = 1;
+    }
+    _eyeLastTap = now;
+    _eyeSingleTapTimer?.cancel();
+    if (_eyeTapCount >= 3) {
+      _eyeTapCount = 0;
       _eyeLastTap = null;
       _openBlackHole();
       return;
     }
-    _eyeLastTap = now;
-    _eyeSingleTapTimer?.cancel();
-    _eyeSingleTapTimer = Timer(const Duration(milliseconds: 600), () {
+    _eyeSingleTapTimer = Timer(const Duration(milliseconds: 350), () {
+      _eyeTapCount = 0;
       _eyeLastTap = null;
       if (mounted) _showShareMenu(btnCtx);
     });
@@ -3011,11 +3059,12 @@ class _ChatListPageState extends State<ChatListPage>
                         // tall), and it is a plain icon — a
                         // PopupMenuButton would swallow the
                         // double-tap. Single tap = share menu,
-                        // double-tap = Black Hole (PIN gate).
-                        // v1.8.0: the double-tap is counted by hand
-                        // (_onEyeTap, 600 ms window) — Flutter's
+                        // triple-tap = Black Hole (PIN gate).
+                        // v1.9.0: the taps are counted by hand
+                        // (_onEyeTap, 350 ms window) — Flutter's
                         // built-in window (~300 ms) was too tight
-                        // for a real tap… tap.
+                        // for a real tap… tap, and v1.8.0's 600 ms
+                        // wait made the menu feel late.
                         Builder(
                           builder: (btnCtx) => Tooltip(
                             message: 'Share',

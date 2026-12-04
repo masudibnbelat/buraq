@@ -602,16 +602,52 @@ class _ShareScreenState extends State<ShareScreen> {
             ],
             // v1.7.8/1.7.9 — VIEWER mute (both shares carry audio
             // now): mutes what they HEAR, the host keeps sharing.
+            // v1.9.1 — two-way viewer: Camera on/off + Mic on/off
+            // publish the viewer's own camera/mic back to the
+            // host (off by default; first tap captures). The Mute
+            // pill is unchanged — it only controls hearing.
             if (_isViewer && _live) ...[
               const SizedBox(height: 12),
-              ValueListenableBuilder<bool>(
-                valueListenable: _service.micMuted,
-                builder: (context, muted, _) {
-                  return Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Center(
-                        child: BuraqPillButton(
+              Center(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _service.joinCameraEnabled,
+                      builder: (context, camOn, _) {
+                        return BuraqPillButton(
+                          icon: camOn
+                              ? Icons.videocam_rounded
+                              : Icons.videocam_off_rounded,
+                          label: camOn ? 'Camera on' : 'Camera off',
+                          onPressed: () => _service.toggleJoinCamera(),
+                          variant: camOn
+                              ? BuraqPillVariant.success
+                              : BuraqPillVariant.neutral,
+                        );
+                      },
+                    ),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _service.joinMicEnabled,
+                      builder: (context, micOn, _) {
+                        return BuraqPillButton(
+                          icon: micOn
+                              ? Icons.mic_rounded
+                              : Icons.mic_off_rounded,
+                          label: micOn ? 'Mic on' : 'Mic off',
+                          onPressed: () => _service.toggleJoinMic(),
+                          variant: micOn
+                              ? BuraqPillVariant.success
+                              : BuraqPillVariant.neutral,
+                        );
+                      },
+                    ),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _service.micMuted,
+                      builder: (context, muted, _) {
+                        return BuraqPillButton(
                           icon: muted
                               ? Icons.mic_off_rounded
                               : Icons.mic_rounded,
@@ -620,18 +656,23 @@ class _ShareScreenState extends State<ShareScreen> {
                           variant: muted
                               ? BuraqPillVariant.danger
                               : BuraqPillVariant.neutral,
-                        ),
-                      ),
-                      if (muted)
-                        const Padding(
-                          padding: EdgeInsets.only(top: 6),
-                          child: Text(
-                            'Muted — tap Unmute to listen again.',
-                            style: TextStyle(fontSize: 12),
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                    ],
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              ValueListenableBuilder<bool>(
+                valueListenable: _service.micMuted,
+                builder: (context, muted, _) {
+                  if (!muted) return const SizedBox.shrink();
+                  return const Padding(
+                    padding: EdgeInsets.only(top: 6),
+                    child: Text(
+                      'Muted — tap Unmute to listen again.',
+                      style: TextStyle(fontSize: 12),
+                      textAlign: TextAlign.center,
+                    ),
                   );
                 },
               ),
@@ -791,6 +832,77 @@ class _ShareScreenState extends State<ShareScreen> {
     );
   }
 
+  /// v1.9.1 — two-way viewer: small picture-in-picture for the
+  /// other side's camera (host: the watching viewer's video;
+  /// viewer: my own camera). The renderer rebuilds itself when
+  /// its stream attaches (RTCVideoRenderer is a ValueNotifier),
+  /// so a track arriving after the PiP appears still shows.
+  /// [mirror] is true for my own camera (selfie), false for the
+  /// other side (like a call). [showMic] adds the viewer's mic
+  /// dot on the host PiP.
+  Widget _pip(
+    RTCVideoRenderer renderer, {
+    bool mirror = false,
+    bool showMic = false,
+  }) {
+    return Container(
+      width: Responsive.wPct(context, 0.28),
+      height: Responsive.hPct(context, 0.16),
+      decoration: BoxDecoration(
+        color: Colors.black,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.white24),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ValueListenableBuilder<RTCVideoValue>(
+            valueListenable: renderer,
+            builder: (context, _, _) {
+              if (renderer.srcObject == null) {
+                return const Center(
+                  child: Icon(
+                    Icons.videocam_rounded,
+                    size: 28,
+                    color: Colors.white54,
+                  ),
+                );
+              }
+              return RTCVideoView(
+                renderer,
+                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                mirror: mirror,
+              );
+            },
+          ),
+          if (showMic)
+            Positioned(
+              right: 6,
+              bottom: 6,
+              child: ValueListenableBuilder<bool>(
+                valueListenable: _service.viewerMicOn,
+                builder: (context, micOn, _) {
+                  return Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: const BoxDecoration(
+                      color: Colors.black54,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      micOn ? Icons.mic_rounded : Icons.mic_off_rounded,
+                      size: 14,
+                      color: Colors.white,
+                    ),
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _previewBox(ColorScheme scheme, bool isScreen) {
     // Only build a video view once its renderer is initialised —
     // an uninitialised renderer in RTCVideoView closed the app.
@@ -903,6 +1015,33 @@ class _ShareScreenState extends State<ShareScreen> {
                     color: Colors.white,
                   ),
                   tooltip: 'Fullscreen',
+                ),
+              ),
+            // v1.9.1 — two-way viewer PiP, bottom-right: the host
+            // sees the watching viewer's camera, the viewer sees
+            // their own camera there.
+            if (_live && !_isViewer)
+              Positioned(
+                right: 12,
+                bottom: 12,
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _service.viewerVideoOn,
+                  builder: (context, videoOn, _) {
+                    if (!videoOn) return const SizedBox.shrink();
+                    return _pip(_service.viewerRenderer, showMic: true);
+                  },
+                ),
+              ),
+            if (_live && _isViewer)
+              Positioned(
+                right: 12,
+                bottom: 12,
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _service.joinCameraEnabled,
+                  builder: (context, camOn, _) {
+                    if (!camOn) return const SizedBox.shrink();
+                    return _pip(_service.guestRenderer, mirror: true);
+                  },
                 ),
               ),
           ],

@@ -113,6 +113,22 @@ class ShareException implements Exception {
 ///     once, even if someone saved it.
 ///
 /// One share at a time. Singleton, like CallService.
+///
+/// v1.9.1 — MIC BUG root cause (found by reading, not guessing):
+/// the host WAS sending audio (the "Mic on" pill only flips
+/// after a track exists and is enabled), but BOTH viewers
+/// started with audio disabled: the app viewer joins with
+/// micMuted=true and onTrack disabled the arriving remote track,
+/// and the web viewer's <audio> autoplay was blocked with no
+/// visible way to unblock it. Fixed: the viewer joins hearing
+/// (micMuted=false on join) and the web page shows a "Tap to
+/// listen" button when play() is rejected.
+/// v1.9.1 — TWO-WAY viewer: the watcher can publish their own
+/// camera/mic back (Camera/Mic pills on the Join tab, off by
+/// default; lazy capture + viewer re-offer, answered by the
+/// host). The host sees the viewer's video in a PiP and hears
+/// their mic. The web viewer gets the same controls in the
+/// browser page.
 class ShareService {
   ShareService._();
   static final ShareService instance = ShareService._();
@@ -175,6 +191,23 @@ class ShareService {
   /// [_armCaptureWatchdog]).
   final ValueNotifier<bool> cameraEnabled = ValueNotifier(true);
 
+  /// v1.9.1 — the VIEWER's own published camera/mic (two-way):
+  /// off by default, like the host mic — the viewer turns them
+  /// on when they want to be seen/heard. Toggled by
+  /// [toggleJoinCamera] / [toggleJoinMic]; cleared in [_cleanup]
+  /// / [reset]. The host learns the state from the
+  /// `share-viewer-media` signal ([viewerVideoOn]/[viewerMicOn]).
+  final ValueNotifier<bool> joinCameraEnabled = ValueNotifier(false);
+  final ValueNotifier<bool> joinMicEnabled = ValueNotifier(false);
+
+  /// v1.9.1 — HOST side: what the watching viewer is publishing
+  /// right now (from their `share-viewer-media` signal). The host
+  /// screen shows the viewer PiP while [viewerVideoOn] is true
+  /// and a mic dot while [viewerMicOn] is true. Cleared when the
+  /// viewer leaves ([_resetViewerConnection]) and in [_cleanup].
+  final ValueNotifier<bool> viewerVideoOn = ValueNotifier(false);
+  final ValueNotifier<bool> viewerMicOn = ValueNotifier(false);
+
   /// The remote audio track (viewer side, camera shares) — kept
   /// so [toggleMicMute] can disable what the viewer hears. The
   /// native WebRTC layer plays remote audio automatically, so
@@ -198,6 +231,13 @@ class ShareService {
   final RTCVideoRenderer localRenderer = RTCVideoRenderer();
   final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
 
+  /// v1.9.1 — two-way viewer: the HOST shows the watching
+  /// viewer's camera here (small PiP), the VIEWER shows their
+  /// own camera here (small self preview). Both initialised in
+  /// [_ensureRenderers] like the other two.
+  final RTCVideoRenderer viewerRenderer = RTCVideoRenderer();
+  final RTCVideoRenderer guestRenderer = RTCVideoRenderer();
+
   ShareSession? session;
   ShareKind? kind;
   String peerUsername = '';
@@ -208,6 +248,13 @@ class ShareService {
 
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
+
+  /// v1.9.1 — the VIEWER's own published camera/mic streams
+  /// (two-way). Captured lazily on the first Camera/Mic toggle
+  /// ([_captureGuestTrack]) — a watch-only viewer is never asked
+  /// for camera/mic permission. Stopped in [_cleanup].
+  MediaStream? _guestVideoStream;
+  MediaStream? _guestAudioStream;
   StreamSubscription<Map<String, dynamic>>? _signalSub;
   Timer? _elapsedTimer;
   bool _renderersReady = false;
@@ -582,6 +629,18 @@ class ShareService {
     ensureListening();
     _roleIsHost = false;
     lastError = '';
+    // v1.9.1 — FIX (mic bug): the viewer joins HEARING the host.
+    // micMuted defaults to true (host mic off) and nothing ever
+    // reset it on join, so onTrack disabled the arriving remote
+    // audio track (audio.enabled = !micMuted) and the viewer heard
+    // nothing out of the box — the "Mic on" pill on the host side
+    // was honest, but no viewer ever heard it. The viewer can
+    // still tap Mute to silence the host.
+    micMuted.value = false;
+    joinCameraEnabled.value = false;
+    joinMicEnabled.value = false;
+    viewerVideoOn.value = false;
+    viewerMicOn.value = false;
     state.value = ShareState.starting;
     try {
       final data = await _postJson('/share/join', {
@@ -705,6 +764,11 @@ class ShareService {
       micMuted.value = true;
       cameraEnabled.value = true;
       viewerUsername.value = '';
+      // v1.9.1 — two-way viewer state (see [_cleanup]).
+      joinCameraEnabled.value = false;
+      joinMicEnabled.value = false;
+      viewerVideoOn.value = false;
+      viewerMicOn.value = false;
     }
   }
 
@@ -839,6 +903,169 @@ class ShareService {
     } catch (_) {}
   }
 
+  /// v1.9.1 — two-way viewer: the VIEWER re-offers after adding
+  /// their camera/mic track mid-share (see [_captureGuestTrack]).
+  /// The host answers it ([_handleReoffer]) — the same
+  /// offer/answer exchange as the first offer, just initiated
+  /// from the other side. Never throws; a failed renegotiation
+  /// just leaves the viewer watch-only.
+  Future<void> _renegotiateAsViewer() async {
+    final pc = _pc;
+    if (pc == null || _roleIsHost || state.value != ShareState.live) {
+      return;
+    }
+    try {
+      final offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      _sendSignal({
+        'kind': 'share-offer',
+        'room_id': session?.roomId ?? '',
+        'sdp': offer.toMap(),
+        'from': _myUsername,
+      });
+    } catch (_) {}
+  }
+
+  /// v1.9.1 — two-way viewer: answer a viewer's re-offer (host
+  /// only). Unlike [_handleOffer] (the first offer, where a
+  /// failure ends the join) a failure here is swallowed — the
+  /// viewer simply stays watch-only and can toggle again.
+  Future<void> _handleReoffer(Map<String, dynamic> sdp) async {
+    if (_pc == null || !_roleIsHost) return;
+    try {
+      await _pc!.setRemoteDescription(
+        RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
+      );
+      _remoteDescriptionSet = true;
+      await _flushPendingIce();
+      final answer = await _pc!.createAnswer();
+      await _pc!.setLocalDescription(answer);
+      _sendSignal({
+        'kind': 'share-answer',
+        'room_id': session?.roomId ?? '',
+        'sdp': answer.toMap(),
+        'from': _myUsername,
+      });
+    } catch (_) {}
+  }
+
+  /// v1.9.1 — the viewer's own published camera/mic (two-way).
+  /// Captured lazily on the first toggle — a watch-only viewer is
+  /// never asked for camera/mic permission. The track starts
+  /// ENABLED (the user just tapped it on); later toggles only
+  /// flip [MediaStreamTrack.enabled], no renegotiation. Returns
+  /// false when the capture failed (denied / no camera) — the
+  /// viewer stays watch-only and the toggle stays off.
+  Future<bool> _captureGuestTrack({required bool video}) async {
+    if (_roleIsHost || state.value != ShareState.live || _pc == null) {
+      return false;
+    }
+    MediaStream? captured;
+    try {
+      captured = await navigator.mediaDevices.getUserMedia(
+        video
+            ? {
+                'audio': false,
+                'video': {
+                  'facingMode': 'user',
+                  'width': {'ideal': 1280},
+                  'height': {'ideal': 720},
+                  'frameRate': {'ideal': 24},
+                },
+              }
+            : {'audio': true, 'video': false},
+      );
+    } catch (_) {
+      return false;
+    }
+    final track = video
+        ? captured.getVideoTracks().firstOrNull
+        : captured.getAudioTracks().firstOrNull;
+    if (track == null) {
+      try {
+        await captured.dispose();
+      } catch (_) {}
+      return false;
+    }
+    if (video) {
+      _guestVideoStream = captured;
+      guestRenderer.srcObject = captured;
+    } else {
+      _guestAudioStream = captured;
+    }
+    track.onEnded = () {
+      // OS killed the guest track — mark it off, the share goes on.
+      if (!_roleIsHost && state.value == ShareState.live) {
+        if (video) {
+          joinCameraEnabled.value = false;
+        } else {
+          joinMicEnabled.value = false;
+        }
+        _sendViewerMediaState();
+      }
+    };
+    try {
+      await _pc!.addTrack(track, captured);
+    } catch (_) {
+      try {
+        await track.stop();
+      } catch (_) {}
+      return false;
+    }
+    // The track is new to the host — re-offer so it reaches them.
+    await _renegotiateAsViewer();
+    return true;
+  }
+
+  /// v1.9.1 — viewer Camera on/off (two-way). First "on"
+  /// captures the camera (permission prompt then, not at join);
+  /// later toggles just enable/disable the track. Tells the host
+  /// the new state so the viewer PiP shows/hides.
+  Future<void> toggleJoinCamera() async {
+    if (_roleIsHost || state.value != ShareState.live) return;
+    final turningOn = !joinCameraEnabled.value;
+    if (turningOn && _guestVideoStream?.getVideoTracks().firstOrNull == null) {
+      final ok = await _captureGuestTrack(video: true);
+      if (!ok) return;
+    }
+    for (final t in _guestVideoStream?.getVideoTracks() ?? const []) {
+      t.enabled = turningOn;
+    }
+    joinCameraEnabled.value = turningOn;
+    _sendViewerMediaState();
+  }
+
+  /// v1.9.1 — viewer Mic on/off (two-way). Same shape as
+  /// [toggleJoinCamera]: first "on" captures the mic, later
+  /// toggles just enable/disable it. Tells the host the state.
+  Future<void> toggleJoinMic() async {
+    if (_roleIsHost || state.value != ShareState.live) return;
+    final turningOn = !joinMicEnabled.value;
+    if (turningOn && _guestAudioStream?.getAudioTracks().firstOrNull == null) {
+      final ok = await _captureGuestTrack(video: false);
+      if (!ok) return;
+    }
+    for (final t in _guestAudioStream?.getAudioTracks() ?? const []) {
+      t.enabled = turningOn;
+    }
+    joinMicEnabled.value = turningOn;
+    _sendViewerMediaState();
+  }
+
+  /// v1.9.1 — tell the host what the viewer is publishing right
+  /// now (two-way). Best-effort: a lost frame just means the
+  /// host's PiP lags one toggle behind.
+  void _sendViewerMediaState() {
+    if (_roleIsHost) return;
+    _sendSignal({
+      'kind': 'share-viewer-media',
+      'room_id': session?.roomId ?? '',
+      'camera': joinCameraEnabled.value,
+      'mic': joinMicEnabled.value,
+      'from': _myUsername,
+    });
+  }
+
   Future<void> switchCamera() async {
     // Screen has no camera track — nothing to switch.
     if (kind != ShareKind.camera) return;
@@ -859,6 +1086,11 @@ class ShareService {
     if (!_renderersReady) {
       await localRenderer.initialize();
       await remoteRenderer.initialize();
+      // v1.9.1 — two-way viewer renderers (host PiP + viewer self
+      // preview), initialised with the other two so a viewer
+      // track can never land on an uninitialised renderer.
+      await viewerRenderer.initialize();
+      await guestRenderer.initialize();
       _renderersReady = true;
     }
   }
@@ -1136,10 +1368,29 @@ class ShareService {
       // they hear (the native WebRTC layer plays it
       // automatically). A mute tapped before the track arrived
       // is honoured.
+      // v1.9.1: the same handler now serves BOTH directions —
+      // viewer role: the HOST's media (as before); host role:
+      // the WATCHING viewer's media coming back (two-way). The
+      // host's own mic state must never mute the viewer: the
+      // viewer's audio is enabled on arrival (it is silent
+      // anyway while their mic is off).
       if (event.streams.isNotEmpty && state.value == ShareState.live) {
+        final stream = event.streams[0];
+        if (_roleIsHost) {
+          if (stream.getVideoTracks().isNotEmpty) {
+            viewerRenderer.srcObject = stream;
+          }
+          final audio = stream.getAudioTracks().firstOrNull;
+          if (audio != null) {
+            // Enabled on arrival — the host hears the viewer
+            // whenever the viewer has their mic on. (No field
+            // keeps it: nothing on the host ever toggles it.)
+            audio.enabled = true;
+          }
+          return;
+        }
         _remoteTrackSeen = true;
         _remoteTrackTimer?.cancel();
-        final stream = event.streams[0];
         if (stream.getVideoTracks().isNotEmpty) {
           remoteRenderer.srcObject = stream;
         }
@@ -1285,9 +1536,19 @@ class ShareService {
         viewerUsername.value = from;
         await _offerToViewer();
       case 'share-offer':
-        if (_roleIsHost || roomId != session?.roomId) return;
+        if (roomId != session?.roomId) return;
         final sdp = payload['sdp'] as Map<String, dynamic>?;
         if (sdp == null) return;
+        if (_roleIsHost) {
+          // v1.9.1 — two-way: a connected viewer added their
+          // camera/mic mid-share and re-offered. Answer it — a
+          // failed re-offer never ends the share (see
+          // [_handleReoffer]). No PC yet means no viewer is
+          // connected, so a stale offer is just dropped.
+          if (_pc == null) return;
+          await _handleReoffer(sdp);
+          return;
+        }
         // No PeerConnection yet (offer beat the join setup): STORE
         // it instead of dropping it — the viewer would otherwise
         // sit on a black screen with no retry (v1.4.12).
@@ -1297,7 +1558,10 @@ class ShareService {
         }
         await _handleOffer(sdp);
       case 'share-answer':
-        if (!_roleIsHost || roomId != session?.roomId) return;
+        // v1.9.1 — BOTH roles now: the host's answer to a viewer
+        // re-offer lands here too (two-way), exactly like the
+        // viewer's answer to the host's offer.
+        if (roomId != session?.roomId) return;
         final sdp = payload['sdp'] as Map<String, dynamic>?;
         if (sdp == null || _pc == null) return;
         try {
@@ -1353,6 +1617,14 @@ class ShareService {
         state.value = ShareState.ended;
         session = null;
         incomingInvite.value = null;
+      case 'share-viewer-media':
+        // v1.9.1 — two-way: the watching viewer turned their
+        // camera/mic on or off. Host only — drives the viewer PiP
+        // + mic dot on the host screen. The audio itself needs no
+        // signal: a disabled track is silent on arrival.
+        if (!_roleIsHost || roomId != session?.roomId) return;
+        viewerVideoOn.value = payload['camera'] == true;
+        viewerMicOn.value = payload['mic'] == true;
     }
   }
 
@@ -1407,6 +1679,11 @@ class ShareService {
     _remoteTrackTimer?.cancel();
     peerUsername = '';
     viewerUsername.value = '';
+    // v1.9.1 — two-way: the viewer is gone, so their PiP + mic
+    // dot go away with the connection.
+    viewerRenderer.srcObject = null;
+    viewerVideoOn.value = false;
+    viewerMicOn.value = false;
   }
 
   Future<void> _revokeSession() async {
@@ -1457,6 +1734,30 @@ class ShareService {
       await _stopMicLevel().timeout(const Duration(seconds: 2));
     } catch (_) {}
     _remoteAudioTrack = null;
+    // v1.9.1 — two-way: stop the viewer's published tracks and
+    // clear both PiP renderers + all viewer state.
+    for (final track in <MediaStreamTrack>[
+      ...?_guestVideoStream?.getTracks(),
+      ...?_guestAudioStream?.getTracks(),
+    ]) {
+      try {
+        await track.stop();
+      } catch (_) {}
+    }
+    try {
+      await _guestVideoStream?.dispose();
+    } catch (_) {}
+    try {
+      await _guestAudioStream?.dispose();
+    } catch (_) {}
+    _guestVideoStream = null;
+    _guestAudioStream = null;
+    viewerRenderer.srcObject = null;
+    guestRenderer.srcObject = null;
+    joinCameraEnabled.value = false;
+    joinMicEnabled.value = false;
+    viewerVideoOn.value = false;
+    viewerMicOn.value = false;
     micMuted.value = true;
     cameraEnabled.value = true;
     viewerUsername.value = '';
