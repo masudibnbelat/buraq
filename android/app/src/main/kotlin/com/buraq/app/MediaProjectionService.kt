@@ -12,15 +12,16 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 
-/// Foreground service that keeps a Screen/Camera Share alive while
-/// the capture runs.
+/// Foreground service that keeps a Screen/Camera/Microphone Share
+/// alive while the capture runs.
 ///
 /// WHY THIS EXISTS: on Android 14+ a MediaProjection capture must
 /// run from a foreground service of type mediaProjection (and on
 /// Android 12/13 the capture is killed as soon as the app leaves
 /// the foreground without one). Camera share needs the camera
 /// service type or Android stops the camera when the app is
-/// backgrounded. flutter_webrtc's capture itself had no service
+/// backgrounded; microphone share (v1.7.6) needs the microphone
+/// type or Android stops the mic. flutter_webrtc's capture itself had no service
 /// behind it — on the realme 7 Pro the app was simply closed the
 /// moment sharing started.
 ///
@@ -64,18 +65,37 @@ class MediaProjectionService : Service() {
             return START_NOT_STICKY
         }
         val kind = intent?.getStringExtra(EXTRA_SHARE_KIND) ?: "screen"
-        val isCamera = kind == "camera"
-        val notification = buildNotification(isCamera)
+        val notification = buildNotification(kind)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val type = if (isCamera) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                    } else {
-                        0
+                // v1.7.6: microphone is a third kind — it needs
+                // FOREGROUND_SERVICE_TYPE_MICROPHONE (API 30+),
+                // NOT mediaProjection: starting a mediaProjection
+                // service with no projection token is refused on
+                // Android 14, so the old fall-through (anything
+                // not "camera" = mediaProjection) would have left
+                // a mic share with no service at all, and Android
+                // would stop the mic the moment the app
+                // backgrounded. The manifest must declare the
+                // microphone type too (it does since v1.7.6).
+                val type = when (kind) {
+                    "camera" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                        } else {
+                            0
+                        }
                     }
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    "microphone" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        } else {
+                            0
+                        }
+                    }
+                    else -> {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    }
                 }
                 if (type != 0) {
                     startForeground(NOTIFICATION_ID, notification, type)
@@ -119,7 +139,7 @@ class MediaProjectionService : Service() {
         super.onDestroy()
     }
 
-    private fun buildNotification(isCamera: Boolean): Notification {
+    private fun buildNotification(kind: String): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager =
                 getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -129,7 +149,7 @@ class MediaProjectionService : Service() {
                     "Screen sharing",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Shown while your screen or camera is being shared"
+                    description = "Shown while your screen, camera or microphone is being shared"
                 }
                 manager.createNotificationChannel(channel)
             }
@@ -154,13 +174,17 @@ class MediaProjectionService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentTitle(
-                if (isCamera) "Sharing your camera" else "Sharing your screen",
+                when (kind) {
+                    "camera" -> "Sharing your camera"
+                    "microphone" -> "Sharing your microphone"
+                    else -> "Sharing your screen"
+                },
             )
             .setContentText(
-                if (isCamera) {
-                    "Buraq is sharing your camera — tap Stop to end"
-                } else {
-                    "Buraq is sharing your screen — tap Stop to end"
+                when (kind) {
+                    "camera" -> "Buraq is sharing your camera — tap Stop to end"
+                    "microphone" -> "Buraq is sharing your microphone — tap Stop to end"
+                    else -> "Buraq is sharing your screen — tap Stop to end"
                 },
             )
             .setContentIntent(openIntent)

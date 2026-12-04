@@ -87,6 +87,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// failed check or before the first check.
   bool _updateUpToDate = false;
 
+  // Live background-download state for the About row (v1.7.5):
+  // mirrored from AppUpdater via downloadChanged — the SAME
+  // progress the update dialog already shows. While the row's
+  // update is downloading this is true and [_updateProgress] is
+  // the live 0..1 fraction; [_updateDownloadComplete] is true
+  // once the APK is downloaded AND verified. A failed download
+  // leaves both false, so the row falls back to
+  // "Update available" and the user can retry by tapping it.
+  bool _updateDownloading = false;
+  double _updateProgress = 0;
+  bool _updateProgressKnown = false;
+  bool _updateDownloadComplete = false;
+
   @override
   void initState() {
     super.initState();
@@ -95,8 +108,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
     AppUpdater.instance.currentVersion().then((v) {
       if (mounted) setState(() => _appVersion = v);
     });
+    // v1.7.5: listen to the ONE background download from the
+    // start — Home may already be downloading (auto-check on
+    // launch) before Settings opens, or a download may have
+    // finished in an earlier run. The sync below adopts that
+    // download's version as the row's update, so the row shows
+    // "Downloading… NN%" live instead of a stale
+    // "Update available" while it runs.
+    AppUpdater.instance.downloadChanged.addListener(_onUpdaterChanged);
+    _syncDownloadState();
     _checkUpdateForCard();
     widget.scrollTopSignal?.addListener(_scrollToTop);
+  }
+
+  /// A background-download tick (v1.7.5): progress, completion
+  /// or failure — rebuild the row so the % ticks live. No
+  /// polling: AppUpdater bumps downloadChanged on every
+  /// progress/state change.
+  void _onUpdaterChanged() {
+    if (mounted) setState(_syncDownloadState);
+  }
+
+  /// Copy AppUpdater's background-download state for THIS row's
+  /// update into the row's fields (v1.7.5 — same mirror the
+  /// update dialog keeps in _syncFromUpdater). Does nothing
+  /// when the background download is for a different version
+  /// (or none): the row then shows its own state.
+  void _syncDownloadState() {
+    final u = AppUpdater.instance;
+    // Adopt the background download's version when the row has
+    // no update of its own yet (Home started it first, or it
+    // finished in an earlier run and was restored by
+    // pendingCompletedUpdate).
+    if (_updateInfo == null && u.backgroundUpdate != null) {
+      _updateInfo = u.backgroundUpdate;
+      _updateUpToDate = false;
+    }
+    final target = _updateInfo;
+    if (target == null || u.backgroundUpdate?.version != target.version) {
+      _updateDownloading = false;
+      _updateProgress = 0;
+      _updateProgressKnown = false;
+      _updateDownloadComplete = false;
+      return;
+    }
+    _updateDownloading = u.isBackgroundDownloading;
+    _updateProgressKnown = u.backgroundTotal > 0;
+    _updateProgress = _updateProgressKnown
+        ? (u.backgroundReceived / u.backgroundTotal).clamp(0.0, 1.0)
+        : u.backgroundProgress;
+    // Complete only with a verified local path — a failed
+    // download (backgroundError set, no path) leaves this false
+    // so the row goes back to "Update available" for a retry.
+    _updateDownloadComplete =
+        !_updateDownloading && u.backgroundDownloadedPath != null;
   }
 
   /// Smooth scroll to the top (v1.4.5): fired when the Settings
@@ -134,6 +199,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           info == null &&
           AppUpdater.instance.lastCheckError == null &&
           AppUpdater.instance.lastKnownLatestVersion != null;
+      // v1.7.5: the check may have found the version already
+      // downloading / downloaded — mirror it at once instead of
+      // waiting for the next progress tick.
+      _syncDownloadState();
     });
     if (info != null &&
         !await AppUpdater.instance.isVersionSkipped(info.version)) {
@@ -178,7 +247,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// ONLY when an update is actually available (v1.1.25). When up
   /// to date — or the check failed — no dialog opens; the card
   /// itself already shows "Latest version" / "Couldn't check".
+  ///
+  /// v1.7.5: while the row's update is downloading (or already
+  /// downloaded) the dialog opens AT ONCE, no re-check first —
+  /// the dialog mirrors the same live download, and making the
+  /// user wait on a fresh network check just to watch progress
+  /// would be the old dead-button bug again. A failed download
+  /// is neither downloading nor complete, so it still takes the
+  /// re-check path below, which restarts the download.
   Future<void> _openUpdateSheet() async {
+    if (_updateInfo != null &&
+        (_updateDownloading || _updateDownloadComplete)) {
+      showUpdateDialog(context, knownUpdate: _updateInfo);
+      return;
+    }
     await _checkUpdateForCard();
     if (!mounted) return;
     if (_updateInfo == null) return;
@@ -1264,6 +1346,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Responsive.hPct(context, 0.008),
         ),
         clipBehavior: Clip.antiAlias,
+        // v1.7.5: card border 1px -> 0.5px (Settings group cards
+        // only — the width lives in the global CardThemeData in
+        // app_theme.dart, so this local shape overrides it just
+        // here). Same radius (16) and same colour
+        // (outlineVariant) as the theme — only the width changes.
+        // 0.5 logical px is 1 physical px on a 2x screen where
+        // 1.0 was 2, so the edge reads visibly thinner in both
+        // themes, and in dark theme the #434343 edge stops
+        // looking heavy against the black page. The 1px
+        // hairline dividers BETWEEN rows inside a card are
+        // unchanged (they were never the heavy look — the outer
+        // border was).
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: scheme.outlineVariant, width: 0.5),
+        ),
         child: Column(mainAxisSize: MainAxisSize.min, children: rows),
       ),
     );
@@ -1430,12 +1528,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           // put ~5px of blank above/below the
                           // 22px name text, which read as dead
                           // space between DP and name and between
-                          // name and @username. 32px is still a
-                          // full tap target; the username pen
-                          // was already 32 and is unchanged.
+                          // name and @username.
+                          // v1.7.5: min 32 -> 28 — the name ->
+                          // @username gap was STILL too big: each
+                          // row is as tall as its pen, so the
+                          // 32px pens left ~3px of blank under
+                          // the 22px name line and ~6px above the
+                          // 16px @username line (~9-10px of gap
+                          // between the glyphs). At 28px the rows
+                          // are 28px tall and that gap is ~5-6px.
+                          // 28px is still a full tap target (the
+                          // task floor); icon size unchanged (18).
                           constraints: const BoxConstraints(
-                            minWidth: 32,
-                            minHeight: 32,
+                            minWidth: 28,
+                            minHeight: 28,
                           ),
                           onPressed: _editDisplayName,
                         ),
@@ -1463,13 +1569,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         // availability. The display-name pen
                         // above edits the name, this one edits
                         // @username itself.
+                        // v1.7.5: min 32 -> 28, same as the name
+                        // pen — the other half of the name ->
+                        // @username gap (see the name pen note).
+                        // 28px is still a full tap target; icon
+                        // size unchanged (16).
                         IconButton(
                           icon: const Icon(Icons.edit_outlined, size: 16),
                           tooltip: 'Change username',
                           padding: EdgeInsets.zero,
                           constraints: const BoxConstraints(
-                            minWidth: 32,
-                            minHeight: 32,
+                            minWidth: 28,
+                            minHeight: 28,
                           ),
                           onPressed: _editUsername,
                         ),
@@ -1582,16 +1693,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
               index: 4,
               children: [
                 // Live update-status row (v1.1.22, v1.1.25,
-                // v1.1.35, v1.4.4): the real Buraq app icon left,
-                // the app name + version in the middle, live
+                // v1.1.35, v1.4.4, v1.7.5): the real Buraq app icon
+                // left, the app name + version in the middle, live
                 // status on the right — "Checking update…" +
                 // spinner only while a check is running, GREEN
                 // tick + "Latest version" when up to date, app
                 // blue "Update available" when an update exists,
-                // chevron when unknown. Checks automatically
-                // when Settings opens; tapping re-checks and
-                // opens the update dialog ONLY when an update is
-                // available — never when up to date.
+                // chevron when unknown. v1.7.5: while the row's
+                // update is downloading the row shows
+                // "Downloading… NN%" LIVE (same AppUpdater
+                // downloadChanged stream the dialog shows, with
+                // a determinate ring when the total is known) —
+                // never a stale "Update available" mid-download;
+                // when it finishes the row says "Download
+                // complete" (green, tap opens the Install
+                // dialog); a failed download falls back to
+                // "Update available" so tapping retries. The
+                // downloading/complete states come FIRST, so a
+                // check running at the same time never hides
+                // the live % behind the "Checking" spinner.
+                // Checks automatically when Settings opens;
+                // tapping re-checks and opens the update dialog
+                // ONLY when an update is available — never when
+                // up to date.
                 InkWell(
                   onTap: _openUpdateSheet,
                   child: Padding(
@@ -1641,7 +1765,50 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                         ),
                         SizedBox(width: Responsive.wPct(context, 0.02)),
-                        if (_checkingUpdate)
+                        // v1.7.5: live download state first — see
+                        // the comment above the row. "Downloading…
+                        // NN%" ticks with AppUpdater's progress
+                        // (no % while the total is still unknown);
+                        // "Download complete" once the APK is
+                        // verified; a failed download falls
+                        // through to "Update available" below.
+                        if (_updateDownloading)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  value: _updateProgressKnown
+                                      ? _updateProgress
+                                      : null,
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _updateProgressKnown
+                                    ? 'Downloading… ${(_updateProgress * 100).round()}%'
+                                    : 'Downloading…',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: scheme.primary,
+                                ),
+                              ),
+                            ],
+                          )
+                        else if (_updateDownloadComplete)
+                          const Text(
+                            'Download complete',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.green,
+                            ),
+                          )
+                        else if (_checkingUpdate)
                           Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -1742,6 +1909,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    AppUpdater.instance.downloadChanged.removeListener(_onUpdaterChanged);
     widget.scrollTopSignal?.removeListener(_scrollToTop);
     _scroll.dispose();
     super.dispose();

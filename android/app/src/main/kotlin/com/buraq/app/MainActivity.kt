@@ -325,11 +325,12 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
-        // Screen/Camera Share foreground service (channel
+        // Screen/Camera/Microphone Share foreground service (channel
         // "burak/share"). v1.4.14: startShareService(kind) starts
         // the service for BOTH kinds (screen = mediaProjection,
         // camera = camera type) — camera share never had a service
         // before, so backgrounding stopped the camera at once.
+        // v1.7.6: a third kind, microphone = microphone type.
         // The old start/stopProjectionService names still work
         // (screen). Dart calls start BEFORE the capture and stop
         // when the share ends. Both calls always answer true/false

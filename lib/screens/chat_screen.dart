@@ -5823,16 +5823,14 @@ class _ChatScreenState extends State<ChatScreen>
                                     )!;
                                     Navigator.push(
                                       context,
-                                      MaterialPageRoute(
-                                        builder: (_) => ShareScreen(
-                                          chatName: _titleName,
-                                          kind: ShareKind.screen,
-                                          peerUsername: widget.chat.username,
-                                          roomId: parsed.$1,
-                                          password: parsed.$2,
-                                          hostUsername: widget.chat.username,
-                                          initialJoin: true,
-                                        ),
+                                      ShareScreen.route(
+                                        chatName: _titleName,
+                                        kind: ShareKind.screen,
+                                        peerUsername: widget.chat.username,
+                                        roomId: parsed.$1,
+                                        password: parsed.$2,
+                                        hostUsername: widget.chat.username,
+                                        initialJoin: true,
                                       ),
                                     );
                                   },

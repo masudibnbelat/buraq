@@ -96,11 +96,18 @@ class AppUpdater {
 
   /// The releases repo. NOTE (v1.1.9): this was 'masudibnbelat/burak'
   /// (with a K) — that repo does not exist, GitHub answers 404 for
-  /// it, so the updater could never find anything. The real repo is
-  /// 'masudibnbelat/buraq' (with a Q): public, latest release
-  /// v1.3.0, assets named buraq-<tag>-<abi>.apk (renamed from
+  /// it, so the updater could never find anything. The real repo was
+  /// 'masudibnbelat/buraq' (with a Q): public, assets named
+  /// buraq-<tag>-<abi>.apk (renamed from
   /// signal-flutter-frontend-<tag>-<abi>.apk in v1.2.8).
-  static const githubRepo = 'masudibnbelat/buraq';
+  /// NOTE (v1.7.7): the user renamed the repo on GitHub 2026-12-04,
+  /// buraq -> tabut. GitHub 301-redirects the old name, so old apps
+  /// still find updates (via the API fallback), but the redirect is
+  /// not permanent — if anyone re-creates a repo at the old name it
+  /// breaks. So the updater now points at the real name. NOTHING
+  /// else changes: package stays com.buraq.app, asset names stay
+  /// buraq-vX.Y.Z-<abi>.apk, server host stays the same.
+  static const githubRepo = 'masudibnbelat/tabut';
 
   static const _apkName = 'buraq-update.apk';
 

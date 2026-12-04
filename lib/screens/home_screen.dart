@@ -184,9 +184,17 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _maybeReportStaleShare() async {
     final kind = await ShareService.instance.consumeStaleHostShare();
     if (!mounted || kind == null) return;
+    // v1.7.6: the kind is a ShareKind name now — screen, camera
+    // or microphone (the old ternary called a microphone share a
+    // screen share).
+    final label = switch (kind) {
+      'camera' => 'camera',
+      'microphone' => 'microphone',
+      _ => 'screen',
+    };
     showInfoSnack(
       context,
-      'Your ${kind == 'camera' ? 'camera' : 'screen'} share ended when the app was closed. Start it again to share.',
+      'Your $label share ended when the app was closed. Start it again to share.',
     );
   }
 
@@ -2435,21 +2443,28 @@ class _ChatListPageState extends State<ChatListPage>
       case 'share-screen':
         Navigator.push(
           context,
-          MaterialPageRoute(
-            builder: (_) => const ShareScreen(
-              chatName: 'Anyone with the link',
-              kind: ShareKind.screen,
-            ),
+          ShareScreen.route(
+            chatName: 'Anyone with the link',
+            kind: ShareKind.screen,
           ),
         );
       case 'share-camera':
         Navigator.push(
           context,
-          MaterialPageRoute(
-            builder: (_) => const ShareScreen(
-              chatName: 'Anyone with the link',
-              kind: ShareKind.camera,
-            ),
+          ShareScreen.route(
+            chatName: 'Anyone with the link',
+            kind: ShareKind.camera,
+          ),
+        );
+      case 'share-microphone':
+        // v1.7.6: microphone share — same flow as the others
+        // (create session → link → host screen → stop/revoke),
+        // audio only, no video anywhere.
+        Navigator.push(
+          context,
+          ShareScreen.route(
+            chatName: 'Anyone with the link',
+            kind: ShareKind.microphone,
           ),
         );
     }
@@ -2776,11 +2791,12 @@ class _ChatListPageState extends State<ChatListPage>
                           ),
                         ),
                         // Inbox eye menu (v1.4.4: was a 3-dot menu) —
-                        // Screen Share lives here (CalNyx-style link
-                        // share): anyone with the link can watch,
-                        // no chat needed. No "Join a share" item any
-                        // more — the join tab already lives INSIDE
-                        // Share screen and Share camera.
+                        // Share lives here (CalNyx-style link
+                        // share): anyone with the link can watch /
+                        // listen, no chat needed. No "Join a share"
+                        // item any more — the join tab already lives
+                        // INSIDE Share screen, Share camera and
+                        // Share microphone.
                         PopupMenuButton<String>(
                           icon: const Icon(Icons.visibility_rounded),
                           tooltip: 'Share',
@@ -2806,6 +2822,14 @@ class _ChatListPageState extends State<ChatListPage>
                               value: 'share-camera',
                               icon: Icons.videocam_rounded,
                               label: 'Share camera',
+                            ),
+                            // v1.7.6: microphone share — same flow
+                            // as the others, audio only.
+                            _shareMenuItem(
+                              ctx,
+                              value: 'share-microphone',
+                              icon: Icons.mic_rounded,
+                              label: 'Share microphone',
                             ),
                           ],
                         ),
@@ -2929,14 +2953,20 @@ class _ChatListPageState extends State<ChatListPage>
                   child: Card(
                     child: ListTile(
                       leading: Icon(
-                        invite.kind == ShareKind.camera
-                            ? Icons.videocam_rounded
-                            : Icons.desktop_windows_rounded,
+                        switch (invite.kind) {
+                          ShareKind.camera => Icons.videocam_rounded,
+                          ShareKind.microphone => Icons.mic_rounded,
+                          ShareKind.screen => Icons.desktop_windows_rounded,
+                        },
                         color: scheme.primary,
                       ),
                       title: Text(
                         '@${invite.hostUsername} is sharing '
-                        '${invite.kind == ShareKind.camera ? 'their camera' : 'their screen'}',
+                        '${switch (invite.kind) {
+                          ShareKind.camera => 'their camera',
+                          ShareKind.microphone => 'their microphone',
+                          ShareKind.screen => 'their screen',
+                        }}',
                       ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -2946,15 +2976,13 @@ class _ChatListPageState extends State<ChatListPage>
                               ShareService.instance.incomingInvite.value = null;
                               Navigator.push(
                                 context,
-                                MaterialPageRoute(
-                                  builder: (_) => ShareScreen(
-                                    chatName: invite.hostUsername,
-                                    kind: invite.kind,
-                                    peerUsername: invite.hostUsername,
-                                    roomId: invite.roomId,
-                                    hostUsername: invite.hostUsername,
-                                    initialJoin: true,
-                                  ),
+                                ShareScreen.route(
+                                  chatName: invite.hostUsername,
+                                  kind: invite.kind,
+                                  peerUsername: invite.hostUsername,
+                                  roomId: invite.roomId,
+                                  hostUsername: invite.hostUsername,
+                                  initialJoin: true,
                                 ),
                               );
                             },

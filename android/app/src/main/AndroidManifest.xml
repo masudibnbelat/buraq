@@ -42,11 +42,14 @@
              service of type mediaProjection (Android 14+ refuses the
              capture without one; Android 12/13 kills it when the app
              leaves the foreground). Started/stopped from Dart via
-             the "burak/share" channel in MainActivity. -->
+             the "burak/share" channel in MainActivity.
+             v1.7.6: microphone is a third kind — the service also
+             declares the microphone type, or startForeground with
+             that type throws (type not declared). -->
         <service
             android:name=".MediaProjectionService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|camera" />
+            android:foregroundServiceType="mediaProjection|camera|microphone" />
         <!-- Ongoing call (v1.4.12): a foreground service of type
              phoneCall keeps the WebRTC audio alive when the user
              leaves the app — without it Android cut the call on
