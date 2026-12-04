@@ -13,6 +13,7 @@ import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
+import '../services/chat_mute.dart';
 import '../services/chat_pins.dart';
 import '../services/chat_service.dart';
 import '../services/friend_requests.dart';
@@ -20,12 +21,14 @@ import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
+import 'avatar_viewer.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
 
 /// Profile — view-first, Signal-style. Layout, top to bottom:
 /// big circular picture (photo when the server has one, otherwise
-/// the initial letter), display name with a pen, @username, then
+/// the assigned built-in illustration), display name with a pen,
+/// @username, then
 /// (visitors only) round Message / Audio / Video buttons, then
 /// Copy link + Share for the invite link (the QR code itself is
 /// behind the top-right QR icon, v1.1.35). Your own profile keeps
@@ -79,6 +82,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// -1 = still loading (the row shows no subtitle until then).
   int _pinnedCount = -1;
 
+  /// Muted 1-1 chat (v1.9.3): the profile's Mute chat card reads
+  /// and writes this — the local per-chat store Home gates
+  /// notifications on (ChatMute, the 1-1 twin of GroupMeta.muted).
+  bool _muted = false;
+
   String get _chatId => 'live-$_username';
 
   String get _disappearingLabel {
@@ -98,8 +106,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   /// True when the server says this user has a profile photo.
-  /// The photo URL is only used then — otherwise the initial
-  /// letter shows (a 404 URL would load nothing).
+  /// The photo URL is only used then — otherwise the assigned
+  /// built-in illustration shows (a 404 URL would load nothing).
   bool _hasAvatar = false;
 
   /// Name shown everywhere on this page: a local rename (visitor)
@@ -186,9 +194,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
     // Chat accent REMOVED (v1.1.35): delete any colour an older
     // build saved, so it can never come back.
     await prefs.remove('chat_accent_$_chatId');
+    // Muted 1-1 chat (v1.9.3): same local per-chat store Home
+    // gates notifications on.
+    final muted = await ChatMute.isMuted(_username);
     if (mounted) {
       setState(() {
         _disappearingSecs = secs;
+        _muted = muted;
       });
     }
     // A local rename (from the chat menu or this screen) wins over
@@ -967,16 +979,29 @@ class _ProfileScreenState extends State<ProfileScreen> {
               child: Column(
                 children: [
                   // Big profile picture: the photo when the server
-                  // has one, otherwise the initial letter — the
-                  // same avatar as everywhere else (own = primary,
-                  // visitor = teal like the chat list).
-                  UserAvatar(
-                    name: _shownName,
-                    color: _isMine ? scheme.primary : Colors.teal,
-                    radius: avatarRadius,
-                    imageUrl: _hasAvatar
-                        ? ApiClient().avatarUrl(username)
-                        : null,
+                  // has one, otherwise the assigned built-in
+                  // illustration — the same avatar as everywhere
+                  // else (own = primary, visitor = teal like the
+                  // chat list). Tap it to open it full screen
+                  // (v1.9.4) — Back + Save, pinch to zoom.
+                  GestureDetector(
+                    onTap: () => openProfilePhotoViewer(
+                      context,
+                      displayName: _shownName,
+                      imageUrl: _hasAvatar
+                          ? ApiClient().avatarUrl(username)
+                          : null,
+                      avatarKey: username,
+                    ),
+                    child: UserAvatar(
+                      name: _shownName,
+                      color: _isMine ? scheme.primary : Colors.teal,
+                      radius: avatarRadius,
+                      imageUrl: _hasAvatar
+                          ? ApiClient().avatarUrl(username)
+                          : null,
+                      avatarKey: username,
+                    ),
                   ),
                   const SizedBox(height: 12),
                   // Display name, no pen any more (v1.4.4): the
@@ -1062,6 +1087,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: _showPinned,
+              ),
+              // Mute chat (v1.9.3): the 1-1 twin of Group info's
+              // "Mute notifications" — same look (SwitchListTile,
+              // no subtitle) and the same local per-chat mechanism
+              // (ChatMute, the 1-1 twin of GroupMeta.muted). Home
+              // skips the notification while this is on.
+              SwitchListTile(
+                title: const Text('Mute chat'),
+                value: _muted,
+                onChanged: (v) async {
+                  await ChatMute.setMuted(username, v);
+                  if (mounted) setState(() => _muted = v);
+                },
               ),
               const SizedBox(height: 8),
               // Media and Files (v1.6.23): Photos | Videos |
@@ -1370,13 +1408,24 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
             ),
             const SizedBox(height: 16),
             // Photo on top — same big avatar as the profile view
-            // (visitor = teal, like the chat list).
-            UserAvatar(
-              name: _displayName,
-              color: Colors.teal,
-              radius: avatarRadius,
-              imageUrl: _hasAvatar ? ApiClient().avatarUrl(_username) : null,
-              imageFile: _avatarPath != null ? File(_avatarPath!) : null,
+            // (visitor = teal, like the chat list). Tap it to
+            // open it full screen (v1.9.4) — Back + Save.
+            GestureDetector(
+              onTap: () => openProfilePhotoViewer(
+                context,
+                displayName: _displayName,
+                imageUrl: _hasAvatar ? ApiClient().avatarUrl(_username) : null,
+                imageFile: _avatarPath != null ? File(_avatarPath!) : null,
+                avatarKey: _username,
+              ),
+              child: UserAvatar(
+                name: _displayName,
+                color: Colors.teal,
+                radius: avatarRadius,
+                imageUrl: _hasAvatar ? ApiClient().avatarUrl(_username) : null,
+                imageFile: _avatarPath != null ? File(_avatarPath!) : null,
+                avatarKey: _username,
+              ),
             ),
             const SizedBox(height: 12),
             // Display name below the photo, username below that.

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <defs>
+    <clipPath id="sun-clip"><circle cx="100" cy="100" r="100"/></clipPath>
+  </defs>
+  <circle cx="100" cy="100" r="100" fill="#FFCCBC"/>
+  <g clip-path="url(#sun-clip)">
+    <rect x="0" y="0" width="200" height="108" fill="#FF7043"/>
+    <circle cx="100" cy="108" r="34" fill="#FFEB3B" stroke="#F57F17" stroke-width="3"/>
+    <rect x="0" y="108" width="200" height="92" fill="#FFF8E1"/>
+    <path d="M16 142 Q56 128 96 142 T184 142" fill="none" stroke="#64B5F6" stroke-width="4" stroke-linecap="round"/>
+    <path d="M36 168 Q76 156 116 168 T196 168" fill="none" stroke="#64B5F6" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

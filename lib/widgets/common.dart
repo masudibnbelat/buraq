@@ -4,19 +4,21 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../models/models.dart';
+import '../services/builtin_avatar.dart';
 import '../theme/app_theme.dart';
 import 'responsive.dart';
 
 /// Shared lightweight widgets: avatar, empty state, section title.
 /// No package, no heavy animation — plain Material 3.
 ///
-/// Shared avatar: photo when it loads, initial letter otherwise.
+/// Shared avatar: photo when it loads, a built-in illustration
+/// otherwise — no more initial letters (v1.9.3).
 ///
 /// Priority (v1.1.27): saved local file [imageFile] first — that
 /// is what makes inbox photos show OFFLINE — then the network
-/// [imageUrl], then the initial letter. A failed file falls back
-/// to the network URL; a failed network load falls back to the
-/// letter, exactly as before.
+/// [imageUrl], then the assigned built-in illustration. A failed
+/// file falls back to the network URL; a failed network load
+/// falls back to the illustration, exactly as before.
 class UserAvatar extends StatefulWidget {
   const UserAvatar({
     super.key,
@@ -26,14 +28,23 @@ class UserAvatar extends StatefulWidget {
     this.online = false,
     this.imageUrl,
     this.imageFile,
+    this.avatarKey,
   });
   final String name;
   final Color color;
   final double radius;
   final bool online;
 
+  /// Stable id for the deterministic illustration fallback
+  /// (the username). When set, the fallback illustration is
+  /// hashed from this, not from [name] — a display-name change
+  /// must never change the person's DP. Defaults to [name]
+  /// when the caller has no id at hand.
+  final String? avatarKey;
+
   /// Server avatar image URL. When set and it loads, the photo is
-  /// shown; when it fails (or is null) the initial letter shows.
+  /// shown; when it fails (or is null) the assigned built-in
+  /// illustration shows.
   final String? imageUrl;
 
   /// Photo file saved on this phone (AvatarCache). Wins over
@@ -79,57 +90,47 @@ class _UserAvatarState extends State<UserAvatar> {
 
   @override
   Widget build(BuildContext context) {
-    final initial = widget.name.isEmpty ? '?' : widget.name[0].toUpperCase();
     final showFile = widget.imageFile != null && !_fileFailed;
     final showImage = !showFile && widget.imageUrl != null && !_imageFailed;
     final showAnyImage = showFile || showImage;
+    // No photo: a built-in illustration (v1.9.3), assigned
+    // deterministically from the username/id — the same user
+    // always gets the same illustration, on every phone and
+    // every reload. The SVG carries its own pastel circle, so
+    // no background colour is needed behind it. A real photo
+    // keeps the passed colour behind it as before.
+    final Widget picture = showAnyImage
+        ? CircleAvatar(
+            radius: widget.radius,
+            backgroundColor: widget.color,
+            backgroundImage: showFile
+                ? FileImage(widget.imageFile!)
+                : NetworkImage(widget.imageUrl!),
+            onBackgroundImageError: (_, __) {
+              if (mounted) {
+                setState(() {
+                  if (showFile) {
+                    _fileFailed = true;
+                  } else {
+                    _imageFailed = true;
+                  }
+                });
+              }
+            },
+          )
+        : SizedBox(
+            width: widget.radius * 2,
+            height: widget.radius * 2,
+            child: ClipOval(
+              child: SvgPicture.asset(
+                builtinAvatarAssetFor(widget.avatarKey ?? widget.name),
+                fit: BoxFit.cover,
+              ),
+            ),
+          );
     return Stack(
       children: [
-        CircleAvatar(
-          radius: widget.radius,
-          // No photo: theme-tuned fallback (v1.6.17) — the old
-          // primaryContainer was nearly invisible in dark mode
-          // (dark navy on black, per the user's Pinned screenshot)
-          // and a pale wash in light mode. Dark: mid slate blue,
-          // clearly lighter than the black background; light: app
-          // blue, clearly darker than the white background. The
-          // letter is white and bold on both, so the initial
-          // stays readable. A real photo keeps the passed colour
-          // behind it as before.
-          backgroundColor: showAnyImage
-              ? widget.color
-              : Theme.of(context).brightness == Brightness.dark
-              ? AppColors.avatarNoDpDark
-              : AppColors.ownBubble,
-          backgroundImage: showFile
-              ? FileImage(widget.imageFile!)
-              : showImage
-              ? NetworkImage(widget.imageUrl!)
-              : null,
-          onBackgroundImageError: showAnyImage
-              ? (_, __) {
-                  if (mounted) {
-                    setState(() {
-                      if (showFile) {
-                        _fileFailed = true;
-                      } else {
-                        _imageFailed = true;
-                      }
-                    });
-                  }
-                }
-              : null,
-          child: showAnyImage
-              ? null
-              : Text(
-                  initial,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                    fontSize: widget.radius * 0.8,
-                  ),
-                ),
-        ),
+        picture,
         if (widget.online)
           Positioned(
             right: 0,
@@ -283,6 +284,9 @@ class PresenceAvatar extends StatelessWidget {
       radius: radius,
       imageUrl: chat.avatarUrl,
       imageFile: chat.avatarPath != null ? File(chat.avatarPath!) : null,
+      // The username is the stable key — the illustration for
+      // this chat never changes when the display name does.
+      avatarKey: chat.username,
     );
     // v1.6.0: only Note to self (empty username) has no dot —
     // pending requests are 1-1 chats and show the dot too.
@@ -371,8 +375,9 @@ class EmptyState extends StatelessWidget {
 }
 
 /// Group photo, one source of truth (v1.8.9): the server photo
-/// URL (with `?v=` version) when the group has one, else the same
-/// teal circle + group icon everywhere. The chat list, the inbox
+/// URL (with `?v=` version) when the group has one, else the
+/// assigned built-in illustration (v1.9.3) everywhere. The chat
+/// list, the inbox
 /// header and the group profile all use this widget, so the three
 /// places can never drift apart again — the old code rendered
 /// three different things (teal + group icon in the list, teal +
@@ -380,9 +385,19 @@ class EmptyState extends StatelessWidget {
 /// primaryContainer initial-letter circle in the profile), which
 /// is the "different picture in every place" bug.
 class GroupAvatar extends StatefulWidget {
-  const GroupAvatar({super.key, this.imageUrl, this.radius = 24});
+  const GroupAvatar({
+    super.key,
+    this.imageUrl,
+    this.radius = 24,
+    this.avatarKey,
+  });
   final String? imageUrl;
   final double radius;
+
+  /// Stable id for the deterministic illustration fallback
+  /// (the group id). When no photo is set, the group shows
+  /// the built-in illustration assigned to this id.
+  final String? avatarKey;
 
   @override
   State<GroupAvatar> createState() => _GroupAvatarState();
@@ -412,13 +427,17 @@ class _GroupAvatarState extends State<GroupAvatar> {
   @override
   Widget build(BuildContext context) {
     if (widget.imageUrl == null || _imageFailed) {
-      return CircleAvatar(
-        radius: widget.radius,
-        backgroundColor: Colors.teal,
-        child: Icon(
-          Icons.group_rounded,
-          color: Colors.white,
-          size: widget.radius * 0.9,
+      // No photo: the built-in illustration assigned to this
+      // group id (v1.9.3) — the teal circle + group icon is
+      // gone, same as the initial letter for users.
+      return SizedBox(
+        width: widget.radius * 2,
+        height: widget.radius * 2,
+        child: ClipOval(
+          child: SvgPicture.asset(
+            builtinAvatarAssetFor(widget.avatarKey ?? ''),
+            fit: BoxFit.cover,
+          ),
         ),
       );
     }

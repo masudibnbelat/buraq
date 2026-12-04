@@ -1,11 +1,16 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
-import '../widgets/common.dart';
+import '../services/builtin_avatar.dart';
+import '../theme/app_theme.dart';
 import '../widgets/pill_button.dart';
+import '../widgets/responsive.dart';
 
 /// What the viewer reports back to Settings when it closes.
 enum AvatarViewerResult {
@@ -17,22 +22,52 @@ enum AvatarViewerResult {
   accountGone,
 }
 
-/// Full-screen view of my own profile photo (v1.1.24): tap the
-/// avatar in Settings to open it. Pinch to zoom, drag to pan.
-/// Save copies the photo into the phone gallery (Gal — same as
-/// the media viewer); Delete removes it from the server after a
-/// confirm. With no avatar (default letter avatar) both actions
-/// are hidden — there is nothing to save or delete.
+/// Full-screen profile photo viewer (v1.1.24, generalised v1.9.4):
+/// tap any profile picture — own profile, a visitor's profile,
+/// a chat header DP, a group info DP, a member modal DP — to open
+/// it full screen. Pinch to zoom, drag to pan. Back (top-left
+/// arrow) closes it; Save (top-right download icon) copies the
+/// photo into the phone gallery (Gal — same as the media viewer).
+///
+/// Delete is only for MY OWN photo (Settings passes it through
+/// the constructor, which keeps the legacy default
+/// [canDelete] = true). Every other caller opens the viewer
+/// through [openProfilePhotoViewer], which defaults
+/// [canDelete] to false — nobody can delete someone else's
+/// photo from here.
+///
+/// With no photo set (v1.9.3) the assigned built-in illustration
+/// shows full screen instead, and Save saves the rendered PNG —
+/// there is always something to save, so the Save button is
+/// never hidden any more. A set photo still wins everywhere.
 class AvatarViewerScreen extends StatefulWidget {
   const AvatarViewerScreen({
     super.key,
     required this.displayName,
     required this.imageUrl,
+    this.imageFile,
+    this.avatarKey,
+    this.canDelete = true,
   });
   final String displayName;
 
   /// Cache-busted avatar URL, or null when there is no photo.
   final String? imageUrl;
+
+  /// Photo file saved on this phone (AvatarCache). Wins over
+  /// [imageUrl] when set — the offline path, same priority as
+  /// UserAvatar.
+  final File? imageFile;
+
+  /// Stable id for the deterministic illustration fallback
+  /// (the username / group id). Defaults to [displayName]
+  /// when the caller has no id at hand.
+  final String? avatarKey;
+
+  /// Show the Delete action (own photo only). Settings relies
+  /// on the default true; [openProfilePhotoViewer] passes
+  /// false.
+  final bool canDelete;
 
   @override
   State<AvatarViewerScreen> createState() => _AvatarViewerScreenState();
@@ -41,23 +76,34 @@ class AvatarViewerScreen extends StatefulWidget {
 class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
   bool _busy = false;
 
-  bool get _hasPhoto => widget.imageUrl != null;
+  bool get _hasPhoto => widget.imageFile != null || widget.imageUrl != null;
 
-  /// Save: the avatar is a network URL, so fetch the bytes first
-  /// (http — already a dependency), then save them with
-  /// Gal.putImageBytes (gal 2.3.3, verified in the pub cache).
-  /// No temp file needed. Same 'Saved to gallery.' snack as the
-  /// media viewer.
+  /// Save: a local file saves directly (Gal.putImage); a network
+  /// URL is fetched first (http — already a dependency), then
+  /// saved with Gal.putImageBytes (gal 2.3.3, verified in the
+  /// pub cache) — the same path as the media viewer. No photo:
+  /// the assigned built-in illustration is rendered to PNG
+  /// (renderBuiltinAvatarPng) and that is saved instead.
+  /// Same 'Saved to gallery.' snack as the media viewer.
   Future<void> _save() async {
-    final url = widget.imageUrl;
-    if (url == null || _busy) return;
+    if (_busy) return;
     setState(() => _busy = true);
     try {
-      final res = await http.get(Uri.parse(url));
-      if (res.statusCode != 200) {
-        throw 'Could not download photo (${res.statusCode}).';
+      if (widget.imageFile != null) {
+        await Gal.putImage(widget.imageFile!.path);
+      } else if (widget.imageUrl != null) {
+        final res = await http.get(Uri.parse(widget.imageUrl!));
+        if (res.statusCode != 200) {
+          throw 'Could not download photo (${res.statusCode}).';
+        }
+        await Gal.putImageBytes(res.bodyBytes, name: 'tabut-avatar');
+      } else {
+        final png = await renderBuiltinAvatarPng(
+          builtinAvatarAssetFor(widget.avatarKey ?? widget.displayName),
+        );
+        if (png == null) throw 'Could not load illustration.';
+        await Gal.putImageBytes(png, name: 'tabut-avatar');
       }
-      await Gal.putImageBytes(res.bodyBytes, name: 'tabut-avatar');
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -79,7 +125,7 @@ class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
   /// owns the local state + the account-gone dialog — this screen
   /// never pretends a rejected delete worked (v1.1.20).
   Future<void> _delete() async {
-    if (_busy) return;
+    if (!widget.canDelete || !_hasPhoto || _busy) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -124,21 +170,24 @@ class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final url = widget.imageUrl;
     return Scaffold(
-      backgroundColor: Colors.black,
+      // Near-black in both themes — a photo viewer is dark,
+      // like the media viewer (theme colour, not a hardcoded
+      // black literal).
+      backgroundColor: AppColors.surfaceDarkLowest,
       appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
+        backgroundColor: AppColors.surfaceDarkLowest,
+        foregroundColor: AppColors.textLight,
         title: Text(widget.displayName),
         actions: [
-          if (_hasPhoto)
-            IconButton(
-              icon: const Icon(Icons.download_rounded),
-              tooltip: 'Save',
-              onPressed: _busy ? null : _save,
-            ),
-          if (_hasPhoto)
+          // Save is always shown now: a photo saves as-is, a
+          // built-in illustration saves as a rendered PNG.
+          IconButton(
+            icon: const Icon(Icons.download_rounded),
+            tooltip: 'Save',
+            onPressed: _busy ? null : _save,
+          ),
+          if (widget.canDelete && _hasPhoto)
             IconButton(
               icon: const Icon(Icons.delete_rounded),
               tooltip: 'Delete',
@@ -146,24 +195,68 @@ class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
             ),
         ],
       ),
-      body: Center(
-        child: InteractiveViewer(
-          child: url != null
-              ? Image.network(
-                  url,
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) => const Text(
-                    'Photo is gone.',
-                    style: TextStyle(color: Colors.white),
-                  ),
-                )
-              : UserAvatar(
-                  name: widget.displayName,
-                  color: Theme.of(context).colorScheme.primary,
-                  radius: 96,
-                ),
-        ),
-      ),
+      body: Center(child: InteractiveViewer(child: _photoWidget(context))),
     );
   }
+
+  Widget _photoWidget(BuildContext context) {
+    final file = widget.imageFile;
+    if (file != null) {
+      return Image.file(
+        file,
+        fit: BoxFit.contain,
+        errorBuilder: (_, _, _) => const Text(
+          'Photo is gone.',
+          style: TextStyle(color: AppColors.textLight),
+        ),
+      );
+    }
+    final url = widget.imageUrl;
+    if (url != null) {
+      return Image.network(
+        url,
+        fit: BoxFit.contain,
+        errorBuilder: (_, _, _) => const Text(
+          'Photo is gone.',
+          style: TextStyle(color: AppColors.textLight),
+        ),
+      );
+    }
+    // No photo: the assigned built-in illustration, big —
+    // 80% of the screen width, square (the SVG carries its
+    // own pastel circle).
+    final side = Responsive.wPct(context, 0.8);
+    return SvgPicture.asset(
+      builtinAvatarAssetFor(widget.avatarKey ?? widget.displayName),
+      width: side,
+      height: side,
+      fit: BoxFit.contain,
+    );
+  }
+}
+
+/// Open any profile / group photo full screen (v1.9.4): Back +
+/// Save, pinch to zoom. The photo source follows UserAvatar's
+/// priority — saved file first, then the network URL, then the
+/// assigned built-in illustration (via [avatarKey]).
+/// Delete is off here — only Settings (own photo) shows it.
+Future<AvatarViewerResult?> openProfilePhotoViewer(
+  BuildContext context, {
+  required String displayName,
+  String? imageUrl,
+  File? imageFile,
+  String? avatarKey,
+}) {
+  return Navigator.push<AvatarViewerResult>(
+    context,
+    MaterialPageRoute(
+      builder: (_) => AvatarViewerScreen(
+        displayName: displayName,
+        imageUrl: imageUrl,
+        imageFile: imageFile,
+        avatarKey: avatarKey,
+        canDelete: false,
+      ),
+    ),
+  );
 }

@@ -66,6 +66,9 @@ class _CallScreenState extends State<CallScreen>
 
   /// Tap the video area to hide / show the top bar + controls
   /// (v1.1.36, WhatsApp-style). Hidden controls ignore taps.
+  /// v1.9.2: video calls only — audio calls keep their controls
+  /// always visible (see [_connectedBody]). The hide/show
+  /// animates fade + a slight slide, 280 ms (see below).
   bool _controlsVisible = true;
 
   /// Camera-switch spin: half a turn per tap, animated (v1.1.36).
@@ -137,14 +140,27 @@ class _CallScreenState extends State<CallScreen>
   static double _controlButtonGap(double screenWidth) => screenWidth * 0.05;
   static double _controlIconSize(double buttonSize) => buttonSize * 0.46;
 
+  /// End button size (v1.9.2, the user's ask: the red End
+  /// button must be clearly BIGGER than the other controls):
+  /// 1.3x the normal button, clamped 62-84 px. 1.3x is the
+  /// biggest that still fits the 5-button video row on narrow
+  /// phones — on a 360 px screen the row is 4x54 + 70 + 4x18
+  /// = 358 px; 1.4x would be 364 px and overflow. The icon
+  /// inside scales with the button (46% of the diameter, see
+  /// [_controlIconSize]), so End reads bigger at a glance.
+  static double _endButtonSize(double buttonSize) =>
+      (buttonSize * 1.3).clamp(62.0, 84.0);
+
   /// In-call control row height (v1.6.13, % sized v1.6.18): 12
-  /// top padding + button (15% of width) + 6 gap + ~14 label.
-  /// The mini's bottom snap sits this far above the screen
-  /// bottom (plus the safe-area inset and [_miniControlsGap])
-  /// so it never covers the control row now that the row is
-  /// flush at the safe-area bottom.
+  /// top padding + button + 6 gap + ~14 label. The button here
+  /// is the END button (v1.9.2) — it is the tallest in the
+  /// row, so the row height follows it. The mini's bottom snap
+  /// sits this far above the screen bottom (plus the safe-area
+  /// inset and [_miniControlsGap]) so it never covers the
+  /// control row now that the row is flush at the safe-area
+  /// bottom.
   static double _controlsHeightFor(double screenWidth) =>
-      _controlButtonSize(screenWidth) + 33.0;
+      _endButtonSize(_controlButtonSize(screenWidth)) + 33.0;
   static const _miniControlsGap = 8.0;
 
   /// Tap-vs-drag (v1.6.13): a press that travels this far (or
@@ -732,12 +748,13 @@ class _CallScreenState extends State<CallScreen>
           ),
         ),
       // End, red, centre (middle of 5 on video, middle of 3
-      // on voice).
+      // on voice) — v1.9.2: clearly BIGGER than the other
+      // buttons (1.3x, see [_endButtonSize]).
       _controlWithLabel(
         icon: Icons.call_end_rounded,
         label: 'End',
         background: Colors.red,
-        size: buttonSize,
+        size: _endButtonSize(buttonSize),
         onPressed: () => _svc.hangup(),
       ),
       if (video)
@@ -778,6 +795,7 @@ class _CallScreenState extends State<CallScreen>
       color: scheme.primary,
       radius: radius,
       imageUrl: _peerHasAvatar ? _peerAvatarUrl : null,
+      avatarKey: _svc.peerUsername,
     );
   }
 
@@ -1399,6 +1417,10 @@ class _CallScreenState extends State<CallScreen>
     bool connecting = false,
   }) {
     final video = _svc.isVideo;
+    // v1.9.2: tap-to-hide is VIDEO only — on voice calls the
+    // controls stay always visible (no detector below, and the
+    // animations below are forced visible).
+    final hideControls = video && !_controlsVisible;
     return Stack(
       children: [
         // Off-black backdrop behind everything: also what shows
@@ -1483,18 +1505,21 @@ class _CallScreenState extends State<CallScreen>
             ),
           ),
         // Tap the video area to hide / show the top bar +
-        // controls (v1.1.36). Translucent so it never blocks the
-        // buttons sitting above it in the stack. Double-tap
-        // switches the camera (v1.4.12) — a single tap still
-        // toggles the controls, the double-tap is a separate
-        // gesture and does not fire the single tap.
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onTap: () => setState(() => _controlsVisible = !_controlsVisible),
-            onDoubleTap: _onDoubleTapVideo,
+        // controls (v1.1.36, WhatsApp-style). Translucent so it
+        // never blocks the buttons sitting above it in the
+        // stack. Double-tap switches the camera (v1.4.12) — a
+        // single tap still toggles the controls, the double-tap
+        // is a separate gesture and does not fire the single
+        // tap. v1.9.2: VIDEO only — voice calls keep their
+        // controls always visible, so no detector here.
+        if (video)
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: () => setState(() => _controlsVisible = !_controlsVisible),
+              onDoubleTap: _onDoubleTapVideo,
+            ),
           ),
-        ),
         // Double-tap camera-switch flash (v1.4.12).
         if (_cameraFlash)
           Center(
@@ -1535,103 +1560,111 @@ class _CallScreenState extends State<CallScreen>
           left: 0,
           right: 0,
           child: SafeArea(
-            child: AnimatedOpacity(
-              opacity: _controlsVisible ? 1 : 0,
-              duration: const Duration(milliseconds: 250),
-              child: Column(
-                children: [
-                  const SizedBox(height: 8),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (video)
-                        IgnorePointer(
-                          ignoring: !_controlsVisible,
-                          child: _pipBackButton(),
-                        )
-                      else
-                        const SizedBox(width: 44),
-                      Expanded(
-                        child: Column(
-                          children: [
-                            if (video)
-                              Text(
-                                name,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            if (connecting) ...[
-                              const SizedBox(height: 8),
-                              _statusPill('Connecting…'),
-                            ],
-                            ValueListenableBuilder<Duration>(
-                              valueListenable: _svc.elapsed,
-                              builder: (_, d, _) => Text(
-                                _format(d),
-                                style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.7),
-                                ),
-                              ),
-                            ),
-                            // Weak-connection pill (v1.6.13, task 2):
-                            // SMALL amber pill under the timer, top
-                            // area, non-blocking — it shows while
-                            // the network is weak (RTT > 400 ms,
-                            // loss > 5%, or inbound video < 80 kbps)
-                            // and clears ~10 s after recovery. It
-                            // lives in the same top bar as the
-                            // timer, so it hides with the controls
-                            // on tap, exactly like the timer does.
-                            ValueListenableBuilder<bool>(
-                              valueListenable: _svc.weakConnection,
-                              builder: (_, weak, _) {
-                                if (!weak) return const SizedBox.shrink();
-                                return Padding(
-                                  padding: const EdgeInsets.only(top: 6),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Colors.amber.withValues(
-                                        alpha: 0.9,
-                                      ),
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: const Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.signal_wifi_bad_rounded,
-                                          color: Colors.black,
-                                          size: 13,
-                                        ),
-                                        SizedBox(width: 4),
-                                        Text(
-                                          'Weak connection',
-                                          style: TextStyle(
-                                            color: Colors.black,
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+            // v1.9.2: hide/show is fade + a slight slide up,
+            // 280 ms easeInOut — the old code was fade-only.
+            child: AnimatedSlide(
+              offset: hideControls ? const Offset(0, -0.25) : Offset.zero,
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeInOut,
+              child: AnimatedOpacity(
+                opacity: hideControls ? 0 : 1,
+                duration: const Duration(milliseconds: 280),
+                curve: Curves.easeInOut,
+                child: Column(
+                  children: [
+                    const SizedBox(height: 8),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (video)
+                          IgnorePointer(
+                            ignoring: hideControls,
+                            child: _pipBackButton(),
+                          )
+                        else
+                          const SizedBox(width: 44),
+                        Expanded(
+                          child: Column(
+                            children: [
+                              if (video)
+                                Text(
+                                  name,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w600,
                                   ),
-                                );
-                              },
-                            ),
-                          ],
+                                ),
+                              if (connecting) ...[
+                                const SizedBox(height: 8),
+                                _statusPill('Connecting…'),
+                              ],
+                              ValueListenableBuilder<Duration>(
+                                valueListenable: _svc.elapsed,
+                                builder: (_, d, _) => Text(
+                                  _format(d),
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.7),
+                                  ),
+                                ),
+                              ),
+                              // Weak-connection pill (v1.6.13, task 2):
+                              // SMALL amber pill under the timer, top
+                              // area, non-blocking — it shows while
+                              // the network is weak (RTT > 400 ms,
+                              // loss > 5%, or inbound video < 80 kbps)
+                              // and clears ~10 s after recovery. It
+                              // lives in the same top bar as the
+                              // timer, so it hides with the controls
+                              // on tap, exactly like the timer does.
+                              ValueListenableBuilder<bool>(
+                                valueListenable: _svc.weakConnection,
+                                builder: (_, weak, _) {
+                                  if (!weak) return const SizedBox.shrink();
+                                  return Padding(
+                                    padding: const EdgeInsets.only(top: 6),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: Colors.amber.withValues(
+                                          alpha: 0.9,
+                                        ),
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                      child: const Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.signal_wifi_bad_rounded,
+                                            color: Colors.black,
+                                            size: 13,
+                                          ),
+                                          SizedBox(width: 4),
+                                          Text(
+                                            'Weak connection',
+                                            style: TextStyle(
+                                              color: Colors.black,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 44),
-                    ],
-                  ),
-                ],
+                        const SizedBox(width: 44),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1766,21 +1799,29 @@ class _CallScreenState extends State<CallScreen>
         // Controls at the bottom (v1.1.36, one row + flush at
         // the safe-area bottom v1.6.13): Mute / Video / End /
         // Switch / Audio in a single row, no gap below it — the
-        // old 24 px bottom pad is gone. Fades out with the top
-        // bar when the video area is tapped.
+        // old 24 px bottom pad is gone. Hides with the top bar
+        // when the video area is tapped — v1.9.2: fade + a
+        // slight slide down, 280 ms easeInOut (the old code
+        // was fade-only), video calls only.
         Positioned(
           left: 0,
           right: 0,
           bottom: 0,
           child: SafeArea(
-            child: AnimatedOpacity(
-              opacity: _controlsVisible ? 1 : 0,
-              duration: const Duration(milliseconds: 250),
-              child: IgnorePointer(
-                ignoring: !_controlsVisible,
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 12),
-                  child: _buildInCallControls(video: video),
+            child: AnimatedSlide(
+              offset: hideControls ? const Offset(0, 0.35) : Offset.zero,
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeInOut,
+              child: AnimatedOpacity(
+                opacity: hideControls ? 0 : 1,
+                duration: const Duration(milliseconds: 280),
+                curve: Curves.easeInOut,
+                child: IgnorePointer(
+                  ignoring: hideControls,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: _buildInCallControls(video: video),
+                  ),
                 ),
               ),
             ),

@@ -12,6 +12,7 @@ import '../services/api_client.dart';
 import '../services/app_lock_service.dart';
 import '../services/app_updater.dart';
 import '../services/auth_service.dart';
+import '../services/builtin_avatar.dart';
 import '../services/chat_service.dart';
 import '../services/media_convert.dart';
 import '../theme/app_theme.dart';
@@ -20,6 +21,7 @@ import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import '../widgets/settings_card.dart';
 import 'app_lock_screen.dart';
+import 'avatar_picker_sheet.dart';
 import 'avatar_viewer.dart';
 import 'invite_sheet.dart';
 import 'linked_devices_sheet.dart';
@@ -503,10 +505,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final token = AuthService.instance.token;
     if (token == null || _me.isEmpty) return;
     // (v1.6.8) Big cards in the New chat sheet's language — was
-    // plain ListTiles with small icons. Same return contract
-    // (ImageSource, null on dismiss); the gallery/camera paths
-    // below are untouched.
-    final source = await showModalBottomSheet<ImageSource>(
+    // plain ListTiles with small icons. Return contract
+    // (v1.9.3): 'gallery' | 'camera' | 'avatar' (one of the 12
+    // built-in illustrations), null on dismiss; the
+    // gallery/camera paths below are untouched.
+    final source = await showModalBottomSheet<String>(
       context: context,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
@@ -553,7 +556,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   icon: Icons.photo_rounded,
                   title: 'Choose from gallery',
                   subtitle: 'Pick from your photos',
-                  onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+                  onTap: () => Navigator.pop(ctx, 'gallery'),
                 ),
               ),
               const SizedBox(height: 12),
@@ -564,7 +567,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   icon: Icons.camera_alt_rounded,
                   title: 'Take a photo',
                   subtitle: 'Use the camera',
-                  onTap: () => Navigator.pop(ctx, ImageSource.camera),
+                  onTap: () => Navigator.pop(ctx, 'camera'),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 120),
+                child: _avatarSheetTile(
+                  ctx,
+                  icon: Icons.face_rounded,
+                  title: 'Choose an avatar',
+                  subtitle: 'Built-in illustrations',
+                  onTap: () => Navigator.pop(ctx, 'avatar'),
                 ),
               ),
             ],
@@ -574,10 +588,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     if (source == null || !mounted) return;
     // Gallery: the inbox panel (single-pick). Camera: image_picker
-    // as before. Either way the bytes below go through the same
-    // convert (WebP, 512 px) + upload + JPEG-fallback path.
+    // as before. Avatar: one of the 12 built-in illustrations,
+    // rasterized to PNG here (v1.9.3) so it goes through the same
+    // convert + upload path as a real photo — the server stores
+    // it as the profile photo, so everyone sees it. Either way
+    // the bytes below go through the same convert (WebP, 512 px)
+    // + upload + JPEG-fallback path.
     final Uint8List bytes;
-    if (source == ImageSource.gallery) {
+    if (source == 'avatar') {
+      final asset = await showBuiltinAvatarPicker(
+        context,
+        // Pre-select the illustration this account already
+        // shows when it has no photo.
+        currentAsset: _hasAvatar ? null : builtinAvatarAssetFor(_me),
+      );
+      if (asset == null || !mounted) return;
+      final png = await renderBuiltinAvatarPng(asset);
+      if (png == null) {
+        showInfoSnack(context, 'Could not read that avatar. Try again.');
+        return;
+      }
+      bytes = png;
+    } else if (source == 'gallery') {
       final entity = await _pickAvatarFromGallery();
       if (entity == null || !mounted) return;
       final file = await entity.loadFile();
@@ -585,7 +617,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       bytes = await file.readAsBytes();
     } else {
       final picked = await ImagePicker().pickImage(
-        source: source,
+        source: ImageSource.camera,
         maxWidth: 512,
         maxHeight: 512,
         imageQuality: 85,
@@ -1463,6 +1495,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   color: scheme.primary,
                                   radius: avatarRadius,
                                   imageUrl: avatarUrl,
+                                  avatarKey: _me,
                                 ),
                         ),
                         // Camera badge — its OWN hit target

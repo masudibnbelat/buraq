@@ -38,6 +38,7 @@ import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import '../widgets/voice_recorder.dart';
+import 'avatar_viewer.dart';
 import 'drawing_screen.dart';
 import 'calls_screen.dart';
 import 'camera_screen.dart';
@@ -3962,7 +3963,15 @@ class _ChatScreenState extends State<ChatScreen>
             ),
             if (_isGroup)
               GestureDetector(
-                onTap: _openGroupInfo,
+                // Tap the group photo to open it full screen
+                // (v1.9.4) — Back + Save. The name next to it
+                // still opens the group info page.
+                onTap: () => openProfilePhotoViewer(
+                  context,
+                  displayName: _titleName,
+                  imageUrl: _groupPhotoUrl ?? widget.chat.avatarUrl,
+                  avatarKey: widget.chat.groupId,
+                ),
                 // Group photo (v1.8.9): the same GroupAvatar the
                 // chat list and the group profile use — server
                 // photo when the group has one, else the teal +
@@ -3971,13 +3980,26 @@ class _ChatScreenState extends State<ChatScreen>
                 child: GroupAvatar(
                   imageUrl: _groupPhotoUrl ?? widget.chat.avatarUrl,
                   radius: narrow ? 16 : 18,
+                  avatarKey: widget.chat.groupId,
                 ),
               )
             else
               GestureDetector(
-                // Tap the avatar to visit this person's profile.
-                // Notes have no username, groups have no profile.
-                onTap: _isNote ? null : _openProfile,
+                // Tap the avatar to open the photo full screen
+                // (v1.9.4) — Back + Save. The name next to it
+                // still opens this person's profile. Notes have
+                // no username, so the DP is not tappable there.
+                onTap: _isNote
+                    ? null
+                    : () => openProfilePhotoViewer(
+                        context,
+                        displayName: _titleName,
+                        imageUrl: headerAvatarUrl,
+                        imageFile: headerAvatarPath != null
+                            ? File(headerAvatarPath)
+                            : null,
+                        avatarKey: widget.chat.username,
+                      ),
                 child: Stack(
                   clipBehavior: Clip.none,
                   children: [
@@ -3991,8 +4013,9 @@ class _ChatScreenState extends State<ChatScreen>
                       online: false,
                       // The peer's real photo when there is one
                       // (v1.1.35): the saved file wins (offline),
-                      // else the network URL; the initial letter is
-                      // only the fallback.
+                      // else the network URL; the assigned built-in
+                      // illustration is only the fallback (v1.9.3).
+                      avatarKey: widget.chat.username,
                       imageUrl: headerAvatarUrl,
                       imageFile: headerAvatarPath != null
                           ? File(headerAvatarPath)
@@ -6277,8 +6300,9 @@ class _ChatScreenState extends State<ChatScreen>
   /// Small profile pic(s) of the reader(s) under the last read
   /// message. 1-1: the peer's real photo when there is one
   /// (UserAvatar prefers the saved file, then the URL, then the
-  /// initial letter — same as the header DP); groups: letter
-  /// tiles, since readers' photos are not available there.
+  /// assigned built-in illustration — same as the header DP);
+  /// groups: the same illustration per reader, since readers'
+  /// photos are not available there.
   Widget _readAvatars(ChatMessage m) {
     if (!_isGroup) {
       return UserAvatar(
@@ -6288,6 +6312,7 @@ class _ChatScreenState extends State<ChatScreen>
         online: false,
         imageUrl: _peerAvatarUrl,
         imageFile: _peerAvatarPath != null ? File(_peerAvatarPath!) : null,
+        avatarKey: widget.chat.username,
       );
     }
     if (m.readBy.isEmpty) return const SizedBox.shrink();
@@ -6297,13 +6322,12 @@ class _ChatScreenState extends State<ChatScreen>
         for (final name in m.readBy.take(5))
           Padding(
             padding: const EdgeInsets.only(left: 2),
-            child: CircleAvatar(
+            child: UserAvatar(
+              name: name,
+              color: widget.chat.avatarColor,
               radius: 8,
-              backgroundColor: widget.chat.avatarColor,
-              child: Text(
-                name.isNotEmpty ? name[0].toUpperCase() : '?',
-                style: const TextStyle(fontSize: 9, color: Colors.white),
-              ),
+              online: false,
+              avatarKey: name,
             ),
           ),
       ],

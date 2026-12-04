@@ -377,6 +377,42 @@ class _ShareScreenState extends State<ShareScreen> {
     );
   }
 
+  /// v1.9.2 — auto-reconnect banner (host + viewer, while live):
+  /// "Reconnecting…" in request amber while the share recovers
+  /// from a network drop. Hidden otherwise. Theme colours only,
+  /// % sizes via [Responsive].
+  Widget _reconnectBanner() {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _service.reconnecting,
+      builder: (context, reconnecting, _) {
+        if (!reconnecting || !_live) return const SizedBox.shrink();
+        return Padding(
+          padding: EdgeInsets.only(top: Responsive.hPct(context, 0.012)),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SizedBox(
+                width: Responsive.wPct(context, 0.045),
+                height: Responsive.wPct(context, 0.045),
+                child: const CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: AppColors.requestAmber,
+                ),
+              ),
+              SizedBox(width: Responsive.wPct(context, 0.02)),
+              Text(
+                'Reconnecting…',
+                style: Theme.of(
+                  context,
+                ).textTheme.titleSmall?.copyWith(color: AppColors.requestAmber),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -462,6 +498,9 @@ class _ShareScreenState extends State<ShareScreen> {
             // One short status line per state — only this line
             // rebuilds on the elapsed tick (v1.7.6).
             Center(child: _statusLine()),
+            // v1.9.2 — auto-reconnect: "Reconnecting…" while ICE
+            // restarts after a network drop (Wi-Fi → mobile data).
+            _reconnectBanner(),
             // v1.7.6 — viewer-joined / viewer-left transition
             // (host only): the chip slides + fades in when a
             // viewer joins and out when they leave, instead of
@@ -565,7 +604,23 @@ class _ShareScreenState extends State<ShareScreen> {
                               ? Icons.mic_off_rounded
                               : Icons.mic_rounded,
                           label: muted ? 'Mic off' : 'Mic on',
-                          onPressed: () => _service.toggleMicMute(),
+                          // v1.9.2 — the toggle is honest now: if
+                          // the mic could not be shared the pill
+                          // stays off and we say so (see
+                          // ShareService.toggleMicMute).
+                          onPressed: () async {
+                            final ok = await _service.toggleMicMute();
+                            if (!context.mounted) return;
+                            if (!ok && muted) {
+                              showInfoSnack(
+                                context,
+                                _service.lastError.isNotEmpty
+                                    ? _service.lastError
+                                    : 'Mic could not be shared. '
+                                          'Tap Mic again.',
+                              );
+                            }
+                          },
                           variant: muted
                               ? BuraqPillVariant.neutral
                               : BuraqPillVariant.success,

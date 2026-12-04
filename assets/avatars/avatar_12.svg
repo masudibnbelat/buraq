@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <defs>
+    <clipPath id="fb-clip"><ellipse cx="100" cy="100" rx="62" ry="38"/></clipPath>
+  </defs>
+  <circle cx="100" cy="100" r="100" fill="#ECEFF1"/>
+  <g transform="rotate(-30 100 100)">
+    <ellipse cx="100" cy="100" rx="62" ry="38" fill="#8D4A2F" stroke="#4E342E" stroke-width="4"/>
+    <g clip-path="url(#fb-clip)">
+      <rect x="56" y="58" width="12" height="84" fill="#FFFFFF"/>
+      <rect x="132" y="58" width="12" height="84" fill="#FFFFFF"/>
+      <line x1="84" y1="100" x2="116" y2="100" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+      <g stroke="#FFFFFF" stroke-width="3" stroke-linecap="round">
+        <line x1="90" y1="93" x2="90" y2="107"/>
+        <line x1="98" y1="93" x2="98" y2="107"/>
+        <line x1="106" y1="93" x2="106" y2="107"/>
+        <line x1="114" y1="93" x2="114" y2="107"/>
+      </g>
+    </g>
+  </g>
+</svg>

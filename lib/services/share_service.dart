@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -312,15 +313,32 @@ class ShareService {
   Timer? _remoteTrackTimer;
   bool _remoteTrackSeen = false;
 
-  /// v1.4.14 — dead-connection watchdog (viewer side): once the
-  /// remote track arrived, the old onConnectionState only reacted
-  /// to `failed`, so a host that vanished (swiped away, network
-  /// drop) left the viewer on a frozen frame — the PC sat in
-  /// `disconnected` forever. Now `disconnected` gets a 5 s grace
-  /// (a brief blip recovers), then the share ends; `failed` ends
-  /// at once. The timer is cancelled on `connected` and in
-  /// _cleanup.
-  Timer? _connectionWatchdog;
+  /// v1.9.2 — AUTO-RECONNECT (network handover, CallService
+  /// v1.6.9 pattern): Wi-Fi → mobile data mid-share used to end
+  /// the share (host: error + stop; viewer: ended) because the
+  /// old onConnectionState only knew "5 s grace, then end". Now
+  /// a disconnect triggers an ICE restart + re-offer instead,
+  /// and a connectivity change (Wi-Fi off / mobile data on)
+  /// triggers one at once — the share link/session stays alive
+  /// across the drop and the share resumes when the network
+  /// returns. [reconnecting] drives the "Reconnecting…" UI.
+  /// [_handoverTimer] is the 45 s recovery window (same as
+  /// calls): if ICE never recovers inside it, the share ends
+  /// with 'Connection lost'. [_iceDisconnectedTimer] is the
+  /// 10 s grace for a `disconnected` ICE state (a brief blip
+  /// recovers on its own); [_iceRestartTried] is single-use per
+  /// network (reset on handover, like calls); the 2 s debounce
+  /// in [_iceRestartAttemptedAt] stops the double-fire from
+  /// spending two restarts on one failure.
+  final ValueNotifier<bool> reconnecting = ValueNotifier(false);
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  List<ConnectivityResult> _lastConnectivity = const [];
+  Timer? _handoverTimer;
+  Timer? _iceDisconnectedTimer;
+  bool _iceDisconnected = false;
+  DateTime? _iceRestartAttemptedAt;
+  bool _iceRestartTried = false;
+  static const _handoverWindow = Duration(seconds: 45);
 
   /// v1.4.14 — host capture watchdog: the local screen/camera
   /// track going muted means the OS killed the capture (the
@@ -764,6 +782,7 @@ class ShareService {
       micMuted.value = true;
       cameraEnabled.value = true;
       viewerUsername.value = '';
+      reconnecting.value = false;
       // v1.9.1 — two-way viewer state (see [_cleanup]).
       joinCameraEnabled.value = false;
       joinMicEnabled.value = false;
@@ -780,29 +799,79 @@ class ShareService {
   /// denied at start, or the start-time capture failed) and
   /// renegotiates with the viewer if one is already connected.
   /// Viewer: disables the remote audio track (hearing stops, the
-  /// host is unaffected). Never throws; a failed capture just
-  /// leaves the mic off.
-  Future<void> toggleMicMute() async {
-    if (state.value != ShareState.live) return;
+  /// host is unaffected).
+  ///
+  /// v1.9.2 — HONEST PILL (mic bug, second round): the old code
+  /// flipped the pill from local state alone, so "Mic on" could
+  /// show while no audio was negotiated at all — the start-time
+  /// capture can fail (first offer video-only) and the
+  /// toggle-time re-offer can be silently lost (createOffer /
+  /// send / answer failures were all `catch (_) {}`), while the
+  /// meter still animated (it is a separate AudioRecord). Now
+  /// turning on VERIFIES an enabled audio sender is live on the
+  /// PC ([_verifyMicSending]); if there is none it re-captures
+  /// + renegotiates, and if that still fails the pill stays
+  /// "Mic off" and [lastError] says so. Returns true when the
+  /// requested change took effect, false when turning on
+  /// failed. Never throws.
+  Future<bool> toggleMicMute() async {
+    if (state.value != ShareState.live) return false;
     final turningOn = micMuted.value;
     try {
       if (_roleIsHost) {
         if (turningOn && _localAudioTrack == null) {
           // No mic track yet — capture one now.
           final ok = await _captureMicTrack();
-          if (!ok) return;
+          if (!ok) return false;
         }
         for (final t in _localStream?.getAudioTracks() ?? const []) {
           t.enabled = turningOn;
         }
-        if (!turningOn) micLevel.value = 0;
+        if (!turningOn) {
+          micLevel.value = 0;
+          micMuted.value = true;
+          return true;
+        }
+        if (!await _verifyMicSending()) {
+          // Enabled locally but no audio sender is live on the
+          // PC — re-capture + renegotiate once more; still
+          // nothing means stay off (see the doc above).
+          final ok = await _captureMicTrack();
+          if (!ok || !await _verifyMicSending()) {
+            for (final t in _localStream?.getAudioTracks() ?? const []) {
+              t.enabled = false;
+            }
+            lastError = 'Mic could not be shared. Tap Mic again.';
+            return false;
+          }
+        }
       } else {
         _remoteAudioTrack?.enabled = turningOn;
       }
     } catch (_) {
-      return;
+      return false;
     }
     micMuted.value = !turningOn;
+    return true;
+  }
+
+  /// v1.9.2 — is an enabled mic audio track actually a sender on
+  /// the live PC? No PC yet (no viewer joined) counts as true —
+  /// the track rides the first offer when a viewer joins (see
+  /// [_setupPeerConnection]). A missing/disabled sender with a
+  /// live PC is the "Mic on but nobody hears it" bug.
+  Future<bool> _verifyMicSending() async {
+    final pc = _pc;
+    if (pc == null) return true;
+    try {
+      for (final sender in await pc.getSenders()) {
+        final track = sender.track;
+        if (track != null && track.kind == 'audio' && track.enabled) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
   }
 
   /// The host's local mic track, if one was captured (null while
@@ -878,29 +947,46 @@ class ShareService {
       } catch (_) {}
       return false;
     }
-    await _renegotiate();
-    return true;
+    // v1.9.2: the caller needs to know whether the re-offer
+    // actually went out — a silent failure here was the mic bug.
+    return _renegotiate();
   }
 
   /// Re-offer the current tracks to the connected viewer (host
   /// only, after a track was added mid-share — the mic turned on
   /// late). The viewer answers a re-offer exactly like the first
   /// one ([_handleOffer]), so no viewer change was needed.
-  Future<void> _renegotiate() async {
+  ///
+  /// v1.9.2 — returns whether the offer was created and handed
+  /// to the signal layer, retrying up to 3 times: the old
+  /// fire-and-forget version swallowed createOffer failures, so
+  /// a lost re-offer left the pill on "Mic on" with no audio
+  /// ever reaching the viewer. No PC yet (no viewer joined) is
+  /// not a failure — the track rides the first offer instead.
+  Future<bool> _renegotiate() async {
     final pc = _pc;
     if (pc == null || !_roleIsHost || state.value != ShareState.live) {
-      return;
+      return true;
     }
-    try {
-      final offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      _sendSignal({
-        'kind': 'share-offer',
-        'room_id': session?.roomId ?? '',
-        'sdp': offer.toMap(),
-        'from': _myUsername,
-      });
-    } catch (_) {}
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        _sendSignal({
+          'kind': 'share-offer',
+          'room_id': session?.roomId ?? '',
+          'sdp': offer.toMap(),
+          'from': _myUsername,
+        });
+        return true;
+      } catch (_) {
+        if (attempt < 2) {
+          await Future.delayed(const Duration(milliseconds: 600));
+        }
+      }
+    }
+    print('Buraq: share re-offer failed after 3 attempts');
+    return false;
   }
 
   /// v1.9.1 — two-way viewer: the VIEWER re-offers after adding
@@ -909,13 +995,29 @@ class ShareService {
   /// offer/answer exchange as the first offer, just initiated
   /// from the other side. Never throws; a failed renegotiation
   /// just leaves the viewer watch-only.
-  Future<void> _renegotiateAsViewer() async {
+  ///
+  /// v1.9.2 — AUTO-RECONNECT: with [iceRestart] the re-offer
+  /// carries the legacy `IceRestart` mandatory key (CallService
+  /// v1.6.0 lesson — a flat `iceRestart` key is silently
+  /// dropped by the plugin), so the host's answer re-gathers
+  /// ICE on the new network instead of re-offering the dead
+  /// pair.
+  Future<void> _renegotiateAsViewer({bool iceRestart = false}) async {
     final pc = _pc;
     if (pc == null || _roleIsHost || state.value != ShareState.live) {
       return;
     }
     try {
-      final offer = await pc.createOffer();
+      final offer = iceRestart
+          ? await pc.createOffer({
+              'mandatory': {
+                'OfferToReceiveAudio': true,
+                'OfferToReceiveVideo': true,
+                'IceRestart': true,
+              },
+              'optional': [],
+            })
+          : await pc.createOffer();
       await pc.setLocalDescription(offer);
       _sendSignal({
         'kind': 'share-offer',
@@ -947,6 +1049,186 @@ class ShareService {
         'from': _myUsername,
       });
     } catch (_) {}
+  }
+
+  // -- auto-reconnect (v1.9.2, CallService v1.6.9 pattern) --------
+
+  /// ICE restart after a failure or a network handover.
+  /// Mirrors CallService._tryIceRestartOrEnd: the failure that
+  /// spends the restart arrives twice (onIceConnectionState
+  /// `failed` + onConnectionState `failed`), so a retry within
+  /// 2 s of the last attempt is the same failure, not a failed
+  /// restart. The restart is single-use per network — a second
+  /// failure after it means the network really is gone, so the
+  /// share ends (see [_endAfterFailedReconnect]); a handover
+  /// resets the flag for a fresh restart on the new network.
+  Future<void> _tryIceRestartOrEnd() async {
+    if (state.value != ShareState.live || _pc == null) return;
+    final now = DateTime.now();
+    if (_iceRestartAttemptedAt != null &&
+        now.difference(_iceRestartAttemptedAt!) < const Duration(seconds: 2)) {
+      return;
+    }
+    if (_iceRestartTried) {
+      await _endAfterFailedReconnect();
+      return;
+    }
+    _iceRestartAttemptedAt = now;
+    _iceRestartTried = true;
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
+    reconnecting.value = true;
+    _armHandoverTimeout();
+    if (_roleIsHost) {
+      await _doIceRestart();
+    } else {
+      await _renegotiateAsViewer(iceRestart: true);
+    }
+  }
+
+  /// Host-side ICE restart (CallService v1.6.0 pattern): fresh
+  /// TURN credentials + a fresh offer with the legacy `IceRestart`
+  /// mandatory key — flutter_webrtc 1.7.0 only reads `mandatory` /
+  /// `optional` sub-maps, a flat `iceRestart` key is silently
+  /// dropped, so a plain re-offer would NOT restart ICE. The
+  /// viewer answers it exactly like the first offer.
+  Future<void> _doIceRestart() async {
+    final pc = _pc;
+    if (pc == null || !_roleIsHost || state.value != ShareState.live) return;
+    try {
+      try {
+        await pc.setConfiguration({
+          'iceServers': TurnCredentials.iceServers(),
+          'iceTransportPolicy': 'all',
+          'sdpSemantics': 'unified-plan',
+        });
+      } catch (_) {}
+      final offer = await pc.createOffer({
+        'mandatory': {
+          'OfferToReceiveAudio': true,
+          'OfferToReceiveVideo': true,
+          'IceRestart': true,
+        },
+        'optional': [],
+      });
+      await pc.setLocalDescription(offer);
+      _sendSignal({
+        'kind': 'share-offer',
+        'room_id': session?.roomId ?? '',
+        'sdp': offer.toMap(),
+        'from': _myUsername,
+      });
+    } catch (_) {
+      print('Buraq: share ICE restart offer failed');
+    }
+  }
+
+  /// Recovery window for a live share whose ICE died (45 s, same
+  /// as calls): cancelled the moment ICE reports connected again
+  /// (see the state handlers). If the window expires with the
+  /// share still reconnecting, the share ends with 'Connection
+  /// lost' instead of hanging on a frozen frame forever.
+  void _armHandoverTimeout() {
+    _handoverTimer?.cancel();
+    _handoverTimer = Timer(_handoverWindow, () {
+      if (state.value != ShareState.live) return;
+      if (!reconnecting.value) return;
+      unawaited(_endAfterFailedReconnect());
+    });
+  }
+
+  Future<void> _endAfterFailedReconnect() async {
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    reconnecting.value = false;
+    if (_roleIsHost) {
+      lastError = 'Connection lost. Check your connection and try again.';
+      state.value = ShareState.error;
+      await stopShare();
+    } else {
+      lastError = 'Connection lost. The share ended.';
+      await _cleanup();
+      state.value = ShareState.ended;
+      session = null;
+      incomingInvite.value = null;
+    }
+  }
+
+  /// Network handover watch (CallService v1.6.9): watches the
+  /// network for the whole live share (started in
+  /// [_setupPeerConnection], cancelled in [_cleanup] — never
+  /// leaked past the share). [_lastConnectivity] is the baseline
+  /// the first event is compared against, so subscribing never
+  /// fires a spurious restart for the network the share already
+  /// runs on. There is deliberately NO "is live" check here:
+  /// joinShare starts the watch inside [_setupPeerConnection]
+  /// BEFORE it sets state=live, so such a check would depend on
+  /// the checkConnectivity() future landing after that line —
+  /// timing luck. The live guard lives in
+  /// [_onConnectivityChanged] instead (state + PC), and
+  /// [_cleanup] cancels the subscription on every stop.
+  Future<void> _startConnectivityWatch() async {
+    await _connectivitySub?.cancel();
+    _connectivitySub = null;
+    try {
+      _lastConnectivity = await Connectivity().checkConnectivity();
+    } catch (_) {
+      _lastConnectivity = const [];
+    }
+    _connectivitySub = Connectivity().onConnectivityChanged.listen(
+      _onConnectivityChanged,
+    );
+  }
+
+  static bool _sameConnectivity(
+    List<ConnectivityResult> a,
+    List<ConnectivityResult> b,
+  ) => a.length == b.length && a.every(b.contains);
+
+  /// A connectivity event while a share is live (v1.9.2).
+  void _onConnectivityChanged(List<ConnectivityResult> results) {
+    if (state.value != ShareState.live || _pc == null) return;
+    if (_sameConnectivity(results, _lastConnectivity)) return;
+    _lastConnectivity = results;
+    final online = results.any((r) => r != ConnectivityResult.none);
+    if (!online) {
+      // Network gone entirely: no new TURN allocation is
+      // possible yet. ICE will go disconnected; when a usable
+      // network returns this fires again and the handover below
+      // runs then.
+      print('Buraq: share connectivity lost — waiting for a network');
+      return;
+    }
+    print('Buraq: share network handover to $results — fresh ICE restart');
+    _onNetworkHandover();
+  }
+
+  /// The network changed under a live share (v1.9.2): the local
+  /// IP changed, so the old TURN allocation and the old candidate
+  /// pairs are dead — only a fresh gather on the new network can
+  /// re-pair. The restart spent on the OLD network must not block
+  /// recovery on the new one, so the flags are reset for a FRESH
+  /// restart — and the stale disconnected grace timer is
+  /// cancelled so it cannot end the share inside the fresh 45 s
+  /// window. The 2 s debounce is kept: a handover arriving
+  /// within 2 s of the last attempt is the same failure the
+  /// in-flight restart already covers.
+  void _onNetworkHandover() {
+    if (state.value != ShareState.live || _pc == null) return;
+    final lastAttempt = _iceRestartAttemptedAt;
+    if (lastAttempt != null &&
+        DateTime.now().difference(lastAttempt) < const Duration(seconds: 2)) {
+      return;
+    }
+    _iceRestartTried = false;
+    _iceRestartAttemptedAt = null;
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
+    unawaited(_tryIceRestartOrEnd());
   }
 
   /// v1.9.1 — the viewer's own published camera/mic (two-way).
@@ -1402,37 +1684,64 @@ class ShareService {
       }
     };
     _pc!.onConnectionState = (state) {
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        lastError =
-            'Connection failed. Check your connection and '
-            'try again.';
-        this.state.value = ShareState.error;
-        unawaited(stopShare());
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        _iceDisconnectedTimer?.cancel();
+        _iceDisconnectedTimer = null;
+        _iceDisconnected = false;
+        _handoverTimer?.cancel();
+        _handoverTimer = null;
+        reconnecting.value = false;
+      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        // v1.9.2: ICE gave up — restart instead of ending (the
+        // old code ended the share here, so a Wi-Fi → mobile
+        // data switch killed it).
+        unawaited(_tryIceRestartOrEnd());
       } else if (state ==
           RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
-        // v1.4.14: the host vanished (swiped away / network drop)
-        // — the old code ignored `disconnected` entirely, so the
-        // viewer froze on the last frame. 5 s grace for a blip,
-        // then the share is over (viewers: ended, not error —
-        // the host simply stopped; host: error, it was not us).
-        _connectionWatchdog?.cancel();
-        _connectionWatchdog = Timer(const Duration(seconds: 5), () async {
-          if (this.state.value != ShareState.live) return;
-          if (_roleIsHost) {
-            lastError = 'Connection to the viewer was lost.';
-            this.state.value = ShareState.error;
-            await stopShare();
-          } else {
-            await _cleanup();
-            this.state.value = ShareState.ended;
-            session = null;
-            incomingInvite.value = null;
+        // v1.9.2: the network dropped or changed — show
+        // Reconnecting… and give ICE 10 s to recover on its own
+        // before spending the restart.
+        reconnecting.value = true;
+        _iceDisconnected = true;
+        _iceDisconnectedTimer?.cancel();
+        _iceDisconnectedTimer = Timer(const Duration(seconds: 10), () {
+          if (this.state.value == ShareState.live && _iceDisconnected) {
+            unawaited(_tryIceRestartOrEnd());
           }
         });
-      } else if (state ==
-          RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        _connectionWatchdog?.cancel();
       }
+    };
+    // v1.9.2 — ICE state mirrors CallService: `failed` spends
+    // the restart at once; `disconnected` gets the same 10 s
+    // grace; any live state cancels the timers + the banner.
+    _pc!.onIceConnectionState = (state) {
+      if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        _iceDisconnected = false;
+        _iceDisconnectedTimer?.cancel();
+        _iceDisconnectedTimer = null;
+        if (this.state.value == ShareState.live) {
+          unawaited(_tryIceRestartOrEnd());
+        }
+        return;
+      }
+      if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        if (this.state.value != ShareState.live) return;
+        reconnecting.value = true;
+        _iceDisconnected = true;
+        _iceDisconnectedTimer?.cancel();
+        _iceDisconnectedTimer = Timer(const Duration(seconds: 10), () {
+          if (this.state.value == ShareState.live && _iceDisconnected) {
+            unawaited(_tryIceRestartOrEnd());
+          }
+        });
+        return;
+      }
+      _iceDisconnected = false;
+      _iceDisconnectedTimer?.cancel();
+      _iceDisconnectedTimer = null;
+      _handoverTimer?.cancel();
+      _handoverTimer = null;
+      reconnecting.value = false;
     };
     _pc!.onRemoveTrack = (stream, track) {
       // v1.4.14: the host's track was removed — the video is gone
@@ -1444,6 +1753,9 @@ class ShareService {
         incomingInvite.value = null;
       }
     };
+    // v1.9.2 — network handover watch for the whole live share
+    // (host + viewer); cancelled in [_cleanup].
+    unawaited(_startConnectivityWatch());
     if (host) {
       await _captureLocal();
       // Capture BEFORE adding tracks (v1.4.12): the old order could
@@ -1556,7 +1868,10 @@ class ShareService {
           _pendingOffer = sdp;
           return;
         }
-        await _handleOffer(sdp);
+        // v1.9.2: an offer after the first answer is a re-offer
+        // (host mic on late / ICE restart) — its failure must not
+        // end the share (see [_handleOffer]).
+        await _handleOffer(sdp, reoffer: _remoteDescriptionSet);
       case 'share-answer':
         // v1.9.1 — BOTH roles now: the host's answer to a viewer
         // re-offer lands here too (two-way), exactly like the
@@ -1632,7 +1947,16 @@ class ShareService {
   /// any ICE queued while it was missing, then answer. Errors are
   /// surfaced (lastError + error state) instead of swallowed — the
   /// old `catch (_) {}` left the viewer on a black LIVE box.
-  Future<void> _handleOffer(Map<String, dynamic> sdp) async {
+  ///
+  /// v1.9.2 — [reoffer]: a mid-share re-offer (the host turned
+  /// the mic on late, or restarted ICE) failing must NOT end the
+  /// share — the existing connection keeps working without the
+  /// new track, and ending here would kick the viewer out for a
+  /// renegotiation glitch. Only the FIRST offer failure ends it.
+  Future<void> _handleOffer(
+    Map<String, dynamic> sdp, {
+    bool reoffer = false,
+  }) async {
     if (_pc == null) {
       _pendingOffer = sdp;
       return;
@@ -1652,6 +1976,10 @@ class ShareService {
         'from': _myUsername,
       });
     } catch (e) {
+      if (reoffer) {
+        print('Buraq: share re-offer failed ($e) — keeping the live share');
+        return;
+      }
       lastError = 'Could not join the share ($e). Try again.';
       await stopShare();
       // stopShare sets state=ended — put the error back after it.
@@ -1677,6 +2005,14 @@ class ShareService {
     _pendingOffer = null;
     _remoteTrackSeen = false;
     _remoteTrackTimer?.cancel();
+    // v1.9.2 — a viewer leaving must not leave a stale
+    // Reconnecting… banner or a handover timer behind.
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
+    reconnecting.value = false;
     peerUsername = '';
     viewerUsername.value = '';
     // v1.9.1 — two-way: the viewer is gone, so their PiP + mic
@@ -1719,8 +2055,16 @@ class ShareService {
   Future<void> _cleanup() async {
     _elapsedTimer?.cancel();
     _remoteTrackTimer?.cancel();
-    _connectionWatchdog?.cancel();
     _captureWatchdog?.cancel();
+    // v1.9.2 — reconnect machinery stops with the share.
+    await _connectivitySub?.cancel();
+    _connectivitySub = null;
+    _handoverTimer?.cancel();
+    _handoverTimer = null;
+    _iceDisconnectedTimer?.cancel();
+    _iceDisconnectedTimer = null;
+    _iceDisconnected = false;
+    reconnecting.value = false;
     _pendingIce.clear();
     _remoteDescriptionSet = false;
     _pendingOffer = null;

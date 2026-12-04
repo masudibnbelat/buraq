@@ -14,6 +14,7 @@ import '../config/api_config.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/builtin_avatar.dart';
 import '../services/chat_pins.dart';
 import '../services/friend_requests.dart';
 import '../services/group_meta.dart';
@@ -23,6 +24,8 @@ import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
+import 'avatar_picker_sheet.dart';
+import 'avatar_viewer.dart';
 import 'group_call_screen.dart';
 import 'media_gallery_panel.dart';
 import 'profile_screen.dart';
@@ -511,10 +514,32 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       return;
     }
     // Gallery: the shared inbox panel (single-pick, newest
-    // first). Camera: image_picker as before. Either way the
-    // bytes below go through the same convert + upload path.
+    // first). Camera: image_picker as before. Avatar: one of
+    // the 12 built-in illustrations, rasterized to PNG here so
+    // it goes through the same convert + upload path as a real
+    // photo (v1.9.3) — the server stores it as the group
+    // photo, so every member sees it. Either way the bytes
+    // below go through the same convert + upload path.
     Uint8List bytes;
-    if (choice == 'gallery') {
+    if (choice == 'avatar') {
+      final asset = await showBuiltinAvatarPicker(
+        context,
+        // Pre-select the illustration this group already
+        // shows when it has no photo.
+        currentAsset: _photoUrl == null
+            ? builtinAvatarAssetFor(_groupId)
+            : null,
+      );
+      if (asset == null || !mounted) return;
+      final png = await renderBuiltinAvatarPng(asset);
+      if (png == null) {
+        if (mounted) {
+          showInfoSnack(context, 'Could not read that avatar. Try again.');
+        }
+        return;
+      }
+      bytes = png;
+    } else if (choice == 'gallery') {
       final entity = await _pickGroupPhotoFromGallery();
       if (entity == null || !mounted) return;
       final file = await entity.loadFile();
@@ -583,8 +608,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   /// Photo source sheet (v1.9.0): big tiles in the New chat
   /// sheet's language — was plain ListTiles (Choose from
   /// gallery / Take a photo). Same return contract as the old
-  /// sheet: 'gallery' | 'camera' | 'remove' (only when a
-  /// photo is set), null on dismiss.
+  /// sheet: 'gallery' | 'camera' | 'avatar' (v1.9.3: pick one
+  /// of the 12 built-in illustrations) | 'remove' (only when
+  /// a photo is set), null on dismiss.
   Future<String?> _showPhotoSourceSheet() {
     return showModalBottomSheet<String>(
       context: context,
@@ -647,6 +673,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                   onTap: () => Navigator.pop(ctx, 'camera'),
                 ),
               ),
+              const SizedBox(height: 12),
+              SlideFadeIn(
+                delay: const Duration(milliseconds: 100),
+                child: _photoSourceTile(
+                  ctx,
+                  icon: Icons.face_rounded,
+                  title: 'Choose an avatar',
+                  subtitle: 'Built-in illustrations',
+                  onTap: () => Navigator.pop(ctx, 'avatar'),
+                ),
+              ),
               if (_photoUrl != null) ...[
                 const SizedBox(height: 12),
                 SlideFadeIn(
@@ -655,7 +692,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     ctx,
                     icon: Icons.delete_rounded,
                     title: 'Remove photo',
-                    subtitle: 'Back to the group icon',
+                    subtitle: 'Back to the built-in avatar',
                     danger: true,
                     onTap: () => Navigator.pop(ctx, 'remove'),
                   ),
@@ -930,29 +967,43 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             // v1.4.16 header: BIG image, name, member count,
             // then Message | Audio call | Video call round icons.
             // The photo is the same GroupAvatar the chat list and
-            // the inbox header use (v1.8.9) — tap it (or the
-            // 'Change group photo' row below) to change it.
+            // the inbox header use (v1.8.9). Tap the photo to
+            // open it full screen (v1.9.4) — Back + Save; the
+            // camera badge (and the 'Change group photo' row
+            // below) still changes the photo.
             ScaleTransition(
               scale: _avatarIn,
               child: FadeTransition(
                 opacity: _avatarIn,
                 child: Center(
                   child: GestureDetector(
-                    onTap: _changePhoto,
+                    onTap: () => openProfilePhotoViewer(
+                      context,
+                      displayName: _displayName,
+                      imageUrl: _photoUrl,
+                      avatarKey: _groupId,
+                    ),
                     child: Stack(
                       clipBehavior: Clip.none,
                       children: [
-                        GroupAvatar(imageUrl: _photoUrl, radius: 64),
+                        GroupAvatar(
+                          imageUrl: _photoUrl,
+                          radius: 64,
+                          avatarKey: _groupId,
+                        ),
                         Positioned(
                           right: 0,
                           bottom: 0,
-                          child: CircleAvatar(
-                            radius: 16,
-                            backgroundColor: scheme.primary,
-                            child: Icon(
-                              Icons.camera_alt_rounded,
-                              size: 16,
-                              color: scheme.onPrimary,
+                          child: GestureDetector(
+                            onTap: _changePhoto,
+                            child: CircleAvatar(
+                              radius: 16,
+                              backgroundColor: scheme.primary,
+                              child: Icon(
+                                Icons.camera_alt_rounded,
+                                size: 16,
+                                color: scheme.onPrimary,
+                              ),
                             ),
                           ),
                         ),
@@ -1139,6 +1190,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                                   name: _meta?.nicknames[u] ?? u,
                                   color: Colors.teal,
                                   imageUrl: ApiClient().avatarUrl(u),
+                                  avatarKey: u,
                                 ),
                               ),
                               title: Text(
@@ -1633,6 +1685,7 @@ class _FriendPickDialogState extends State<FriendPickDialog> {
                   color: scheme.primary,
                   radius: math.min(Responsive.wPct(ctx, 0.06), 24.0),
                   imageUrl: ApiClient().avatarUrl(u),
+                  avatarKey: u,
                 ),
                 SizedBox(width: Responsive.wPct(ctx, 0.035)),
                 Expanded(

@@ -11,8 +11,9 @@ import '../services/auth_service.dart';
 import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
 import '../services/group_call_service.dart';
-import '../services/group_meta.dart';
+import '../services/chat_mute.dart';
 import '../services/chat_service.dart';
+import '../services/group_meta.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/local_db.dart';
@@ -1635,6 +1636,13 @@ class _ChatListPageState extends State<ChatListPage>
         if (isGroupMsg && msg.groupId != null) {
           try {
             muted = (await GroupMeta.load(msg.groupId!)).muted;
+          } catch (_) {}
+        } else if (!isGroupMsg) {
+          // Muted 1-1 chat (v1.9.3): the same local per-chat
+          // mute as groups — the profile's Mute chat card
+          // sets it (ChatMute, the 1-1 twin of GroupMeta).
+          try {
+            muted = await ChatMute.isMuted(from);
           } catch (_) {}
         }
         if (!muted) {
@@ -3660,7 +3668,11 @@ class _ChatListPageState extends State<ChatListPage>
           // teal + group icon the inbox header and the group
           // profile show. The old teal CircleAvatar here was one
           // of the three different renderings.
-          ? GroupAvatar(imageUrl: chat.avatarUrl, radius: avatarRadius)
+          ? GroupAvatar(
+              imageUrl: chat.avatarUrl,
+              radius: avatarRadius,
+              avatarKey: chat.groupId,
+            )
           // v1.1.26: the photo URL finally reaches the inbox tile —
           // the old code never passed imageUrl here, so only the
           // initial letter ever showed. v1.1.27: the SAVED file

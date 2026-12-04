@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <defs>
+    <clipPath id="ball-clip"><circle cx="100" cy="100" r="48"/></clipPath>
+  </defs>
+  <circle cx="100" cy="100" r="100" fill="#ECEFF1"/>
+  <circle cx="100" cy="100" r="48" fill="#FFFFFF" stroke="#1B5E20" stroke-width="4"/>
+  <g clip-path="url(#ball-clip)">
+    <polygon points="100,80 117,93 111,114 89,114 83,93" fill="#1B5E20"/>
+    <polygon points="60,64 76,58 84,70 74,82 60,78" fill="#1B5E20"/>
+    <polygon points="140,64 124,58 116,70 126,82 140,78" fill="#1B5E20"/>
+    <polygon points="60,136 76,142 84,130 74,118 60,122" fill="#1B5E20"/>
+    <polygon points="140,136 124,142 116,130 126,118 140,122" fill="#1B5E20"/>
+    <polygon points="100,54 112,60 110,72 90,72 88,60" fill="#1B5E20"/>
+    <polygon points="100,146 112,140 110,128 90,128 88,140" fill="#1B5E20"/>
+    <g stroke="#1B5E20" stroke-width="3">
+      <line x1="100" y1="80" x2="100" y2="60"/>
+      <line x1="83" y1="93" x2="68" y2="84"/>
+      <line x1="117" y1="93" x2="132" y2="84"/>
+      <line x1="89" y1="114" x2="80" y2="128"/>
+      <line x1="111" y1="114" x2="120" y2="128"/>
+    </g>
+  </g>
+</svg>

@@ -198,6 +198,13 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
 
   Widget _callBody(ColorScheme scheme) {
     final peers = _svc.peerUsernames;
+    // v1.9.2: % sizes, same rule as the 1-1 call screen — the
+    // red End button is 1.3x the other buttons (see
+    // calls_screen.dart [_endButtonSize] for why 1.3x fits the
+    // row on narrow phones). The icon is 46% of its button.
+    final width = MediaQuery.sizeOf(context).width;
+    final buttonSize = (width * 0.15).clamp(48.0, 64.0);
+    final endSize = (buttonSize * 1.3).clamp(62.0, 84.0);
     return Column(
       children: [
         Padding(
@@ -316,6 +323,8 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
               _roundBtn(
                 icon: Icons.mic_off_rounded,
                 active: _svc.isMuted.value,
+                size: buttonSize,
+                iconSize: buttonSize * 0.46,
                 onTap: () async {
                   await _svc.toggleMute();
                   setState(() {});
@@ -326,6 +335,8 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
                 _roundBtn(
                   icon: Icons.videocam_off_rounded,
                   active: !_svc.isVideoOn.value,
+                  size: buttonSize,
+                  iconSize: buttonSize * 0.46,
                   onTap: () async {
                     await _svc.toggleVideo();
                     setState(() {});
@@ -334,13 +345,18 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
                 const SizedBox(width: 12),
                 _roundBtn(
                   icon: Icons.switch_camera_rounded,
+                  size: buttonSize,
+                  iconSize: buttonSize * 0.46,
                   onTap: () => _svc.switchCamera(),
                 ),
                 const SizedBox(width: 12),
               ],
+              // v1.9.2: End is 1.3x the other buttons.
               _roundBtn(
                 icon: Icons.call_end_rounded,
                 background: Colors.red,
+                size: endSize,
+                iconSize: endSize * 0.46,
                 onTap: _leave,
               ),
             ],
@@ -355,18 +371,21 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
     required VoidCallback onTap,
     bool active = false,
     Color? background,
+    double size = 56,
+    double iconSize = 24,
   }) {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        width: 56,
-        height: 56,
+        width: size,
+        height: size,
         decoration: BoxDecoration(
           color: background ?? (active ? Colors.white : Colors.white24),
           shape: BoxShape.circle,
         ),
         child: Icon(
           icon,
+          size: iconSize,
           color: background != null
               ? Colors.white
               : active

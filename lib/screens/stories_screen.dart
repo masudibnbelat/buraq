@@ -2113,6 +2113,7 @@ class _BuddiesTabState extends State<_BuddiesTab>
       radius: _avatarRadius(context),
       imageUrl: buddy.hasAvatar ? ApiClient().avatarUrl(buddy.username) : null,
       imageFile: buddy.avatarPath != null ? File(buddy.avatarPath!) : null,
+      avatarKey: buddy.username,
     );
     return InkWell(
       onTap: () => _openBuddyChat(buddy),
@@ -2604,6 +2605,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                   imageUrl: v.hasAvatar
                       ? ApiClient().avatarUrl(v.username)
                       : null,
+                  avatarKey: v.username,
                 ),
                 title: Text(v.displayName),
                 subtitle: Text('@${v.username}'),
