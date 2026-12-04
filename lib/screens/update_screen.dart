@@ -409,8 +409,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 const SizedBox(height: 12),
                 // Live speed readout (v1.6.13): downloaded / total
                 // + MB/s, so the user can see the download is fast.
+                // v1.8.3: before the first byte, say what is
+                // happening — "0.0 MB · 0 B/s" looked dead while
+                // the app was still connecting to GitHub.
                 Text(
-                  _totalBytes > 0
+                  _receivedBytes == 0
+                      ? 'Connecting to GitHub…'
+                      : _totalBytes > 0
                       ? '${_mbLabel(_receivedBytes)} / ${_mbLabel(_totalBytes)} · ${_speedLabel()}'
                       : '${_mbLabel(_receivedBytes)} · ${_speedLabel()}',
                   textAlign: TextAlign.center,

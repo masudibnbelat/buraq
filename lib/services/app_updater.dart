@@ -823,6 +823,20 @@ class AppUpdater {
   /// and whether it accepts Range requests.
   static const _probeTimeout = Duration(seconds: 15);
 
+  /// Stall watchdog (v1.8.3): `client.send().timeout()` only
+  /// bounds waiting for the response HEADERS — the body stream
+  /// after that has no timeout at all. On flaky mobile data a
+  /// connection can stall mid-download (no chunks, no error, no
+  /// close) and `await for` hangs FOREVER: progress stays 0%,
+  /// no error ever appears, the install dialog never comes
+  /// (seen on v1.8.0 → v1.8.2, 44 MB at 0 B/s). A stream that
+  /// delivers nothing for this long is dead — abort it, so the
+  /// caller falls back / fails fast with a visible error and a
+  /// retry instead of hanging. 30 s is far above any healthy
+  /// chunk gap even on slow mobile data (a chunk lands every
+  /// second or two at 26 KB/s).
+  static const _streamStallTimeout = Duration(seconds: 30);
+
   Future<_UrlProbe> _probeUrl(http.Client client, String url) async {
     var current = Uri.parse(url);
     var contentLength = -1;
@@ -929,7 +943,11 @@ class AppUpdater {
     final sink = file.openWrite();
     final buffer = BytesBuilder();
     try {
-      await for (final chunk in res.stream) {
+      // v1.8.3: stall watchdog — a stream with no chunk for
+      // 30 s throws here instead of hanging forever (see
+      // _streamStallTimeout); the caller falls back / fails
+      // with a visible error.
+      await for (final chunk in res.stream.timeout(_streamStallTimeout)) {
         buffer.add(chunk);
         written += chunk.length;
         onBytes(chunk.length);
@@ -969,7 +987,8 @@ class AppUpdater {
     final sink = file.openWrite();
     final buffer = BytesBuilder();
     try {
-      await for (final chunk in res.stream) {
+      // v1.8.3: stall watchdog, same as the segment download.
+      await for (final chunk in res.stream.timeout(_streamStallTimeout)) {
         buffer.add(chunk);
         received += chunk.length;
         onBytes(chunk.length);
