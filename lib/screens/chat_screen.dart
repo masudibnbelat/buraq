@@ -1808,8 +1808,15 @@ class _ChatScreenState extends State<ChatScreen>
     final jumpId = await Navigator.push<String?>(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            ProfileScreen(username: widget.chat.username, fromChat: true),
+        builder: (_) => ProfileScreen(
+          username: widget.chat.username,
+          fromChat: true,
+          // v1.9.10: seed the DP from the ChatItem Home built
+          // (cached hasAvatar + saved file) so the first paint
+          // shows the real photo, never the illustration.
+          initialAvatarUrl: widget.chat.avatarUrl,
+          initialAvatarPath: widget.chat.avatarPath,
+        ),
       ),
     );
     if (jumpId != null && jumpId.isNotEmpty && mounted) {

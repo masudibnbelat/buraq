@@ -34,8 +34,16 @@ class PhotoEditorScreen extends StatefulWidget {
     super.key,
     required this.imagePath,
     this.title = 'Send photo',
+    this.squareCropOnly = false,
   });
   final String imagePath;
+
+  /// Square-crop-only mode (v1.9.9, profile photos): the editor
+  /// opens straight into crop mode locked to a 1:1 square — no
+  /// pen, no caption, no Send. Applying the crop returns the
+  /// cropped file at once (PhotoEditResult.path); X / back
+  /// cancels with null.
+  final bool squareCropOnly;
 
   /// App bar title — 'Send photo' when it is the send flow,
   /// 'Edit photo' when the full-screen preview opens it just
@@ -76,6 +84,12 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   void initState() {
     super.initState();
     _basePath = widget.imagePath;
+    // Square-crop-only mode (v1.9.9): straight into crop mode
+    // locked to 1:1 — the frame is centred once the dims load.
+    if (widget.squareCropOnly) {
+      _cropMode = true;
+      _cropAspect = 1.0;
+    }
     _loadDims();
   }
 
@@ -88,6 +102,9 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         _imgW = decoded.width;
         _imgH = decoded.height;
       });
+      // Square-crop-only mode: centre the largest true square
+      // now the dims are known (see _aspectRect).
+      if (widget.squareCropOnly) _setAspect(1.0);
     } catch (_) {
       return;
     }
@@ -115,26 +132,44 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     disp.top + _cropRect.bottom * disp.height,
   );
 
+  /// Centre a rect of [aspect] (width / height in IMAGE pixels)
+  /// inside [frame]. The aspect math uses the image dimensions:
+  /// fraction width and height are measured against different
+  /// display lengths, so `h = w / aspect` in fractions is only
+  /// a true ratio when the photo is square — for a portrait or
+  /// landscape photo the old formula cropped 1:2 instead of
+  /// 1:1. With pixel dims: h = w * imgW / (aspect * imgH).
+  Rect _aspectRect(Rect frame, double aspect) {
+    final w = _imgW;
+    final h = _imgH;
+    final k = (w == null || h == null || w == 0 || h == 0) ? 1.0 : w / h;
+    final c = frame.center;
+    var fw = frame.width;
+    var fh = fw * k / aspect;
+    if (fh > frame.height) {
+      fh = frame.height;
+      fw = fh * aspect / k;
+    }
+    return Rect.fromCenter(center: c, width: fw, height: fh);
+  }
+
   void _setAspect(double? aspect) {
     setState(() {
       _cropAspect = aspect;
       if (aspect == null) return;
-      // Centre a rect of this aspect inside the current frame.
-      final c = _cropRect.center;
-      var w = _cropRect.width;
-      var h = w / aspect;
-      if (h > _cropRect.height) {
-        h = _cropRect.height;
-        w = h * aspect;
-      }
-      _cropRect = Rect.fromCenter(center: c, width: w, height: h);
+      _cropRect = _aspectRect(_cropRect, aspect);
     });
   }
 
   void _resetCrop() {
     setState(() {
       _cropRect = const Rect.fromLTRB(0, 0, 1, 1);
-      _cropAspect = null;
+      // Square-crop-only mode stays locked to 1:1 — reset
+      // re-centres the largest square instead of freeing it.
+      _cropAspect = widget.squareCropOnly ? 1.0 : null;
+      if (widget.squareCropOnly) {
+        _cropRect = _aspectRect(_cropRect, 1.0);
+      }
     });
   }
 
@@ -185,6 +220,15 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     );
     await out.create(recursive: true);
     await out.writeAsBytes(img.encodePng(cropped));
+    // Square-crop-only mode (v1.9.9): the cropped square is
+    // the result — return it at once instead of staying in
+    // the editor (no pen / caption / Send in this mode).
+    if (widget.squareCropOnly) {
+      if (mounted) {
+        Navigator.pop(context, (path: out.path, caption: ''));
+      }
+      return;
+    }
     if (!mounted) return;
     setState(() {
       _basePath = out.path;
@@ -269,18 +313,9 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     }
     final aspect = _cropAspect;
     if (aspect != null && _cropHandle != 4) {
-      final c = r.center;
-      var w = r.width;
-      var h = w / aspect;
-      if (h > r.height) {
-        h = r.height;
-        w = h * aspect;
-      }
-      r = Rect.fromCenter(
-        center: c,
-        width: w,
-        height: h,
-      ).intersect(const Rect.fromLTRB(0, 0, 1, 1));
+      // True ratio in image pixels (see _aspectRect) — the
+      // frame stays square on screen while it is dragged.
+      r = _aspectRect(r, aspect).intersect(const Rect.fromLTRB(0, 0, 1, 1));
     }
     setState(() => _cropRect = r);
   }
@@ -313,6 +348,10 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
 
   /// Crop toolbar (v1.4.36): aspect presets + Apply / Reset /
   /// Cancel. Drag a corner to resize, drag inside to move.
+  /// Square-crop-only mode (v1.9.9): the ratio is locked to
+  /// 1:1, so no aspect chips — and no Cancel-crop X either
+  /// (the AppBar X cancels the whole flow); Apply returns the
+  /// cropped square at once, labelled 'Use photo'.
   Widget _cropToolbar() {
     const aspects = <String, double?>{
       'Free': null,
@@ -320,26 +359,28 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
       '4:3': 4 / 3,
       '16:9': 16 / 9,
     };
+    final squareOnly = widget.squareCropOnly;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
           children: [
-            for (final e in aspects.entries)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: ChoiceChip(
-                  label: Text(e.key),
-                  selected: _cropAspect == e.value,
-                  onSelected: (_) => _setAspect(e.value),
+            if (!squareOnly)
+              for (final e in aspects.entries)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: ChoiceChip(
+                    label: Text(e.key),
+                    selected: _cropAspect == e.value,
+                    onSelected: (_) => _setAspect(e.value),
+                  ),
                 ),
-              ),
-            const SizedBox(width: 8),
+            if (!squareOnly) const SizedBox(width: 8),
             // v1.7.0: shared pill — primary.
             BuraqPillButton(
               icon: Icons.check_rounded,
-              label: 'Apply crop',
+              label: squareOnly ? 'Use photo' : 'Apply crop',
               onPressed: _applyCrop,
               variant: BuraqPillVariant.primary,
             ),
@@ -349,14 +390,15 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
               tooltip: 'Reset frame',
               onPressed: _resetCrop,
             ),
-            IconButton(
-              icon: const Icon(Icons.close_rounded),
-              tooltip: 'Cancel crop',
-              onPressed: () => setState(() {
-                _cropMode = false;
-                _resetCrop();
-              }),
-            ),
+            if (!squareOnly)
+              IconButton(
+                icon: const Icon(Icons.close_rounded),
+                tooltip: 'Cancel crop',
+                onPressed: () => setState(() {
+                  _cropMode = false;
+                  _resetCrop();
+                }),
+              ),
           ],
         ),
       ),
@@ -537,7 +579,9 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
           // Mark toolbar: pen / eraser toggle, colours, undo, redo,
           // clear. The pen is on by default — tap the pen again to
           // turn marking off and just look at the photo.
-          if (!_cropMode)
+          // Hidden in square-crop-only mode (v1.9.9): there is
+          // nothing to mark — the crop toolbar is the whole UI.
+          if (!_cropMode && !widget.squareCropOnly)
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               child: SingleChildScrollView(
@@ -628,50 +672,53 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             ),
           // Bottom row: caption + round Send button (v1.4.2 — the
           // Send button moved down here from the top bar).
-          Padding(
-            padding: EdgeInsets.fromLTRB(
-              Responsive.horizontalPadding(context),
-              0,
-              Responsive.horizontalPadding(context),
-              16,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _caption,
-                    decoration: const InputDecoration(
-                      hintText: 'Add a caption (optional)',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.all(Radius.circular(24)),
+          // Hidden in square-crop-only mode (v1.9.9): the crop
+          // toolbar's 'Use photo' is the only action.
+          if (!widget.squareCropOnly)
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                Responsive.horizontalPadding(context),
+                0,
+                Responsive.horizontalPadding(context),
+                16,
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _caption,
+                      decoration: const InputDecoration(
+                        hintText: 'Add a caption (optional)',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.all(Radius.circular(24)),
+                        ),
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
+                        ),
                       ),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 10,
-                      ),
+                      onSubmitted: (_) => _send(),
                     ),
-                    onSubmitted: (_) => _send(),
                   ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  onPressed: _sending ? null : _send,
-                  style: FilledButton.styleFrom(
-                    shape: const CircleBorder(),
-                    padding: const EdgeInsets.all(12),
-                    minimumSize: const Size(48, 48),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _sending ? null : _send,
+                    style: FilledButton.styleFrom(
+                      shape: const CircleBorder(),
+                      padding: const EdgeInsets.all(12),
+                      minimumSize: const Size(48, 48),
+                    ),
+                    child: _sending
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.send_rounded, size: 22),
                   ),
-                  child: _sending
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.send_rounded, size: 22),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );

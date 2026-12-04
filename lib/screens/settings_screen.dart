@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -26,6 +27,7 @@ import 'avatar_viewer.dart';
 import 'invite_sheet.dart';
 import 'linked_devices_sheet.dart';
 import 'media_gallery_panel.dart';
+import 'photo_editor_screen.dart';
 import 'recovery_words_sheet.dart';
 import 'update_screen.dart';
 
@@ -492,15 +494,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// because the server is not deployed yet. Any decodable
   /// photo works now — no more "Use a JPG or PNG photo"
   /// rejection.
+  /// Square crop step for profile photos (v1.9.9): the picked
+  /// photo opens in the photo editor locked to a 1:1 square —
+  /// drag a corner to resize, drag inside to move the frame,
+  /// 'Use photo' uploads the cropped square. Returns the
+  /// cropped file's path; null = the user cancelled (X / back)
+  /// — upload nothing.
+  Future<String?> _cropSquarePhoto(String path) async {
+    final result = await Navigator.push<PhotoEditResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PhotoEditorScreen(
+          imagePath: path,
+          title: 'Crop photo',
+          squareCropOnly: true,
+        ),
+      ),
+    );
+    return result?.path;
+  }
+
   /// v1.6.6: the gallery source is the SAME photo_manager grid
   /// as the inbox (MediaGalleryPanel, single-pick) instead of
   /// the plain system image_picker — albums, newest first. The
-  /// camera source still uses image_picker, as before. There is
-  /// no crop step in this flow (there never was — the old
-  /// image_picker maxWidth/maxHeight only resized); the picked
-  /// original is resized to 512 px by convertAvatarForUpload.
-  /// ProfileScreen itself has no avatar editing — the photo is
-  /// changed here, from the camera badge on the Settings header.
+  /// camera source still uses image_picker, as before.
+  /// v1.9.9: gallery + camera now go through a SQUARE crop
+  /// step (_cropSquarePhoto — the photo editor locked to 1:1,
+  /// drag a corner to resize, drag inside to move) before
+  /// upload, so the person is centred in the circular DP
+  /// instead of cut off; the cropped square is then resized to
+  /// 512 px by convertAvatarForUpload. The built-in avatar
+  /// choice needs no crop (already square). ProfileScreen
+  /// itself has no avatar editing — the photo is changed here,
+  /// from the camera badge on the Settings header.
   Future<void> _changeAvatar() async {
     final token = AuthService.instance.token;
     if (token == null || _me.isEmpty) return;
@@ -614,16 +640,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (entity == null || !mounted) return;
       final file = await entity.loadFile();
       if (file == null || !mounted) return;
-      bytes = await file.readAsBytes();
+      // Square crop (v1.9.9): the cropped square is what gets
+      // uploaded — cancel returns null and uploads nothing.
+      final cropped = await _cropSquarePhoto(file.path);
+      if (cropped == null || !mounted) return;
+      bytes = await File(cropped).readAsBytes();
     } else {
+      // No maxWidth/maxHeight here any more (v1.9.9): the crop
+      // step frames the photo and convertAvatarForUpload
+      // resizes to 512 px — capping first would soften the
+      // cropped square.
       final picked = await ImagePicker().pickImage(
         source: ImageSource.camera,
-        maxWidth: 512,
-        maxHeight: 512,
         imageQuality: 85,
       );
       if (picked == null || !mounted) return;
-      bytes = await picked.readAsBytes();
+      final cropped = await _cropSquarePhoto(picked.path);
+      if (cropped == null || !mounted) return;
+      bytes = await File(cropped).readAsBytes();
     }
     // v1.6.5: resize to 512 px + WebP (quality 85, stepped down
     // until it fits the server's 512 KB limit) before uploading

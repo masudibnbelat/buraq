@@ -42,7 +42,9 @@ class ServerStory {
     expiresAt: DateTime.fromMillisecondsSinceEpoch(
       ((j['expires_at'] as num?)?.toInt() ?? 0) * 1000,
     ),
-    visibility: j['visibility'] as String? ?? 'public',
+    // Friends-only: a server story can never be 'public' any
+    // more; an unknown value reads as Friends, never Public.
+    visibility: j['visibility'] as String? ?? 'friends',
     viewCount: (j['view_count'] as num?)?.toInt() ?? 0,
     viewedByMe: j['viewed_by_me'] as bool? ?? false,
   );
@@ -56,7 +58,7 @@ class ServerStory {
   final String mediaUrl; // '' for text stories
   final DateTime createdAt;
   final DateTime expiresAt;
-  final String visibility; // 'public' | 'friends' | 'specific'
+  final String visibility; // 'friends' | 'specific' (no public)
   final int viewCount;
   final bool viewedByMe;
 
@@ -70,9 +72,10 @@ class ServerStory {
   }
 
   String get visibilityLabel => switch (visibility) {
-    'friends' => 'Friends',
     'specific' => 'Specific contacts',
-    _ => 'Public',
+    // Friends is the default — a 'public' value can never come
+    // back from the server any more, and must never be shown.
+    _ => 'Friends',
   };
 }
 
@@ -103,12 +106,14 @@ class StoryViewer {
 
 /// Server-backed stories (Phase 2). The server enforces everything
 /// that matters: 24h expiry (feed excludes expired, janitor deletes
-/// them), and audience — Public = any logged-in user, Friends =
-/// the author's accepted-chat snapshot sent at post time (the server
-/// has no friend graph; friend requests are local-only, so the
-/// client expands Friends to its accepted list when posting),
-/// Specific = exactly the usernames sent at post time. Only the
-/// selected audience can fetch or view a story.
+/// them), and audience — FRIENDS ONLY: Friends = the author's
+/// accepted-chat snapshot sent at post time (the server has no
+/// friend graph; friend requests are local-only, so the client
+/// expands Friends to its accepted list when posting), Specific =
+/// exactly the usernames sent at post time. There is no Public
+/// audience any more — the server rejects `visibility=public` on
+/// create and never lists a public story to anyone but its author.
+/// Only the selected audience can fetch or view a story.
 ///
 /// Endpoints (server src/stories.rs — the coordinator must wire the
 /// routes in main.rs; until the server is redeployed every call here

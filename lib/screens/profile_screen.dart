@@ -46,7 +46,13 @@ import 'chat_screen.dart';
 /// has no bio field), so nobody else could ever see it. Open it by
 /// tapping a chat header avatar.
 class ProfileScreen extends StatefulWidget {
-  const ProfileScreen({super.key, this.username, this.fromChat = false});
+  const ProfileScreen({
+    super.key,
+    this.username,
+    this.fromChat = false,
+    this.initialAvatarUrl,
+    this.initialAvatarPath,
+  });
   final String? username;
 
   /// True when opened from a chat (v1.6.23): tapping a pinned
@@ -55,8 +61,37 @@ class ProfileScreen extends StatefulWidget {
   /// the jump instead.
   final bool fromChat;
 
+  /// Photo seed for the first paint (v1.9.10): Home / the chat
+  /// already know whether this contact has a photo and where the
+  /// saved file is — passing it in means the DP shows the real
+  /// photo at once instead of flashing the built-in illustration
+  /// until getProfile returns. Null = unknown: the screen seeds
+  /// from the local AvatarCache file instead, and shows a neutral
+  /// placeholder while neither is resolved.
+  final String? initialAvatarUrl;
+  final String? initialAvatarPath;
+
   @override
   State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+/// Neutral avatar placeholder (v1.9.10): a plain themed circle
+/// shown while a profile does not yet know whether the contact
+/// has a photo — so the first paint never flashes the wrong
+/// built-in illustration for a contact who actually has one.
+/// A contact with no photo shows their illustration as soon as
+/// the fetch (or seed) confirms it.
+class _AvatarPlaceholder extends StatelessWidget {
+  const _AvatarPlaceholder({required this.radius});
+  final double radius;
+
+  @override
+  Widget build(BuildContext context) {
+    return CircleAvatar(
+      radius: radius,
+      backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+    );
+  }
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
@@ -82,9 +117,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// -1 = still loading (the row shows no subtitle until then).
   int _pinnedCount = -1;
 
-  /// Muted 1-1 chat (v1.9.3): the profile's Mute chat card reads
-  /// and writes this — the local per-chat store Home gates
-  /// notifications on (ChatMute, the 1-1 twin of GroupMeta.muted).
+  /// Muted 1-1 chat (v1.9.3): the mute bell in the action row
+  /// reads and writes this — the local per-chat store Home
+  /// gates notifications on (ChatMute, the 1-1 twin of
+  /// GroupMeta.muted). The old 'Mute chat' card row is gone
+  /// (v1.9.9) — the bell above is the only mute control.
   bool _muted = false;
 
   String get _chatId => 'live-$_username';
@@ -109,6 +146,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// The photo URL is only used then — otherwise the assigned
   /// built-in illustration shows (a 404 URL would load nothing).
   bool _hasAvatar = false;
+
+  /// Saved photo file from the seed (ChatItem / AvatarCache).
+  /// Wins over the network URL in UserAvatar — the offline path.
+  String? _avatarPath;
+
+  /// Whether the photo question is answered yet (v1.9.10): true
+  /// once a seed applied or the profile fetch returned. While
+  /// false the DP shows a neutral placeholder circle — never the
+  /// built-in illustration, which would be the wrong picture for
+  /// a contact who actually has a photo.
+  bool _avatarKnown = false;
+
+  /// The saved photo as a File for UserAvatar (null = no saved
+  /// photo — it falls back to the network URL, then the
+  /// illustration).
+  File? get _avatarFile => _avatarPath != null ? File(_avatarPath!) : null;
 
   /// Name shown everywhere on this page: a local rename (visitor)
   /// wins, otherwise the server display name, otherwise the username.
@@ -139,6 +192,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void initState() {
     super.initState();
     _displayName = _username;
+    // Photo seed (v1.9.10): apply the caller's ChatItem seed
+    // synchronously, BEFORE the first paint — the DP then shows
+    // the real photo at once. Without a caller seed, seed from
+    // the saved file on disk instead (async, but a local read).
+    final seedPath = widget.initialAvatarPath;
+    final seedUrl = widget.initialAvatarUrl;
+    if (seedPath != null && seedPath.isNotEmpty) {
+      _avatarPath = seedPath;
+      _hasAvatar = true;
+      _avatarKnown = true;
+    } else if (seedUrl != null && seedUrl.isNotEmpty) {
+      _hasAvatar = true;
+      _avatarKnown = true;
+    } else {
+      _seedAvatarFromCache();
+    }
     if (_isMine) {
       _loadOwnProfile();
     } else {
@@ -159,6 +228,51 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void dispose() {
     _disappearingSub?.cancel();
     super.dispose();
+  }
+
+  /// Seed the photo from the saved file on disk (v1.9.10): when
+  /// the caller had no ChatItem to seed from (QR scan, search),
+  /// the local AvatarCache file is the fastest truth — a disk
+  /// read, not a network fetch. If it exists, the first paint
+  /// after it lands shows the real photo; while it is still
+  /// resolving the DP shows the neutral placeholder, never the
+  /// illustration.
+  Future<void> _seedAvatarFromCache() async {
+    final path = await AvatarCache.instance.localPath(_username);
+    if (!mounted) return;
+    if (path != null && path.isNotEmpty) {
+      setState(() {
+        _avatarPath = path;
+        _hasAvatar = true;
+        _avatarKnown = true;
+      });
+    }
+  }
+
+  /// Keep the saved photo file in step with the server truth
+  /// (v1.9.10). Called only after a SUCCESSFUL profile fetch —
+  /// never when the fetch failed (offline says nothing about the
+  /// photo). A photo the server no longer has clears the stale
+  /// seed and its file; a photo this phone has no file for yet is
+  /// downloaded in the background so the NEXT open seeds from
+  /// disk at once.
+  void _syncAvatarCache(bool hasAvatar) {
+    if (!hasAvatar) {
+      if (_avatarPath != null) {
+        setState(() => _avatarPath = null);
+      }
+      unawaited(AvatarCache.instance.refresh(_username, false));
+      return;
+    }
+    if (_avatarPath == null) {
+      unawaited(
+        AvatarCache.instance.refresh(_username, true).then((path) {
+          if (path != null && mounted) {
+            setState(() => _avatarPath = path);
+          }
+        }),
+      );
+    }
   }
 
   Future<void> _loadOwnProfile() async {
@@ -182,9 +296,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
         if (mounted) setState(() => _displayName = remote);
       }
       if (mounted) {
-        setState(() => _hasAvatar = data['has_avatar'] as bool? ?? false);
+        final hasAvatar = data['has_avatar'] as bool? ?? false;
+        setState(() {
+          _hasAvatar = hasAvatar;
+          _avatarKnown = true;
+        });
+        _syncAvatarCache(hasAvatar);
       }
-    } catch (_) {}
+    } catch (_) {
+      // Offline — the seed (if any) stands; mark the photo known
+      // so the placeholder does not stay forever.
+      if (mounted) setState(() => _avatarKnown = true);
+    }
   }
 
   Future<void> _loadVisitorProfile() async {
@@ -215,14 +338,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
       final data = await ApiClient().getProfile(_username);
       if (!mounted) return;
       final remote = data['display_name'] as String?;
+      final hasAvatar = data['has_avatar'] as bool? ?? false;
       setState(() {
-        _hasAvatar = data['has_avatar'] as bool? ?? false;
+        _hasAvatar = hasAvatar;
+        _avatarKnown = true;
         if (remote != null && remote.trim().isNotEmpty) {
           _displayName = remote;
         }
       });
+      _syncAvatarCache(hasAvatar);
     } catch (_) {
-      // Offline or unknown user — the username itself is the name.
+      // Offline or unknown user — the username itself is the name,
+      // and the seed (if any) stands. Mark the photo known so the
+      // placeholder does not stay forever; the illustration is the
+      // fallback only once loading has definitively failed.
+      if (mounted) setState(() => _avatarKnown = true);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -940,19 +1070,43 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   /// One round action button with a label under it (visitor
-  /// profile): Message / Audio call / Video call. The member
-  /// profile modal uses the same [ProfileActionButton] widget.
+  /// profile): Message / Audio call / Video call / Mute. The
+  /// member profile modal uses the same [ProfileActionButton]
+  /// widget. [filled] is the bell's muted state (primary
+  /// background, like the group's filled bell).
   Widget _actionButton({
     required IconData icon,
     required String label,
     required VoidCallback onTap,
-  }) => ProfileActionButton(icon: icon, label: label, onTap: onTap);
+    bool filled = false,
+  }) => ProfileActionButton(
+    icon: icon,
+    label: label,
+    onTap: onTap,
+    filled: filled,
+  );
+
+  /// Mute bell (v1.9.9): the 4th round action button under the
+  /// name — the ONLY mute control (the 'Mute chat' card row was
+  /// removed — the bell above already does it, like Group info
+  /// v1.9.8). Toggles the same ChatMute store Home gates
+  /// notifications on; filled primary + slashed bell = muted.
+  Future<void> _toggleMute() async {
+    final next = !_muted;
+    await ChatMute.setMuted(_username, next);
+    if (mounted) setState(() => _muted = next);
+  }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final username = _username;
-    final avatarRadius = Responsive.avatarRadiusPct(context, 56);
+    // Main DP (v1.9.9): much bigger than the old 13%-capped
+    // radius (was ~47 px radius / 94 px across on a 360 px
+    // phone) — the diameter is 40% of the screen width,
+    // clamped to 128–180 px across, so the photo is the hero
+    // of the page.
+    final avatarRadius = (Responsive.widthOf(context) * 0.20).clamp(64.0, 90.0);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Profile'),
@@ -991,17 +1145,26 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       imageUrl: _hasAvatar
                           ? ApiClient().avatarUrl(username)
                           : null,
+                      imageFile: _avatarFile,
                       avatarKey: username,
                     ),
-                    child: UserAvatar(
-                      name: _shownName,
-                      color: _isMine ? scheme.primary : Colors.teal,
-                      radius: avatarRadius,
-                      imageUrl: _hasAvatar
-                          ? ApiClient().avatarUrl(username)
-                          : null,
-                      avatarKey: username,
-                    ),
+                    // v1.9.10: while the photo question is still
+                    // unanswered, a neutral placeholder — never
+                    // the built-in illustration, which would be
+                    // the wrong picture for a contact who
+                    // actually has a photo.
+                    child: _avatarKnown
+                        ? UserAvatar(
+                            name: _shownName,
+                            color: _isMine ? scheme.primary : Colors.teal,
+                            radius: avatarRadius,
+                            imageUrl: _hasAvatar
+                                ? ApiClient().avatarUrl(username)
+                                : null,
+                            imageFile: _avatarFile,
+                            avatarKey: username,
+                          )
+                        : _AvatarPlaceholder(radius: avatarRadius),
                   ),
                   const SizedBox(height: 12),
                   // Display name, no pen any more (v1.4.4): the
@@ -1040,6 +1203,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           icon: Icons.videocam_rounded,
                           label: 'Video',
                           onTap: () => _startCall(isVideo: true),
+                        ),
+                        SizedBox(width: Responsive.widthOf(context) * 0.08),
+                        _actionButton(
+                          icon: _muted
+                              ? Icons.notifications_off_rounded
+                              : Icons.notifications_rounded,
+                          label: 'Mute',
+                          filled: _muted,
+                          onTap: _toggleMute,
                         ),
                       ],
                     ),
@@ -1088,19 +1260,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: _showPinned,
               ),
-              // Mute chat (v1.9.3): the 1-1 twin of Group info's
-              // "Mute notifications" — same look (SwitchListTile,
-              // no subtitle) and the same local per-chat mechanism
-              // (ChatMute, the 1-1 twin of GroupMeta.muted). Home
-              // skips the notification while this is on.
-              SwitchListTile(
-                title: const Text('Mute chat'),
-                value: _muted,
-                onChanged: (v) async {
-                  await ChatMute.setMuted(username, v);
-                  if (mounted) setState(() => _muted = v);
-                },
-              ),
               const SizedBox(height: 8),
               // Media and Files (v1.6.23): Photos | Videos |
               // Documents | Links for this chat, grouped by date.
@@ -1140,18 +1299,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
 }
 
 /// One round action button with a label under it: Message /
-/// Audio call / Video call. The profile page's design, shared
-/// with the member profile modal below so both look the same.
+/// Audio call / Video call / Mute. The profile page's design,
+/// shared with the member profile modal below so both look
+/// the same. [filled] is the mute bell's muted state.
 class ProfileActionButton extends StatelessWidget {
   const ProfileActionButton({
     super.key,
     required this.icon,
     required this.label,
     required this.onTap,
+    this.filled = false,
   });
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+  final bool filled;
 
   @override
   Widget build(BuildContext context) {
@@ -1167,10 +1329,16 @@ class ProfileActionButton extends StatelessWidget {
             width: size,
             height: size,
             decoration: BoxDecoration(
-              color: scheme.primaryContainer,
+              // Muted bell (v1.9.9): filled primary, like the
+              // group's filled bell; otherwise primaryContainer.
+              color: filled ? scheme.primary : scheme.primaryContainer,
               shape: BoxShape.circle,
             ),
-            child: Icon(icon, color: scheme.onPrimaryContainer, size: 26),
+            child: Icon(
+              icon,
+              color: filled ? scheme.onPrimary : scheme.onPrimaryContainer,
+              size: 26,
+            ),
           ),
         ),
         const SizedBox(height: 6),
@@ -1235,6 +1403,36 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
   bool _hasAvatar = false;
   String? _avatarPath;
   bool _loading = true;
+
+  /// Whether the photo question is answered yet (v1.9.10) — same
+  /// rule as the main profile: a neutral placeholder while false,
+  /// never the illustration for a member who has a photo.
+  bool _avatarKnown = false;
+
+  File? get _avatarFile => _avatarPath != null ? File(_avatarPath!) : null;
+
+  /// Keep the saved photo file in step with the server truth
+  /// (v1.9.10) — same rule as the main profile: only after a
+  /// successful fetch, never when it failed.
+  void _syncAvatarCache(bool hasAvatar) {
+    if (!hasAvatar) {
+      if (_avatarPath != null) {
+        setState(() => _avatarPath = null);
+      }
+      unawaited(AvatarCache.instance.refresh(_username, false));
+      return;
+    }
+    if (_avatarPath == null) {
+      unawaited(
+        AvatarCache.instance.refresh(_username, true).then((path) {
+          if (path != null && mounted) {
+            setState(() => _avatarPath = path);
+          }
+        }),
+      );
+    }
+  }
+
   bool _isFriend = false;
   bool _hasOutgoing = false;
   bool _hasIncoming = false;
@@ -1257,30 +1455,49 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
     final local = prefs.getString(
       '${ChatScreen.displayNameKeyPrefix}$_username',
     );
+    // Photo seed (v1.9.10): the saved file on disk is the
+    // fastest truth — apply it BEFORE the network fetch, so the
+    // modal never flashes the illustration for a member who has
+    // a photo.
     final savedPath = await AvatarCache.instance.localPath(_username);
+    if (mounted && savedPath != null && savedPath.isNotEmpty) {
+      setState(() {
+        _avatarPath = savedPath;
+        _hasAvatar = true;
+        _avatarKnown = true;
+      });
+    }
     var displayName = _username;
     var hasAvatar = false;
+    var fetched = false;
     try {
       final data = await ApiClient().getProfile(_username);
+      fetched = true;
       hasAvatar = data['has_avatar'] as bool? ?? false;
       final remote = data['display_name'] as String?;
       if (remote != null && remote.trim().isNotEmpty) {
         displayName = remote;
       }
     } catch (_) {
-      // Offline or unknown user — the username itself is the name.
+      // Offline or unknown user — the username itself is the
+      // name, and the seed (if any) stands: a failed fetch must
+      // never overwrite it with "no photo".
     }
     if (!mounted) return;
     setState(() {
       if (local != null && local.isNotEmpty) displayName = local;
       _displayName = displayName;
-      _hasAvatar = hasAvatar;
-      _avatarPath = savedPath;
+      if (fetched) {
+        _hasAvatar = hasAvatar;
+        if (!hasAvatar) _avatarPath = null;
+      }
+      _avatarKnown = true;
       _isFriend = store.isAccepted(_username);
       _hasOutgoing = store.outgoingPending.contains(_username);
       _hasIncoming = store.hasIncoming(_username);
       _loading = false;
     });
+    if (fetched) _syncAvatarCache(hasAvatar);
   }
 
   void _openChat() {
@@ -1415,17 +1632,24 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
                 context,
                 displayName: _displayName,
                 imageUrl: _hasAvatar ? ApiClient().avatarUrl(_username) : null,
-                imageFile: _avatarPath != null ? File(_avatarPath!) : null,
+                imageFile: _avatarFile,
                 avatarKey: _username,
               ),
-              child: UserAvatar(
-                name: _displayName,
-                color: Colors.teal,
-                radius: avatarRadius,
-                imageUrl: _hasAvatar ? ApiClient().avatarUrl(_username) : null,
-                imageFile: _avatarPath != null ? File(_avatarPath!) : null,
-                avatarKey: _username,
-              ),
+              // v1.9.10: neutral placeholder while the photo
+              // question is unanswered — never the illustration
+              // for a member who has a photo.
+              child: _avatarKnown
+                  ? UserAvatar(
+                      name: _displayName,
+                      color: Colors.teal,
+                      radius: avatarRadius,
+                      imageUrl: _hasAvatar
+                          ? ApiClient().avatarUrl(_username)
+                          : null,
+                      imageFile: _avatarFile,
+                      avatarKey: _username,
+                    )
+                  : _AvatarPlaceholder(radius: avatarRadius),
             ),
             const SizedBox(height: 12),
             // Display name below the photo, username below that.

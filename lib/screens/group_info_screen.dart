@@ -84,6 +84,19 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   /// version, or null when the group has no photo yet.
   String? _photoUrl;
 
+  /// First-paint photo (v1.9.9): _photoUrl is null until
+  /// _refreshFromServer lands, and GroupAvatar with a null URL
+  /// paints the built-in illustration — which flashed the OLD
+  /// photo on open (group "fucklore": the heart first, then the
+  /// party popper once the fetch returned, while the chat list
+  /// already showed the party popper). The ChatItem Home built
+  /// already carries the photo URL from the prefs cache
+  /// (`group_photo_<id>` / `group_photo_v_<id>`) — the same value
+  /// the list paints — so seed the first paint from it. The
+  /// server refresh still wins when it lands: it overwrites
+  /// _photoUrl, and the same URL means no rebuild flicker.
+  String? get _effectivePhotoUrl => _photoUrl ?? widget.chat.avatarUrl;
+
   /// Stable invite code for this group (v1.8.9) — one per group,
   /// fetched once on open so the QR modal never waits on the
   /// network when opened.
@@ -163,6 +176,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       };
       final hasPhoto = data['has_photo'] as bool? ?? false;
       final version = (data['photo_version'] as num?)?.toInt() ?? 0;
+      // Keep the shared photo cache current (v1.9.9): Home paints
+      // the chat list from these prefs keys, and this screen's
+      // first paint seeds from the ChatItem built on them — so a
+      // photo changed here must land in the cache at once, not
+      // only on Home's next poll, or the next open flashes the
+      // old photo again.
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('group_photo_$_groupId', hasPhoto);
+        await prefs.setInt('group_photo_v_$_groupId', version);
+      } catch (_) {}
       if (_meta != null) await _meta!.syncNicknames(nicks);
       if (!mounted) return;
       setState(() {
@@ -526,7 +550,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         context,
         // Pre-select the illustration this group already
         // shows when it has no photo.
-        currentAsset: _photoUrl == null
+        currentAsset: _effectivePhotoUrl == null
             ? builtinAvatarAssetFor(_groupId)
             : null,
       );
@@ -684,7 +708,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                   onTap: () => Navigator.pop(ctx, 'avatar'),
                 ),
               ),
-              if (_photoUrl != null) ...[
+              if (_effectivePhotoUrl != null) ...[
                 const SizedBox(height: 12),
                 SlideFadeIn(
                   delay: const Duration(milliseconds: 120),
@@ -941,11 +965,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   /// Mute bell (v1.9.6): the 4th round button under the group
-  /// name — a quick toggle for the SAME GroupMeta.muted the
-  /// 'Mute notifications' card row switches, so the bell and
-  /// the row always agree (both read _meta; either toggle
-  /// rebuilds the whole screen). The card row stays — the bell
-  /// is only the shortcut.
+  /// name — the ONLY mute control (the 'Mute notifications'
+  /// card row was removed in v1.9.8 — the bell above already
+  /// does it). Toggles GroupMeta.muted and rebuilds the
+  /// screen so the bell's filled/slashed state follows.
   Future<void> _toggleMute() async {
     final meta = _meta;
     if (meta == null) return;
@@ -993,14 +1016,14 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     onTap: () => openProfilePhotoViewer(
                       context,
                       displayName: _displayName,
-                      imageUrl: _photoUrl,
+                      imageUrl: _effectivePhotoUrl,
                       avatarKey: _groupId,
                     ),
                     child: Stack(
                       clipBehavior: Clip.none,
                       children: [
                         GroupAvatar(
-                          imageUrl: _photoUrl,
+                          imageUrl: _effectivePhotoUrl,
                           radius: 64,
                           avatarKey: _groupId,
                         ),
@@ -1145,14 +1168,6 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                             ),
                             trailing: const Icon(Icons.chevron_right_rounded),
                             onTap: _showPinned,
-                          ),
-                          SwitchListTile(
-                            title: const Text('Mute notifications'),
-                            value: _meta?.muted ?? false,
-                            onChanged: (v) async {
-                              await _meta!.setMuted(v);
-                              if (mounted) setState(() {});
-                            },
                           ),
                           // Every member may change the name, add
                           // members and change the photo (v1.8.9)

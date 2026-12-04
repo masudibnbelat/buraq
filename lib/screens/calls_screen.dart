@@ -127,26 +127,32 @@ class _CallScreenState extends State<CallScreen>
 
   /// Control-row sizing (v1.6.18, the user's rule: USE % FOR
   /// SIZES): the button diameter is 15% of the screen width and
-  /// the gap between buttons is 5% of the screen width — no
+  /// the gap between buttons is 2% of the screen width — no
   /// fixed dp anywhere in the row. The diameter is clamped to
   /// 48-64 px so narrow phones stay tappable and wide screens
   /// (tablets) do not get dinner-plate buttons. On a 360 px
-  /// screen that is a 54 px button with an 18 px gap; on a
-  /// 320 px screen a 48 px button with a 16 px gap. The icon
+  /// screen that is a 54 px button with a ~7 px gap; on a
+  /// 320 px screen a 48 px button with a ~6 px gap. The icon
   /// inside scales with the button (46% of the diameter). The
   /// label under each button stays 12 pt text.
+  /// v1.9.9: the gap was 5% — on a 360 px phone the 5-button
+  /// row filled 358 of 360 px, edge to edge, and the user
+  /// asked to squeeze the row together so empty space stays
+  /// on both sides. At 2% the video row is ~315 px on a
+  /// 360 px screen, centred with ~22 px free on each side
+  /// (~20 px on a 320 px screen).
   static double _controlButtonSize(double screenWidth) =>
       (screenWidth * 0.15).clamp(48.0, 64.0);
-  static double _controlButtonGap(double screenWidth) => screenWidth * 0.05;
+  static double _controlButtonGap(double screenWidth) => screenWidth * 0.02;
   static double _controlIconSize(double buttonSize) => buttonSize * 0.46;
 
   /// End button size (v1.9.2, the user's ask: the red End
   /// button must be clearly BIGGER than the other controls):
-  /// 1.3x the normal button, clamped 62-84 px. 1.3x is the
-  /// biggest that still fits the 5-button video row on narrow
-  /// phones — on a 360 px screen the row is 4x54 + 70 + 4x18
-  /// = 358 px; 1.4x would be 364 px and overflow. The icon
-  /// inside scales with the button (46% of the diameter, see
+  /// 1.3x the normal button, clamped 62-84 px. 1.3x stays as
+  /// chosen in v1.9.2 — on a 360 px screen the row is now
+  /// 4x54 + 70 + 4x7 = ~315 px (gap 2% since v1.9.9), so it
+  /// fits with room to spare. The icon inside scales with
+  /// the button (46% of the diameter, see
   /// [_controlIconSize]), so End reads bigger at a glance.
   static double _endButtonSize(double buttonSize) =>
       (buttonSize * 1.3).clamp(62.0, 84.0);
@@ -711,10 +717,10 @@ class _CallScreenState extends State<CallScreen>
   /// End (red, centre) | Switch | Audio-output — flush at the
   /// safe-area bottom (the Positioned below no longer adds a
   /// 24 px bottom pad). v1.6.18: sizes are % of screen width
-  /// (button 15%, gap 5% — see [_controlButtonSize]) instead
-  /// of the old fixed 56 dp buttons / LayoutBuilder gaps, so
-  /// the row scales to the phone instead of being tuned for
-  /// one width. The audio-output button is the "bluetooth"
+  /// (button 15%, gap 2% since v1.9.9 — see
+  /// [_controlButtonSize]) instead of the old fixed 56 dp
+  /// buttons / LayoutBuilder gaps, so the row scales to the
+  /// phone instead of being tuned for one width. The audio-output button is the "bluetooth"
   /// button: its icon already shows the current output
   /// (bluetooth icon when on BT) and it opens the same output
   /// sheet as before. v1.6.12 still holds: only the video

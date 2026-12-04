@@ -27,19 +27,28 @@ import 'media_gallery_panel.dart';
 
 enum StoryKind { photo, video, text }
 
-enum StoryVisibility { public, friends, specific }
+// Friends-only (v1.9.10): there is no Public audience any more —
+// a story goes to Friends (default) or Specific contacts only.
+// The old `public` value was removed from the enum on purpose, so
+// no code path can default to or send `visibility=public` again;
+// local entries stored as 'public' before the change read back
+// as Friends (see StoryEntry.fromJson).
+enum StoryVisibility { friends, specific }
 
 /// Stories: server-backed first, local-only fallback.
 ///
 /// The server (src/stories.rs) owns the truth: POST /stories,
 /// GET /stories/feed, POST /stories/:id/view, GET /stories/:id/viewers.
 /// It enforces the 24h expiry (feed excludes expired, the janitor
-/// deletes them) and the audience — Public = any logged-in user,
-/// Friends = the accepted-chat snapshot sent at post time (the
-/// server has no friend graph; friend requests are local-only, so
-/// this phone expands Friends to its accepted list when posting),
-/// Specific = exactly the usernames chosen (any count). Only the
-/// selected audience can fetch or view a story.
+/// deletes them) and the audience — Friends = the accepted-chat
+/// snapshot sent at post time (the server has no friend graph;
+/// friend requests are local-only, so this phone expands Friends
+/// to its accepted list when posting), Specific = exactly the
+/// usernames chosen (any count). Public stories do not exist any
+/// more (friends-only): the server rejects `visibility=public`
+/// on create, never lists a public story to anyone but its
+/// author, and a boot purge deletes the ones posted before the
+/// change. Only the selected audience can fetch or view a story.
 ///
 /// Until the server is redeployed with the stories routes, every
 /// server call throws (404) and new stories are saved locally only
@@ -52,7 +61,7 @@ class StoryEntry {
     required this.createdAt,
     this.kind = StoryKind.photo,
     this.text = '',
-    this.visibility = StoryVisibility.public,
+    this.visibility = StoryVisibility.friends,
     this.visibleTo = const [],
   });
   final String id;
@@ -76,8 +85,6 @@ class StoryEntry {
 
   String get visibilityLabel {
     switch (visibility) {
-      case StoryVisibility.public:
-        return 'Public';
       case StoryVisibility.friends:
         return 'Friends';
       case StoryVisibility.specific:
@@ -106,8 +113,10 @@ class StoryEntry {
     ),
     text: j['text'] as String? ?? '',
     visibility: StoryVisibility.values.firstWhere(
-      (v) => v.name == (j['visibility'] as String? ?? 'public'),
-      orElse: () => StoryVisibility.public,
+      // Local entries stored as 'public' before the friends-only
+      // change read back as Friends — there is no Public any more.
+      (v) => v.name == (j['visibility'] as String? ?? 'friends'),
+      orElse: () => StoryVisibility.friends,
     ),
     visibleTo: (j['visibleTo'] as List? ?? [])
         .map((e) => e.toString())
@@ -383,7 +392,13 @@ class StoryComposer {
     // (the chosen visibility, null = dismissed): the tap marks
     // the card selected first, so the blue check is visible,
     // then closes with the value.
-    StoryVisibility? selected;
+    //
+    // Friends-only (v1.9.10): no Public tile any more. Friends
+    // is pre-selected (the default) — the user can still switch
+    // to Specific before the sheet closes, so `choose` guards
+    // the delayed pop with `popping`, not with `selected`.
+    StoryVisibility selected = StoryVisibility.friends;
+    bool popping = false;
     return showModalBottomSheet<StoryVisibility>(
       context: context,
       shape: const RoundedRectangleBorder(
@@ -392,10 +407,11 @@ class StoryComposer {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
           void choose(StoryVisibility v) {
-            if (selected != null) return;
             setSheetState(() => selected = v);
+            if (popping) return;
+            popping = true;
             Future.delayed(const Duration(milliseconds: 150), () {
-              if (ctx.mounted) Navigator.pop(ctx, v);
+              if (ctx.mounted) Navigator.pop(ctx, selected);
             });
           }
 
@@ -440,18 +456,6 @@ class StoryComposer {
                     delay: const Duration(milliseconds: 40),
                     child: _visibilityTile(
                       ctx,
-                      icon: Icons.public_rounded,
-                      title: 'Public',
-                      subtitle: 'Anyone can see this story',
-                      selected: selected == StoryVisibility.public,
-                      onTap: () => choose(StoryVisibility.public),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  SlideFadeIn(
-                    delay: const Duration(milliseconds: 80),
-                    child: _visibilityTile(
-                      ctx,
                       icon: Icons.people_rounded,
                       title: 'Friends',
                       subtitle: 'Only your friends can see it',
@@ -461,7 +465,7 @@ class StoryComposer {
                   ),
                   const SizedBox(height: 12),
                   SlideFadeIn(
-                    delay: const Duration(milliseconds: 120),
+                    delay: const Duration(milliseconds: 80),
                     child: _visibilityTile(
                       ctx,
                       icon: Icons.how_to_reg_rounded,
@@ -893,7 +897,7 @@ class StoryComposer {
 
   /// Audience list the server enforces for this post. Friends =
   /// my accepted chats right now (snapshot); Specific = the chosen
-  /// usernames; Public = empty (server ignores it).
+  /// usernames. There is no Public any more (friends-only).
   static Future<List<String>> _audienceFor(
     StoryVisibility visibility,
     List<String> specific,
@@ -909,7 +913,6 @@ class StoryComposer {
   static String _serverVisibility(StoryVisibility v) => switch (v) {
     StoryVisibility.friends => 'friends',
     StoryVisibility.specific => 'specific',
-    StoryVisibility.public => 'public',
   };
 
   static String _serverKind(StoryKind k) => switch (k) {
