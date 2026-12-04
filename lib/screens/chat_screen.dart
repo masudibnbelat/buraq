@@ -5788,22 +5788,6 @@ class _ChatScreenState extends State<ChatScreen>
                                       viewOnceOpened: m.viewOnceOpened,
                                       waveform: m.waveform,
                                       sizeBytes: m.fileSizeBytes,
-                                      // Sender avatar on the left, WhatsApp-style.
-                                      avatarName: m.isMine
-                                          ? (AuthService.instance.username ??
-                                                '')
-                                          : widget.chat.name,
-                                      avatarColor: m.isMine
-                                          ? Theme.of(
-                                              context,
-                                            ).colorScheme.primary
-                                          : widget.chat.avatarColor,
-                                      avatarUrl: ApiClient().avatarUrl(
-                                        m.isMine
-                                            ? (AuthService.instance.username ??
-                                                  '')
-                                            : widget.chat.username,
-                                      ),
                                       // Received view-once voices: one full
                                       // play uses them up (file deleted).
                                       onViewOnceOpened: !m.isMine && m.viewOnce

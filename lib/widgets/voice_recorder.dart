@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 
 import '../services/voice_service.dart';
 import '../theme/app_theme.dart';
-import 'common.dart';
 import 'pill_button.dart';
 
 /// Real voice recording in the composer, WhatsApp-style (the layout
@@ -390,9 +389,6 @@ class VoiceBubble extends StatefulWidget {
     // so the bubble shows the real duration from then on.
     this.onDurationProbed,
     this.waveform = const [],
-    required this.avatarName,
-    required this.avatarColor,
-    this.avatarUrl,
     this.sizeBytes = 0,
   });
   final int durationSec;
@@ -406,13 +402,6 @@ class VoiceBubble extends StatefulWidget {
 
   /// File size in bytes (v1.4.2) — shown next to the duration.
   final int sizeBytes;
-
-  /// Sender avatar shown on the left (mine = me, otherwise the
-  /// other person). Falls back to the initial letter when there is
-  /// no photo — same as the chat list.
-  final String avatarName;
-  final Color avatarColor;
-  final String? avatarUrl;
 
   @override
   State<VoiceBubble> createState() => _VoiceBubbleState();
@@ -624,19 +613,10 @@ class _VoiceBubbleState extends State<VoiceBubble> {
       mainAxisSize: MainAxisSize.max,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        // Sender avatar on the left: the profile photo when there
-        // is one, otherwise the initial letter (UserAvatar falls
-        // back to the letter when the photo 404s). The old mic
-        // badge is gone: it was the only thing visible when the
-        // photo failed to load, and the user read it as the avatar
-        // itself missing.
-        UserAvatar(
-          name: widget.avatarName,
-          color: widget.avatarColor,
-          radius: 20,
-          imageUrl: widget.avatarUrl,
-        ),
-        const SizedBox(width: 4),
+        // No avatar in a voice bubble: a voice message needs no
+        // profile picture — the play button comes first, then the
+        // waveform, which expands (Expanded below) into the freed
+        // space.
         IconButton(
           icon: Icon(
             _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
