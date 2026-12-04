@@ -174,6 +174,11 @@ class AppColors {
   static const Color amoledHighest = Color(0xFF2A2A2A);
 
   // -- Status --------------------------------------------------------
+  /// The one success green (v1.8.4): "Latest version",
+  /// "Download complete", username-available — was `Colors.green`
+  /// literals scattered around; now one variable, same value.
+  static const Color success = Color(0xFF4CAF50);
+
   /// Online presence green.
   static const Color onlineGreen = Color(0xFF25D366);
 

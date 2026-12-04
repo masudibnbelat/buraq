@@ -38,6 +38,17 @@ import 'invite_sheet.dart';
 import 'settings_screen.dart';
 import 'stories_screen.dart';
 
+/// Shared route observer (v1.8.5): the Chats tab subscribes so a
+/// return to Home — from ANY pushed screen, not just chats opened
+/// via _openChat — reloads the inbox. Without it a request sent
+/// from search → profile → chat never appeared in the list until
+/// something else (accept, reconnect, restart) reloaded it.
+/// Registered on the app's MaterialApp in main.dart. Defined here
+/// (not main.dart) because main.dart already imports this file —
+/// the other way round would be a circular import.
+final RouteObserver<PageRoute<dynamic>> routeObserver =
+    RouteObserver<PageRoute<dynamic>>();
+
 /// Home: Chats, Story, Settings. Stories live on their own Story
 /// tab (cards, tap to watch full-screen) — the bubble row on the
 /// Chats tab is gone. Calls have no tab any more: calls are still
@@ -339,7 +350,7 @@ class ChatListPage extends StatefulWidget {
 enum _InboxFilter { all, people, group, request }
 
 class _ChatListPageState extends State<ChatListPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, RouteAware {
   final _searchCtrl = TextEditingController();
   // v1.6.7: the search field's OWN focus node. It never had one
   // before, so when the route above it popped (a chat whose
@@ -828,7 +839,28 @@ class _ChatListPageState extends State<ChatListPage>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // (v1.8.5) Subscribe to the Home route so didPopNext fires
+    // on every return to the inbox (see routeObserver above).
+    final route = ModalRoute.of(context);
+    if (route is PageRoute<dynamic>) routeObserver.subscribe(this, route);
+  }
+
+  @override
+  void didPopNext() {
+    // (v1.8.5) Back on Home from any pushed screen — a chat, a
+    // profile, Settings — the inbox rebuilds from SQLite, so a
+    // request sent from search → profile → chat is in the list
+    // at once instead of waiting for an accept / reconnect /
+    // restart. Cheap + idempotent (guarded by _reloadSeq), and
+    // _openChat's own reload after this is a harmless duplicate.
+    if (mounted) unawaited(_reloadFromStore());
+  }
+
+  @override
   void dispose() {
+    routeObserver.unsubscribe(this);
     AppUpdater.instance.downloadChanged.removeListener(_onUpdaterChanged);
     _searchTimer?.cancel();
     _typingTimer?.cancel();
@@ -1060,7 +1092,9 @@ class _ChatListPageState extends State<ChatListPage>
       }
       for (final u in store.outgoingPending) {
         if (!store.accepted.contains(u) && !chats.any((c) => c.username == u)) {
-          chats.add(_chatFor(u, 'Request sent — waiting for a reply'));
+          chats.add(
+            _chatFor(u, 'Request sent — waiting for a reply', isRequest: true),
+          );
         }
       }
     } else {
@@ -1068,7 +1102,7 @@ class _ChatListPageState extends State<ChatListPage>
         for (final u in store.accepted) _chatFor(u, 'Tap to open chat'),
         for (final u in store.outgoingPending)
           if (!store.accepted.contains(u))
-            _chatFor(u, 'Request sent — waiting for a reply'),
+            _chatFor(u, 'Request sent — waiting for a reply', isRequest: true),
       ]);
     }
     // Real last message (v1.1.26): a row that only has the
@@ -1098,6 +1132,12 @@ class _ChatListPageState extends State<ChatListPage>
           c.lastMessage == 'Tap to open chat' ||
           c.lastMessage == 'Request sent — waiting for a reply' ||
           c.lastMessage.isEmpty;
+      // (v1.8.5) A declined request keeps its 'Request declined'
+      // preview: the history only holds my sent message, so the
+      // !inHistory branch below would otherwise overwrite the
+      // decline with my own text and the decline would be
+      // invisible in the list.
+      final isDeclined = c.lastMessage == FriendRequestStore.declinedPreview;
       try {
         final secs = prefs.getInt('chat_disappearing_secs_${c.id}') ?? 0;
         final msgs = secs > 0
@@ -1116,10 +1156,11 @@ class _ChatListPageState extends State<ChatListPage>
                 previewLabelFor(x.text, x.mediaKind ?? x.kind.name) ==
                 c.lastMessage,
           );
-          if (isPlaceholder || m.time.isAfter(c.time) || !inHistory) {
+          if (!isDeclined &&
+              (isPlaceholder || m.time.isAfter(c.time) || !inHistory)) {
             chats[i] = _withLast(c, lastLabel, m.time);
           }
-        } else if (!isPlaceholder) {
+        } else if (!isPlaceholder && !isDeclined) {
           // Everything expired: the preview must not keep
           // showing the deleted text.
           chats[i] = _withLast(c, 'Tap to open chat', c.time);
@@ -1411,7 +1452,11 @@ class _ChatListPageState extends State<ChatListPage>
     });
   }
 
-  ChatItem _chatFor(String username, String lastMessage) => ChatItem(
+  ChatItem _chatFor(
+    String username,
+    String lastMessage, {
+    bool isRequest = false,
+  }) => ChatItem(
     id: 'live-$username',
     name: _displayNames[username] ?? username,
     username: username,
@@ -1422,6 +1467,9 @@ class _ChatListPageState extends State<ChatListPage>
     online: _presence[username] ?? false,
     avatarUrl: _avatarUrlFor(username),
     avatarPath: _avatarPathFor(username),
+    // (v1.8.5) A fallback row for a request I sent is a pending
+    // request row too — the clock in the tile depends on it.
+    isRequest: isRequest,
   );
 
   void _onIncoming(LiveMessage msg) {
@@ -1549,12 +1597,27 @@ class _ChatListPageState extends State<ChatListPage>
     // Un-stick the requester: clear the outgoing-pending flag
     // and show "Request declined" instead of the pending banner
     // forever. A later message from me is a fresh request.
+    // (v1.8.5) The chat STAYS in my list with that preview — a
+    // decline never removes it. A system row goes into the
+    // history too, like the accept row, so the decline is
+    // visible inside the chat as well, even when the chat was
+    // closed when it arrived. Deterministic id, deduped by
+    // upsert, exactly like 'accept'.
     if (msg.kind == 'decline') {
+      final row = ChatMessage(
+        id: msg.id.isEmpty ? 'decline-$from' : msg.id,
+        chatId: chatId,
+        text: '@$from declined your request',
+        isMine: false,
+        time: msg.time,
+        kind: MessageKind.system,
+      );
       unawaited(() async {
         await store.clearOutgoing(from);
+        await ChatStore.instance.upsert(chatId, row);
         _touchContact(
           'live-$from',
-          'Request declined',
+          FriendRequestStore.declinedPreview,
           DateTime.now(),
           username: from,
         );
@@ -3516,6 +3579,38 @@ class _ChatListPageState extends State<ChatListPage>
                 ),
                 const SizedBox(width: 2),
                 _TypingDots(color: scheme.primary),
+              ],
+            )
+          // (v1.8.5) A request I sent shows a small clock before
+          // its preview, so "waiting for a reply" reads at a
+          // glance in the list. Same style as the plain preview
+          // otherwise — theme colour, % size, one line.
+          : chat.isRequest
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.schedule_rounded,
+                  size: previewSize,
+                  color: scheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    chat.lastMessage,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: chat.unread > 0
+                          ? scheme.onSurface
+                          : scheme.onSurfaceVariant,
+                      fontWeight: chat.unread > 0
+                          ? FontWeight.w600
+                          : FontWeight.normal,
+                      fontSize: previewSize,
+                    ),
+                  ),
+                ),
               ],
             )
           : Text(

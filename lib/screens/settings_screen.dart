@@ -18,6 +18,7 @@ import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
+import '../widgets/settings_card.dart';
 import 'app_lock_screen.dart';
 import 'avatar_viewer.dart';
 import 'invite_sheet.dart';
@@ -870,13 +871,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Icon(
                       Icons.check_circle_rounded,
                       size: statusIconSize,
-                      color: Colors.green,
+                      color: AppColors.success,
                     ),
                     SizedBox(width: Responsive.wPct(ctx, 0.02)),
                     Text(
                       '@$name is available',
                       style: TextStyle(
-                        color: Colors.green,
+                        color: AppColors.success,
                         fontSize: statusTextSize,
                       ),
                     ),
@@ -1223,150 +1224,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// One settings row (v1.6.8): a soft tinted rounded-square
-  /// icon tile + title (+ short subtitle when given) + trailing
-  /// control. Rows are NOT cards themselves any more — they live
-  /// inside a [_group] card, separated by hairline dividers, so
-  /// the page reads as grouped sections instead of a stack of
-  /// identical boxes. The icon tile is the same primary tint for
-  /// every row (theme-aware via the ColorScheme); [danger] gives
-  /// the Log out row an error-tinted tile + error title instead
-  /// of a random red. Sizes are % of the screen, capped.
-  Widget _row({
-    required IconData icon,
-    required String title,
-    String? subtitle,
-    Widget? trailing,
-    VoidCallback? onTap,
-    bool danger = false,
-  }) {
-    final scheme = Theme.of(context).colorScheme;
-    final iconSize = Responsive.wPct(
-      context,
-      0.13,
-    ).clamp(48.0, 56.0).toDouble();
-    final titleSize = math.min(Responsive.wPct(context, 0.045), 17.0);
-    final subtitleSize = math.min(Responsive.wPct(context, 0.036), 14.0);
-    final tileColor = danger ? scheme.errorContainer : scheme.primaryContainer;
-    final tileIconColor = danger
-        ? scheme.onErrorContainer
-        : scheme.onPrimaryContainer;
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        // v1.7.1: row vertical padding 1.8% -> 1.2% of height
-        // (dead-space cut; the 48-56px icon tile still sets the
-        // row height, so rows stay comfortably tappable).
-        padding: EdgeInsets.symmetric(
-          horizontal: Responsive.wPct(context, 0.04),
-          vertical: Responsive.hPct(context, 0.012),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: iconSize,
-              height: iconSize,
-              decoration: BoxDecoration(
-                color: tileColor,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: Icon(icon, size: iconSize * 0.52, color: tileIconColor),
-            ),
-            SizedBox(width: Responsive.wPct(context, 0.035)),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: titleSize,
-                      fontWeight: FontWeight.w600,
-                      color: danger ? scheme.error : scheme.onSurface,
-                    ),
-                  ),
-                  if (subtitle != null) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      style: TextStyle(
-                        fontSize: subtitleSize,
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            if (trailing != null) ...[
-              SizedBox(width: Responsive.wPct(context, 0.02)),
-              trailing,
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// One grouped card (v1.6.8): the rows of a section in a
-  /// single rounded card, separated by hairline dividers that
-  /// start after the icon tile (not edge to edge). The whole
-  /// group shares one staggered entrance.
-  Widget _group({required int index, required List<Widget> children}) {
-    final scheme = Theme.of(context).colorScheme;
-    final pad = Responsive.horizontalPadding(context);
-    final dividerIndent =
-        Responsive.wPct(context, 0.04) +
-        Responsive.wPct(context, 0.13).clamp(48.0, 56.0).toDouble() +
-        Responsive.wPct(context, 0.035);
-    final rows = <Widget>[];
-    for (var i = 0; i < children.length; i++) {
-      rows.add(children[i]);
-      if (i < children.length - 1) {
-        rows.add(
-          Divider(
-            height: 1,
-            thickness: 1,
-            indent: dividerIndent,
-            endIndent: Responsive.wPct(context, 0.04),
-            color: scheme.outlineVariant.withValues(alpha: 0.5),
-          ),
-        );
-      }
-    }
-    return _Entrance(
-      index: index,
-      child: Card(
-        margin: EdgeInsets.fromLTRB(
-          pad,
-          0,
-          pad,
-          // v1.7.1: group bottom margin 1.2% -> 0.8% of height.
-          Responsive.hPct(context, 0.008),
-        ),
-        clipBehavior: Clip.antiAlias,
-        // v1.7.5: card border 1px -> 0.5px (Settings group cards
-        // only — the width lives in the global CardThemeData in
-        // app_theme.dart, so this local shape overrides it just
-        // here). Same radius (16) and same colour
-        // (outlineVariant) as the theme — only the width changes.
-        // 0.5 logical px is 1 physical px on a 2x screen where
-        // 1.0 was 2, so the edge reads visibly thinner in both
-        // themes, and in dark theme the #434343 edge stops
-        // looking heavy against the black page. The 1px
-        // hairline dividers BETWEEN rows inside a card are
-        // unchanged (they were never the heavy look — the outer
-        // border was).
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: scheme.outlineVariant, width: 0.5),
-        ),
-        child: Column(mainAxisSize: MainAxisSize.min, children: rows),
-      ),
-    );
-  }
-
   // v1.7.1: label top padding 2.8% -> 1.4% of height (dead-space
   // cut); label style itself unchanged.
   // v1.7.3: top 1.4% -> 1.0% — the @username -> APPEARANCE gap
@@ -1389,6 +1246,105 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     ),
   );
+
+  /// Trailing status for the About row (v1.7.5): live
+  /// download state first — "Downloading… NN%" ticks with
+  /// AppUpdater's progress (no % while the total is unknown);
+  /// "Download complete" once the APK is verified; a failed
+  /// download falls back to "Update available" so tapping
+  /// retries. "Checking update…" + spinner while a check runs;
+  /// "Update available" when one exists; green tick + "Latest
+  /// version" when up to date; chevron when unknown. A method
+  /// since v1.8.4 so the About row can be a [SettingsCardRow]
+  /// value (an if/else chain cannot sit in a named argument).
+  Widget _updateStatusTrailing() {
+    final scheme = Theme.of(context).colorScheme;
+    if (_updateDownloading) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(
+              value: _updateProgressKnown ? _updateProgress : null,
+              strokeWidth: 2,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            _updateProgressKnown
+                ? 'Downloading… ${(_updateProgress * 100).round()}%'
+                : 'Downloading…',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: scheme.primary,
+            ),
+          ),
+        ],
+      );
+    }
+    if (_updateDownloadComplete) {
+      return const Text(
+        'Download complete',
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.bold,
+          color: AppColors.success,
+        ),
+      );
+    }
+    if (_checkingUpdate) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            'Checking update…',
+            style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+          ),
+        ],
+      );
+    }
+    if (_updateInfo != null) {
+      return Text(
+        'Update available',
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.bold,
+          color: scheme.primary,
+        ),
+      );
+    }
+    if (_updateUpToDate) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.check_circle_rounded,
+            size: 18,
+            color: AppColors.success,
+          ),
+          const SizedBox(width: 4),
+          const Text(
+            'Latest version',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: AppColors.success,
+            ),
+          ),
+        ],
+      );
+    }
+    return Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1598,313 +1554,187 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
             _sectionLabel('Appearance'),
-            _group(
+            _Entrance(
               index: 1,
-              children: [
-                // Dark mode (v1.1.23): the theme toggle as a row
-                // in the Appearance group. Same code path as the
-                // old AppBar button — themeController.setMode —
-                // the Switch (and tapping the row) just flips it.
-                _row(
-                  icon: Icons.dark_mode_rounded,
-                  title: 'Dark mode',
-                  subtitle: 'Light or dark theme',
-                  trailing: ValueListenableBuilder<ThemeSettings>(
-                    valueListenable: widget.themeController,
-                    builder: (context, settings, _) {
+              child: SettingsCard(
+                rows: [
+                  // Dark mode (v1.1.23): the theme toggle as a row
+                  // in the Appearance group. Same code path as the
+                  // old AppBar button — themeController.setMode —
+                  // the Switch (and tapping the row) just flips it.
+                  SettingsCardRow(
+                    icon: Icons.dark_mode_rounded,
+                    title: 'Dark mode',
+                    subtitle: 'Light or dark theme',
+                    trailing: ValueListenableBuilder<ThemeSettings>(
+                      valueListenable: widget.themeController,
+                      builder: (context, settings, _) {
+                        final isDark =
+                            Theme.of(context).brightness == Brightness.dark;
+                        return Switch(
+                          value: isDark,
+                          onChanged: (v) => widget.themeController.setMode(
+                            v ? AppThemeMode.dark : AppThemeMode.light,
+                          ),
+                        );
+                      },
+                    ),
+                    onTap: () {
                       final isDark =
                           Theme.of(context).brightness == Brightness.dark;
-                      return Switch(
-                        value: isDark,
-                        onChanged: (v) => widget.themeController.setMode(
-                          v ? AppThemeMode.dark : AppThemeMode.light,
-                        ),
+                      widget.themeController.setMode(
+                        isDark ? AppThemeMode.light : AppThemeMode.dark,
                       );
                     },
                   ),
-                  onTap: () {
-                    final isDark =
-                        Theme.of(context).brightness == Brightness.dark;
-                    widget.themeController.setMode(
-                      isDark ? AppThemeMode.light : AppThemeMode.dark,
-                    );
-                  },
-                ),
-              ],
+                ],
+              ),
             ),
             _sectionLabel('Chat'),
-            _group(
+            _Entrance(
               index: 2,
-              children: [
-                _row(
-                  icon: Icons.lock_rounded,
-                  title: 'App lock',
-                  subtitle: 'Lock Tabut with a password',
-                  trailing: Switch(
-                    value: _appLock,
-                    onChanged: _onAppLockToggle,
+              child: SettingsCard(
+                rows: [
+                  SettingsCardRow(
+                    icon: Icons.lock_rounded,
+                    title: 'App lock',
+                    subtitle: 'Lock Tabut with a password',
+                    trailing: Switch(
+                      value: _appLock,
+                      onChanged: _onAppLockToggle,
+                    ),
                   ),
-                ),
-                if (_appLock)
-                  _row(
-                    icon: Icons.timer_rounded,
-                    title: 'Lock after',
-                    trailing: Text(
-                      AppLockService.delayLabel(
-                        AppLockService.instance.lockDelaySeconds,
-                      ),
-                      style: TextStyle(
-                        fontSize: math.min(
-                          Responsive.wPct(context, 0.038),
-                          14.0,
+                  if (_appLock)
+                    SettingsCardRow(
+                      icon: Icons.timer_rounded,
+                      title: 'Lock after',
+                      trailing: Text(
+                        AppLockService.delayLabel(
+                          AppLockService.instance.lockDelaySeconds,
                         ),
+                        style: TextStyle(
+                          fontSize: math.min(
+                            Responsive.wPct(context, 0.038),
+                            14.0,
+                          ),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      onTap: _pickLockDelay,
+                    ),
+                  if (_appLock)
+                    SettingsCardRow(
+                      icon: Icons.password_rounded,
+                      title: 'Change app-lock password',
+                      trailing: Icon(
+                        Icons.chevron_right_rounded,
                         color: scheme.onSurfaceVariant,
                       ),
+                      onTap: _changeAppLockPassword,
                     ),
-                    onTap: _pickLockDelay,
-                  ),
-                if (_appLock)
-                  _row(
-                    icon: Icons.password_rounded,
-                    title: 'Change app-lock password',
-                    trailing: Icon(
-                      Icons.chevron_right_rounded,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                    onTap: _changeAppLockPassword,
-                  ),
-              ],
+                ],
+              ),
             ),
             // Devices (v1.7.4): "Link a device" opens the
             // Linked devices modal — Add new device (scanner)
             // on top, the list of logged-in devices below.
             // Its own group after Chat, before About.
             _sectionLabel('Devices'),
-            _group(
+            _Entrance(
               index: 3,
-              children: [
-                _row(
-                  icon: Icons.devices_rounded,
-                  title: 'Link a device',
-                  subtitle: 'See where you\'re logged in',
-                  trailing: Icon(
-                    Icons.chevron_right_rounded,
-                    color: scheme.onSurfaceVariant,
+              child: SettingsCard(
+                rows: [
+                  SettingsCardRow(
+                    icon: Icons.devices_rounded,
+                    title: 'Link a device',
+                    subtitle: 'See where you\'re logged in',
+                    trailing: Icon(
+                      Icons.chevron_right_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    onTap: _openLinkedDevices,
                   ),
-                  onTap: _openLinkedDevices,
-                ),
-              ],
+                ],
+              ),
             ),
             _sectionLabel('About'),
-            _group(
+            _Entrance(
               index: 4,
-              children: [
-                // Live update-status row (v1.1.22, v1.1.25,
-                // v1.1.35, v1.4.4, v1.7.5): the real Buraq app icon
-                // left, the app name + version in the middle, live
-                // status on the right — "Checking update…" +
-                // spinner only while a check is running, GREEN
-                // tick + "Latest version" when up to date, app
-                // blue "Update available" when an update exists,
-                // chevron when unknown. v1.7.5: while the row's
-                // update is downloading the row shows
-                // "Downloading… NN%" LIVE (same AppUpdater
-                // downloadChanged stream the dialog shows, with
-                // a determinate ring when the total is known) —
-                // never a stale "Update available" mid-download;
-                // when it finishes the row says "Download
-                // complete" (green, tap opens the Install
-                // dialog); a failed download falls back to
-                // "Update available" so tapping retries. The
-                // downloading/complete states come FIRST, so a
-                // check running at the same time never hides
-                // the live % behind the "Checking" spinner.
-                // Checks automatically when Settings opens;
-                // tapping re-checks and opens the update dialog
-                // ONLY when an update is available — never when
-                // up to date.
-                InkWell(
-                  onTap: _openUpdateSheet,
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: Responsive.wPct(context, 0.04),
-                      // v1.7.1: update row padding 1.8% -> 1.2%,
-                      // same cut as _row.
-                      vertical: Responsive.hPct(context, 0.012),
+              child: SettingsCard(
+                rows: [
+                  // Live update-status row (v1.1.22, v1.1.25,
+                  // v1.1.35, v1.4.4, v1.7.5): the real Buraq app icon
+                  // left, the app name + version in the middle, live
+                  // status on the right — "Checking update…" +
+                  // spinner only while a check is running, GREEN
+                  // tick + "Latest version" when up to date, app
+                  // blue "Update available" when an update exists,
+                  // chevron when unknown. v1.7.5: while the row's
+                  // update is downloading the row shows
+                  // "Downloading… NN%" LIVE (same AppUpdater
+                  // downloadChanged stream the dialog shows, with
+                  // a determinate ring when the total is known) —
+                  // never a stale "Update available" mid-download;
+                  // when it finishes the row says "Download
+                  // complete" (green, tap opens the Install
+                  // dialog); a failed download falls back to
+                  // "Update available" so tapping retries. The
+                  // downloading/complete states come FIRST, so a
+                  // check running at the same time never hides
+                  // the live % behind the "Checking" spinner.
+                  // Checks automatically when Settings opens;
+                  // tapping re-checks and opens the update dialog
+                  // ONLY when an update is available — never when
+                  // up to date.
+                  SettingsCardRow(
+                    // Bare logo (v1.6.16): no white circle, no
+                    // background — just the mark. White variant in
+                    // dark theme, black in light. The card sizes
+                    // it to the icon-tile box (v1.8.4).
+                    leading: SvgPicture.asset(
+                      Theme.of(context).brightness == Brightness.dark
+                          ? 'assets/app_logo_white.svg'
+                          : 'assets/app_logo.svg',
                     ),
-                    child: Row(
-                      children: [
-                        // Bare logo (v1.6.16): no white circle,
-                        // no background — just the mark. White
-                        // variant in dark theme, black in light.
-                        SvgPicture.asset(
-                          Theme.of(context).brightness == Brightness.dark
-                              ? 'assets/app_logo_white.svg'
-                              : 'assets/app_logo.svg',
-                          width: 48,
-                          height: 48,
-                        ),
-                        SizedBox(width: Responsive.wPct(context, 0.035)),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              // App name, small and lowercase
-                              // (v1.4.5); the version sits under it,
-                              // also small.
-                              const Text(
-                                'tabut',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                'v$_appVersion',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        SizedBox(width: Responsive.wPct(context, 0.02)),
-                        // v1.7.5: live download state first — see
-                        // the comment above the row. "Downloading…
-                        // NN%" ticks with AppUpdater's progress
-                        // (no % while the total is still unknown);
-                        // "Download complete" once the APK is
-                        // verified; a failed download falls
-                        // through to "Update available" below.
-                        if (_updateDownloading)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  value: _updateProgressKnown
-                                      ? _updateProgress
-                                      : null,
-                                  strokeWidth: 2,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                _updateProgressKnown
-                                    ? 'Downloading… ${(_updateProgress * 100).round()}%'
-                                    : 'Downloading…',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold,
-                                  color: scheme.primary,
-                                ),
-                              ),
-                            ],
-                          )
-                        else if (_updateDownloadComplete)
-                          const Text(
-                            'Download complete',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.green,
-                            ),
-                          )
-                        else if (_checkingUpdate)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                'Checking update…',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          )
-                        else if (_updateInfo != null)
-                          Text(
-                            'Update available',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              color: scheme.primary,
-                            ),
-                          )
-                        else if (_updateUpToDate)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.check_circle_rounded,
-                                size: 18,
-                                color: Colors.green,
-                              ),
-                              const SizedBox(width: 4),
-                              // Small status text only (v1.4.5) —
-                              // the version lives under the name.
-                              const Text(
-                                'Latest version',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.green,
-                                ),
-                              ),
-                            ],
-                          )
-                        else
-                          Icon(
-                            Icons.chevron_right_rounded,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                      ],
+                    title: 'tabut',
+                    titleSize: 14,
+                    subtitle: 'v$_appVersion',
+                    subtitleSize: 11,
+                    trailing: _updateStatusTrailing(),
+                    onTap: _openUpdateSheet,
+                  ),
+                  // Developer Contact (v1.6.8, renamed v1.7.3;
+                  // the globe icon became the </> code icon):
+                  // replaces the v1.4.5 contact card. Tap opens
+                  // the site in the default browser.
+                  SettingsCardRow(
+                    icon: Icons.code_rounded,
+                    title: 'Developer Contact',
+                    subtitle: 'masudibnbelat.vercel.app',
+                    trailing: Icon(
+                      Icons.open_in_new_rounded,
+                      size: 20,
+                      color: scheme.onSurfaceVariant,
                     ),
+                    onTap: _openDeveloperWebsite,
                   ),
-                ),
-                // Developer Contact (v1.6.8, renamed v1.7.3;
-                // the globe icon became the </> code icon):
-                // replaces the v1.4.5 contact card. Tap opens
-                // the site in the default browser.
-                _row(
-                  icon: Icons.code_rounded,
-                  title: 'Developer Contact',
-                  subtitle: 'masudibnbelat.vercel.app',
-                  trailing: Icon(
-                    Icons.open_in_new_rounded,
-                    size: 20,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  onTap: _openDeveloperWebsite,
-                ),
-              ],
+                ],
+              ),
             ),
             _sectionLabel('Account'),
-            _group(
+            _Entrance(
               index: 5,
-              children: [
-                _row(
-                  icon: Icons.logout_rounded,
-                  title: 'Log out',
-                  subtitle: 'Sign out of Tabut on this phone',
-                  danger: true,
-                  onTap: _confirmLogout,
-                ),
-              ],
+              child: SettingsCard(
+                rows: [
+                  SettingsCardRow(
+                    icon: Icons.logout_rounded,
+                    title: 'Log out',
+                    subtitle: 'Sign out of Tabut on this phone',
+                    danger: true,
+                    onTap: _confirmLogout,
+                  ),
+                ],
+              ),
             ),
             // v1.7.1: list bottom spacer 3.0% -> 1.5% of height.
             SizedBox(height: Responsive.hPct(context, 0.015)),

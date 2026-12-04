@@ -1153,12 +1153,42 @@ class _ChatScreenState extends State<ChatScreen>
         return;
       }
       // Declined (v1.6.0, Bug 1): the peer declined my request.
-      // Drop the pending banner — I am no longer waiting.
+      // Drop the pending banner — I am no longer waiting — and
+      // leave a system row, like the accept row, so the decline
+      // is visible in the chat instead of silently vanishing.
+      // (v1.8.5: the chat itself stays in the sender's list
+      // whether the request is accepted or not.) Deterministic
+      // id, deduped like 'accept' — Home's listener upserts the
+      // same row when the chat is closed, so a re-delivered
+      // decline never doubles it.
       if (msg.kind == 'decline') {
         unawaited(
           FriendRequestStore.instance.clearOutgoing(widget.chat.username),
         );
+        final declineId = msg.id.isNotEmpty
+            ? msg.id
+            : 'decline-${widget.chat.username}';
+        final declineText = '@${widget.chat.username} declined your request';
+        final already = _messages.any(
+          (m) =>
+              m.id == declineId ||
+              (m.kind == MessageKind.system && m.text == declineText),
+        );
         setState(() => _outgoingPending = false);
+        if (already) return;
+        setState(() {
+          _messages.add(
+            ChatMessage(
+              id: declineId,
+              chatId: widget.chat.id,
+              text: declineText,
+              isMine: false,
+              time: DateTime.now(),
+              kind: MessageKind.system,
+            ),
+          );
+        });
+        _persist();
         return;
       }
       // Reaction from the peer (v1.4.5): one emoji per person —

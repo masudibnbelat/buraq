@@ -1037,6 +1037,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
           title: 'tabut',
           debugShowCheckedModeBanner: false,
           navigatorKey: navigatorKey,
+          navigatorObservers: [routeObserver],
           theme: themeController.lightTheme(),
           darkTheme: themeController.darkTheme(),
           themeMode: themeController.themeMode,

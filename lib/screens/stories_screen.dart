@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -9,7 +10,10 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
+import '../models/models.dart';
 import '../services/api_client.dart';
+import '../services/chat_service.dart';
+import '../services/local_db.dart';
 import '../theme/app_theme.dart';
 import '../services/auth_service.dart';
 import '../services/friend_requests.dart';
@@ -18,6 +22,7 @@ import '../services/story_service.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
+import 'chat_screen.dart';
 import 'media_gallery_panel.dart';
 
 enum StoryKind { photo, video, text }
@@ -1427,101 +1432,122 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Scaffold(
-      appBar: AppBar(title: const Text('Story')),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : RefreshIndicator(
-              onRefresh: _load,
-              child: _authors.isEmpty && _localStories.isEmpty
-                  ? ListView(
-                      padding: const EdgeInsets.all(24),
-                      children: [
-                        const SizedBox(height: 64),
-                        Icon(
-                          Icons.auto_stories_outlined,
-                          size: 64,
-                          color: scheme.onSurfaceVariant,
+    // Two tabs: Story keeps its stories grid; Buddies lists
+    // accepted friends with an online dot, tap opens the inbox.
+    // The Story content itself is untouched — it moved into
+    // _storyBody below so the TabBarView can hold both tabs.
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Story'),
+          bottom: const TabBar(
+            tabs: [
+              Tab(text: 'Story'),
+              Tab(text: 'Buddies'),
+            ],
+          ),
+        ),
+        body: TabBarView(children: [_storyBody(scheme), const _BuddiesTab()]),
+      ),
+    );
+  }
+
+  /// The Story tab's own content, unchanged: loading spinner,
+  /// empty state, or the 2-column story grid.
+  Widget _storyBody(ColorScheme scheme) {
+    return _loading
+        ? const Center(child: CircularProgressIndicator())
+        : RefreshIndicator(
+            onRefresh: _load,
+            child: _authors.isEmpty && _localStories.isEmpty
+                ? ListView(
+                    padding: const EdgeInsets.all(24),
+                    children: [
+                      const SizedBox(height: 64),
+                      Icon(
+                        Icons.auto_stories_outlined,
+                        size: 64,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(height: 16),
+                      const Text(
+                        'No stories yet',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
                         ),
-                        const SizedBox(height: 16),
-                        const Text(
-                          'No stories yet',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w600,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _feedFailed
+                            ? 'No stories to show right now — and the server could not be reached. Tap Add to story to post the first one.'
+                            : 'Tap Add to story to post the first one.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: scheme.onSurfaceVariant),
+                      ),
+                      const SizedBox(height: 24),
+                      Center(
+                        // v1.7.0: shared pill — primary.
+                        child: BuraqPillButton(
+                          icon: Icons.add_rounded,
+                          label: 'Add to story',
+                          onPressed: () => StoryComposer.showAddSheet(
+                            context,
+                            onChanged: _load,
+                          ),
+                          variant: BuraqPillVariant.primary,
+                        ),
+                      ),
+                    ],
+                  )
+                : CustomScrollView(
+                    slivers: [
+                      SliverPadding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                        sliver: SliverGrid(
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 2,
+                                mainAxisSpacing: 12,
+                                crossAxisSpacing: 12,
+                                childAspectRatio: 0.72,
+                              ),
+                          delegate: SliverChildBuilderDelegate(
+                            (ctx, i) {
+                              if (i == 0) return _addCard(scheme);
+                              final a = i - 1;
+                              if (a < _authors.length) {
+                                return _authorCard(_authors[a], scheme);
+                              }
+                              return _localCard(
+                                _localStories[a - _authors.length],
+                                scheme,
+                              );
+                            },
+                            childCount:
+                                1 + _authors.length + _localStories.length,
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        Text(
-                          _feedFailed
-                              ? 'No stories to show right now — and the server could not be reached. Tap Add to story to post the first one.'
-                              : 'Tap Add to story to post the first one.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: scheme.onSurfaceVariant),
-                        ),
-                        const SizedBox(height: 24),
-                        Center(
-                          // v1.7.0: shared pill — primary.
-                          child: BuraqPillButton(
-                            icon: Icons.add_rounded,
-                            label: 'Add to story',
-                            onPressed: () => StoryComposer.showAddSheet(
-                              context,
-                              onChanged: _load,
-                            ),
-                            variant: BuraqPillVariant.primary,
-                          ),
-                        ),
-                      ],
-                    )
-                  : CustomScrollView(
-                      slivers: [
-                        SliverPadding(
-                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-                          sliver: SliverGrid(
-                            gridDelegate:
-                                const SliverGridDelegateWithFixedCrossAxisCount(
-                                  crossAxisCount: 2,
-                                  mainAxisSpacing: 12,
-                                  crossAxisSpacing: 12,
-                                  childAspectRatio: 0.72,
-                                ),
-                            delegate: SliverChildBuilderDelegate(
-                              (ctx, i) {
-                                if (i == 0) return _addCard(scheme);
-                                final a = i - 1;
-                                if (a < _authors.length) {
-                                  return _authorCard(_authors[a], scheme);
-                                }
-                                return _localCard(
-                                  _localStories[a - _authors.length],
-                                  scheme,
-                                );
-                              },
-                              childCount:
-                                  1 + _authors.length + _localStories.length,
-                            ),
-                          ),
-                        ),
-                        if (_feedFailed)
-                          SliverToBoxAdapter(
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                              child: Text(
-                                'Server unreachable — showing stories saved on this phone.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: scheme.onSurfaceVariant,
-                                ),
+                      ),
+                      if (_feedFailed)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                            child: Text(
+                              'Server unreachable — showing stories saved on this phone.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: scheme.onSurfaceVariant,
                               ),
                             ),
                           ),
-                      ],
-                    ),
-            ),
-    );
+                        ),
+                    ],
+                  ),
+          );
   }
 
   /// First card, always there: my photo with a + badge.
@@ -1855,6 +1881,370 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
           border: Border.all(color: ringColor, width: 2.5),
         ),
         child: ClipRRect(borderRadius: BorderRadius.circular(18), child: child),
+      ),
+    );
+  }
+}
+
+/// One accepted friend in the Buddies tab: username + display
+/// name + whether they have an avatar, plus live online state.
+class _Buddy {
+  _Buddy({
+    required this.username,
+    required this.displayName,
+    required this.hasAvatar,
+    this.avatarPath,
+  });
+  final String username;
+  String displayName;
+  bool hasAvatar;
+  String? avatarPath;
+  bool online = false;
+}
+
+/// The Buddies tab: every accepted friend as a list — avatar
+/// with the shared online dot, display name + @username, tap
+/// opens their inbox. Sorted active first (A–Z), then inactive
+/// (A–Z), case-insensitive.
+///
+/// "Accepted friend" is exactly FriendRequestStore.accepted —
+/// the set the app already maintains: accepting an incoming
+/// request, the peer accepting mine, or replying to a request
+/// all land there. Presence reuses the Home list's mechanism:
+/// GET /users/:u/presence to seed, ChatService.presence live,
+/// re-polled every 60 s.
+class _BuddiesTab extends StatefulWidget {
+  const _BuddiesTab();
+
+  @override
+  State<_BuddiesTab> createState() => _BuddiesTabState();
+}
+
+class _BuddiesTabState extends State<_BuddiesTab>
+    with SingleTickerProviderStateMixin {
+  List<_Buddy> _buddies = [];
+  bool _loading = true;
+  StreamSubscription<Map<String, dynamic>>? _presenceSub;
+  Timer? _presenceTimer;
+  late final AnimationController _presencePulse;
+  TabController? _tabController;
+
+  @override
+  void initState() {
+    super.initState();
+    _presencePulse = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1600),
+    )..repeat();
+    _presenceSub = ChatService.instance.presence.listen(_onPresence);
+    _presenceTimer = Timer.periodic(
+      const Duration(seconds: 60),
+      (_) => _refreshPresence(),
+    );
+    unawaited(_loadBuddies());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final tc = DefaultTabController.of(context);
+    if (tc != _tabController) {
+      _tabController?.removeListener(_onTabChanged);
+      _tabController = tc;
+      _tabController?.addListener(_onTabChanged);
+    }
+  }
+
+  /// Reload every time the Buddies tab is shown — a friend
+  /// accepted while the Story page was open must appear without
+  /// an app restart.
+  void _onTabChanged() {
+    if (_tabController?.index == 1) unawaited(_loadBuddies());
+  }
+
+  void _onPresence(Map<String, dynamic> p) {
+    final username = p['username'] as String? ?? '';
+    if (username.isEmpty) return;
+    final online = p['online'] as bool? ?? false;
+    final i = _buddies.indexWhere((b) => b.username == username);
+    if (i < 0 || _buddies[i].online == online) return;
+    setState(() {
+      _buddies[i].online = online;
+      _sortBuddies();
+    });
+  }
+
+  /// Accepted friends from the store, display names + avatars
+  /// from the cached profiles, presence seeded from the server.
+  /// Profile refresh runs after the list paints, so an offline
+  /// open still shows the list at once.
+  Future<void> _loadBuddies() async {
+    final store = FriendRequestStore.instance;
+    await store.load();
+    final loaded = <_Buddy>[];
+    for (final u in store.accepted) {
+      final p = await LocalDb.instance.getProfileCached(u);
+      loaded.add(
+        _Buddy(
+          username: u,
+          displayName: p?.displayName ?? u,
+          hasAvatar: p?.hasAvatar ?? false,
+          avatarPath: p?.avatarPath,
+        ),
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _buddies = loaded;
+      _sortBuddies();
+      _loading = false;
+    });
+    unawaited(_refreshPresence());
+    unawaited(_refreshProfiles());
+  }
+
+  /// Seed presence from GET /users/:u/presence (same endpoint
+  /// Home seeds from). A buddy whose presence cannot be fetched
+  /// stays offline — never blocks the list.
+  Future<void> _refreshPresence() async {
+    if (_buddies.isEmpty) return;
+    final results = await Future.wait(
+      _buddies.map((b) async {
+        try {
+          final data = await ApiClient().getPresence(b.username);
+          return MapEntry(b.username, data['online'] as bool? ?? false);
+        } catch (_) {
+          return null;
+        }
+      }),
+    );
+    if (!mounted) return;
+    var changed = false;
+    for (final e in results) {
+      if (e == null) continue;
+      final i = _buddies.indexWhere((b) => b.username == e.key);
+      if (i >= 0 && _buddies[i].online != e.value) {
+        _buddies[i].online = e.value;
+        changed = true;
+      }
+    }
+    if (changed) setState(_sortBuddies);
+  }
+
+  /// Display names + avatars from the server (same GET /users/:u
+  /// profile Home refreshes from). Updates the cached profile so
+  /// the next open is instant and offline-safe.
+  Future<void> _refreshProfiles() async {
+    if (_buddies.isEmpty) return;
+    var changed = false;
+    for (final b in _buddies) {
+      try {
+        final data = await ApiClient().getProfile(b.username);
+        final display = data['display_name'] as String?;
+        final has = data['has_avatar'] as bool? ?? false;
+        final newName = (display != null && display.isNotEmpty)
+            ? display
+            : b.username;
+        if (newName != b.displayName || has != b.hasAvatar) {
+          b.displayName = newName;
+          b.hasAvatar = has;
+          changed = true;
+          unawaited(
+            LocalDb.instance.setProfile(
+              CachedProfile(
+                username: b.username,
+                displayName: display,
+                hasAvatar: has,
+                avatarPath: b.avatarPath,
+              ),
+            ),
+          );
+        }
+      } catch (_) {
+        // Offline / unknown user: keep the cached profile.
+      }
+    }
+    if (changed && mounted) setState(_sortBuddies);
+  }
+
+  /// Active buddies first, then inactive — A–Z by display name
+  /// (case-insensitive) inside each group.
+  void _sortBuddies() {
+    _buddies.sort((a, b) {
+      if (a.online != b.online) return a.online ? -1 : 1;
+      return a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase());
+    });
+  }
+
+  /// Tap a buddy → their inbox, exactly like opening the same
+  /// chat from Home: same `live-<username>` id, same ChatItem
+  /// shape, mark read first so the badge clears.
+  Future<void> _openBuddyChat(_Buddy buddy) async {
+    final me = AuthService.instance.username ?? '';
+    final chat = ChatItem(
+      id: 'live-${buddy.username}',
+      name: buddy.displayName,
+      username: buddy.username,
+      lastMessage: 'Tap to open chat',
+      time: DateTime.now(),
+      avatarColor: Theme.of(context).colorScheme.primary,
+      online: buddy.online,
+      avatarUrl: buddy.hasAvatar ? ApiClient().avatarUrl(buddy.username) : null,
+      avatarPath: buddy.avatarPath,
+    );
+    if (me.isNotEmpty) {
+      await LocalDb.instance.markContactRead(me, chat.id);
+    }
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    );
+    if (mounted) unawaited(_loadBuddies());
+  }
+
+  double _avatarRadius(BuildContext context) =>
+      math.min(Responsive.wPct(context, 0.065), 26.0);
+
+  Widget _buddyRow(_Buddy buddy, ColorScheme scheme) {
+    final avatar = UserAvatar(
+      name: buddy.displayName,
+      color: scheme.primary,
+      radius: _avatarRadius(context),
+      imageUrl: buddy.hasAvatar ? ApiClient().avatarUrl(buddy.username) : null,
+      imageFile: buddy.avatarPath != null ? File(buddy.avatarPath!) : null,
+    );
+    return InkWell(
+      onTap: () => _openBuddyChat(buddy),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: Responsive.wPct(context, 0.04),
+          vertical: Responsive.hPct(context, 0.012),
+        ),
+        child: Row(
+          children: [
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                avatar,
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: PresenceDot(
+                    online: buddy.online,
+                    pulse: _presencePulse,
+                    dotSize: 13,
+                    boxSize: 26,
+                  ),
+                ),
+              ],
+            ),
+            SizedBox(width: Responsive.wPct(context, 0.035)),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    buddy.displayName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(context, 0.045), 17.0),
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '@${buddy.username}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: math.min(Responsive.wPct(context, 0.036), 14.0),
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _tabController?.removeListener(_onTabChanged);
+    _presenceSub?.cancel();
+    _presenceTimer?.cancel();
+    _presencePulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_buddies.isEmpty) {
+      return RefreshIndicator(
+        onRefresh: _loadBuddies,
+        child: ListView(
+          padding: EdgeInsets.symmetric(
+            horizontal: Responsive.horizontalPadding(context),
+          ),
+          children: [
+            SizedBox(height: Responsive.hPct(context, 0.12)),
+            Icon(
+              Icons.people_outline_rounded,
+              size: math.min(Responsive.wPct(context, 0.16), 64.0),
+              color: scheme.onSurfaceVariant,
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.02)),
+            Text(
+              'No buddies yet',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: math.min(Responsive.wPct(context, 0.05), 18.0),
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            ),
+            SizedBox(height: Responsive.hPct(context, 0.008)),
+            Text(
+              'Friends you accept appear here. Accept a friend request, or send one and wait for them to accept.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: math.min(Responsive.wPct(context, 0.036), 14.0),
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    final dividerIndent =
+        Responsive.wPct(context, 0.04) +
+        _avatarRadius(context) * 2 +
+        Responsive.wPct(context, 0.035);
+    return RefreshIndicator(
+      onRefresh: _loadBuddies,
+      child: ListView.separated(
+        padding: EdgeInsets.symmetric(
+          vertical: Responsive.hPct(context, 0.008),
+        ),
+        itemCount: _buddies.length,
+        separatorBuilder: (_, _) => Divider(
+          height: 1,
+          thickness: 1,
+          indent: dividerIndent,
+          endIndent: Responsive.wPct(context, 0.04),
+          color: scheme.outlineVariant.withValues(alpha: 0.5),
+        ),
+        itemBuilder: (context, i) => _buddyRow(_buddies[i], scheme),
       ),
     );
   }

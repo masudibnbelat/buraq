@@ -42,6 +42,12 @@ class FriendRequestStore {
   FriendRequestStore._();
   static final FriendRequestStore instance = FriendRequestStore._();
 
+  /// Inbox preview for a request the peer declined (v1.8.5): the
+  /// chat STAYS in the sender's list with this preview, accepted
+  /// or not — the decline only clears the waiting flag, it never
+  /// removes the chat.
+  static const declinedPreview = 'Request declined';
+
   static const _acceptedKey = 'fr_accepted_v1';
   static const _outgoingKey = 'fr_outgoing_v1';
   static const _incomingKey = 'fr_incoming_v1';
