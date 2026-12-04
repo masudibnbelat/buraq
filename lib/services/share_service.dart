@@ -569,6 +569,10 @@ class ShareService {
       await _setupPeerConnection(host: true);
       final offer = await _pc!.createOffer();
       await _pc!.setLocalDescription(offer);
+      // DIAG (mic bug, fourth round): direction of the first
+      // offer's audio m-line — the baseline the re-offer is
+      // compared against.
+      print('Buraq: share first-offer audio=${_audioDirection(offer.sdp)}');
       _sendSignal({
         'kind': 'share-offer',
         'room_id': session!.roomId,
@@ -1014,6 +1018,65 @@ class ShareService {
     return true;
   }
 
+  /// DIAG (mic bug, fourth round): the direction of the `m=audio`
+  /// section of an SDP string — `sendonly` / `sendrecv` /
+  /// `recvonly` / `inactive`, or `none` when there is no audio
+  /// m-line at all. A section with no direction line defaults to
+  /// `sendrecv` (the RFC default). Pure string parsing, never
+  /// throws. Logcat tag: `Buraq: share ...`.
+  static String _audioDirection(String? sdp) {
+    if (sdp == null || sdp.isEmpty) return 'none';
+    final lines = sdp.split('\n');
+    var inAudio = false;
+    for (final raw in lines) {
+      final line = raw.trim();
+      if (line.startsWith('m=')) {
+        if (inAudio) break;
+        inAudio = line.startsWith('m=audio');
+        continue;
+      }
+      if (!inAudio) continue;
+      if (line == 'a=sendonly' ||
+          line == 'a=sendrecv' ||
+          line == 'a=recvonly' ||
+          line == 'a=inactive') {
+        return line.substring(2);
+      }
+    }
+    return inAudio ? 'sendrecv' : 'none';
+  }
+
+  /// DIAG (mic bug, fourth round): one-shot RTP check 3 s after a
+  /// negotiation — proves whether audio bytes actually flow, vs
+  /// the negotiation succeeding but nothing playing. Logs one
+  /// line; a failed getStats just logs nothing. Never throws.
+  Future<void> _logAudioRtp({required bool outbound}) async {
+    final pc = _pc;
+    if (pc == null) return;
+    await Future.delayed(const Duration(seconds: 3));
+    if (_pc != pc || state.value != ShareState.live) return;
+    try {
+      final reports = await pc.getStats();
+      for (final r in reports) {
+        final kind = r.values['kind'] ?? r.values['mediaType'];
+        if (kind != 'audio') continue;
+        if (outbound && r.type == 'outbound-rtp') {
+          print('Buraq: share audio RTP sent bytes=${r.values['bytesSent']}');
+          return;
+        }
+        if (!outbound && r.type == 'inbound-rtp') {
+          print(
+            'Buraq: share audio RTP received bytes=${r.values['bytesReceived']}',
+          );
+          return;
+        }
+      }
+      print(
+        'Buraq: share audio RTP ${outbound ? 'sent' : 'received'} bytes=none (no audio rtp report)',
+      );
+    } catch (_) {}
+  }
+
   /// Re-offer the current tracks to the connected viewer (host
   /// only, after a track was added mid-share — the mic turned on
   /// late). The viewer answers a re-offer exactly like the first
@@ -1039,6 +1102,11 @@ class ShareService {
       try {
         final offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
+        // DIAG (mic bug, fourth round): the audio m-line
+        // direction of the re-offer actually sent — proves
+        // whether the enable-before-offer landed (sendonly /
+        // sendrecv) or the line is still inactive.
+        print('Buraq: share re-offer audio=${_audioDirection(offer.sdp)}');
         _sendSignal({
           'kind': 'share-offer',
           'room_id': session?.roomId ?? '',
@@ -1046,7 +1114,8 @@ class ShareService {
           'from': _myUsername,
         });
         return true;
-      } catch (_) {
+      } catch (e) {
+        print('Buraq: share re-offer attempt $attempt failed: $e');
         if (attempt < 2) {
           await Future.delayed(const Duration(milliseconds: 600));
         }
@@ -1747,6 +1816,11 @@ class ShareService {
         if (audio != null) {
           _remoteAudioTrack = audio;
           audio.enabled = !micMuted.value;
+          // DIAG (mic bug, fourth round): proves the remote
+          // audio track arrived and whether it is enabled.
+          print(
+            'Buraq: share remote audio track arrived enabled=${audio.enabled}',
+          );
         }
       }
     };
@@ -1952,7 +2026,17 @@ class ShareService {
           );
           _remoteDescriptionSet = true;
           await _flushPendingIce();
-        } catch (_) {}
+          // DIAG (mic bug, fourth round): direction of the
+          // answer the host actually applied.
+          print(
+            'Buraq: share answer applied audio=${_audioDirection(sdp['sdp'] as String?)}',
+          );
+          // DIAG: one-shot RTP check 3 s later — proves whether
+          // the host is actually sending audio bytes.
+          unawaited(_logAudioRtp(outbound: true));
+        } catch (e) {
+          print('Buraq: share answer apply failed: $e');
+        }
       case 'share-ice':
         if (roomId != session?.roomId) return;
         final candidate = payload['candidate'] as Map<String, dynamic>?;
@@ -2034,14 +2118,26 @@ class ShareService {
       );
       _remoteDescriptionSet = true;
       await _flushPendingIce();
+      // DIAG (mic bug, fourth round): direction of the offer
+      // the viewer actually applied, and of the answer sent
+      // back — proves whether the re-offer reached the viewer
+      // with an active audio m-line.
+      print(
+        'Buraq: share offer applied audio=${_audioDirection(sdp['sdp'] as String?)}',
+      );
       final answer = await _pc!.createAnswer();
       await _pc!.setLocalDescription(answer);
+      print('Buraq: share answer sent audio=${_audioDirection(answer.sdp)}');
       _sendSignal({
         'kind': 'share-answer',
         'room_id': session?.roomId ?? '',
         'sdp': answer.toMap(),
         'from': _myUsername,
       });
+      // DIAG: one-shot RTP check 3 s later — proves whether
+      // audio bytes arrive at all (vs negotiation succeeding
+      // but nothing playing).
+      unawaited(_logAudioRtp(outbound: false));
     } catch (e) {
       if (reoffer) {
         print('Buraq: share re-offer failed ($e) — keeping the live share');
