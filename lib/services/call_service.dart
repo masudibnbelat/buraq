@@ -1064,6 +1064,13 @@ class CallService {
       try {
         await _pc?.close();
       } catch (_) {}
+      // v1.9.5 — dispose too (see _cleanup): a half-built PC
+      // left undisposed keeps the native audio session in
+      // MODE_IN_COMMUNICATION even though the call never
+      // connected; the retry builds a fresh PC anyway.
+      try {
+        await _pc?.dispose();
+      } catch (_) {}
       _pc = null;
       // The call went away while answering (declined / timed out
       // mid-camera-start): _resetState already cleared the offer,
@@ -3649,8 +3656,22 @@ class CallService {
     // exit below finishes the activity; onDestroy must see
     // callLive=false or it restarts the foreground service.
     await _stopCallForegroundService();
+    // v1.9.5 — DISPOSE, not just close: flutter_webrtc's native
+    // AudioSwitchManager sets MODE_IN_COMMUNICATION on the first
+    // getUserMedia / remote audio track and only restores
+    // MODE_NORMAL in peerConnectionDispose, when the last
+    // peer-connection observer is removed. close() alone leaves
+    // the observer registered, so the phone stayed in call mode
+    // forever after the first call — every later voice message
+    // played through the earpiece (and BT headphones lost A2DP)
+    // instead of the headphones / loudspeaker. dispose() also
+    // closes the connection natively, so this is strictly more
+    // teardown, never less.
     try {
       await _pc?.close();
+    } catch (_) {}
+    try {
+      await _pc?.dispose();
     } catch (_) {}
     _pc = null;
     _remoteStream = null;

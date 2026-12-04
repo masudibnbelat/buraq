@@ -468,6 +468,12 @@ class GroupCallService {
     try {
       await p.pc.close();
     } catch (_) {}
+    // v1.9.5 — dispose too (see CallService._cleanup):
+    // close() alone never restores MODE_NORMAL, so a peer
+    // leaving could leave the phone stuck in call mode.
+    try {
+      await p.pc.dispose();
+    } catch (_) {}
     try {
       await p.remoteRenderer.dispose();
     } catch (_) {}
@@ -484,6 +490,11 @@ class GroupCallService {
     for (final p in _peers.values) {
       try {
         await p.pc.close();
+      } catch (_) {}
+      // v1.9.5 — dispose too (see CallService._cleanup):
+      // close() alone never restores MODE_NORMAL.
+      try {
+        await p.pc.dispose();
       } catch (_) {}
       try {
         await p.remoteRenderer.dispose();

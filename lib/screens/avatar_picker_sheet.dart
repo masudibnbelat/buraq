@@ -134,16 +134,16 @@ class _BuiltinAvatarPickerSheetState extends State<_BuiltinAvatarPickerSheet> {
               },
             ),
             const SizedBox(height: 20),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                BuraqPillButton(
-                  label: 'Save',
-                  onPressed: _selected == null
-                      ? null
-                      : () => Navigator.pop(context, _selected),
-                ),
-              ],
+            // Full-width primary Save: the bottom-right pill was
+            // far too small. Same look, same height/radius — just
+            // the full sheet width, like the app's other sheet
+            // actions (BuraqPillButton fullWidth).
+            BuraqPillButton(
+              label: 'Save',
+              fullWidth: true,
+              onPressed: _selected == null
+                  ? null
+                  : () => Navigator.pop(context, _selected),
             ),
           ],
         ),

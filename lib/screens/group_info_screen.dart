@@ -940,6 +940,19 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     );
   }
 
+  /// Mute bell (v1.9.6): the 4th round button under the group
+  /// name — a quick toggle for the SAME GroupMeta.muted the
+  /// 'Mute notifications' card row switches, so the bell and
+  /// the row always agree (both read _meta; either toggle
+  /// rebuilds the whole screen). The card row stays — the bell
+  /// is only the shortcut.
+  Future<void> _toggleMute() async {
+    final meta = _meta;
+    if (meta == null) return;
+    await meta.setMuted(!meta.muted);
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -1074,6 +1087,23 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       tooltip: 'Video call',
                       delay: 2,
                       onTap: () => _openCall(true),
+                    ),
+                    const SizedBox(width: 20),
+                    // Mute bell (v1.9.6): 4th round button —
+                    // same GroupMeta.muted as the card row.
+                    // Muted = filled primary + bell-off;
+                    // unmuted = plain bell. 4 x 56 + 3 x 20 =
+                    // 284 px, fits a 360 px phone.
+                    _RoundAction(
+                      icon: (_meta?.muted ?? false)
+                          ? Icons.notifications_off_rounded
+                          : Icons.notifications_rounded,
+                      tooltip: (_meta?.muted ?? false)
+                          ? 'Unmute notifications'
+                          : 'Mute notifications',
+                      filled: _meta?.muted ?? false,
+                      delay: 3,
+                      onTap: _toggleMute,
                     ),
                   ],
                 ),

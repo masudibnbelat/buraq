@@ -1,4 +1,5 @@
 // Location: lib/services/builtin_avatar.dart
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -54,14 +55,43 @@ String builtinAvatarAssetFor(String key) =>
 /// converts to WebP/JPEG) — no server change: the illustration
 /// becomes a real photo everyone sees. Returns null when the
 /// SVG cannot be decoded.
+///
+/// The pastel circle fills the whole square: the picture is
+/// scaled onto the canvas (cover + centred). dart:ui
+/// Picture.toImage() does NOT scale — it draws the picture at
+/// its NATURAL size, top-left aligned, into an image of the
+/// requested size. The SVGs are 200x200 (viewBox only, no
+/// width/height), so the old toImage(512, 512) left the
+/// illustration in the top-left 200x200 of a mostly
+/// transparent 512 canvas — after upload it showed small,
+/// stuck in one corner of the round DP (v1.9.3 bug, group
+/// "fucklore"; proven by test: opaque bbox was (0,0)-(199,199)
+/// in a 512x512 PNG). The user photo flow (settings
+/// _changeAvatar) uses this same function, so the same fix
+/// covers it.
 Future<Uint8List?> renderBuiltinAvatarPng(
   String asset, {
   int size = 512,
 }) async {
   try {
     final info = await vg.loadPicture(SvgAssetLoader(asset), null);
-    final image = await info.picture.toImage(size, size);
-    info.picture.dispose();
+    final picture = info.picture;
+    final natural = info.size;
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    if (natural.width > 0 &&
+        natural.height > 0 &&
+        natural.width.isFinite &&
+        natural.height.isFinite) {
+      final scale = math.max(size / natural.width, size / natural.height);
+      final dx = (size - natural.width * scale) / 2;
+      final dy = (size - natural.height * scale) / 2;
+      canvas.translate(dx, dy);
+      canvas.scale(scale);
+    }
+    canvas.drawPicture(picture);
+    picture.dispose();
+    final image = await recorder.endRecording().toImage(size, size);
     final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
     image.dispose();
     return bytes?.buffer.asUint8List();

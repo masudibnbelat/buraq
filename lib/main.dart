@@ -24,6 +24,7 @@ import 'services/fcm_service.dart';
 import 'services/friend_requests.dart';
 import 'services/notification_service.dart';
 import 'services/pending_incoming_call.dart';
+import 'services/screen_wake_service.dart';
 import 'services/share_service.dart';
 import 'theme/app_theme.dart';
 import 'widgets/pill_button.dart';
@@ -763,6 +764,13 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     // a live call alive on realme/ColorOS after the app is
     // closed. The listener is removed in dispose().
     CallService.instance.status.addListener(_maybePromptBatteryExemption);
+    // v1.9.5 — app-wide keep-screen-on: a call ending switches
+    // the shared wakelock off (CallService._cleanup/_resetState),
+    // so re-assert the foreground rule on every call-status
+    // change (see ScreenWakeService.refresh). The app starts in
+    // the foreground, so the screen is kept awake from launch.
+    CallService.instance.status.addListener(_onCallStatusForWakelock);
+    unawaited(ScreenWakeService.instance.setForeground(true));
     // Permissions are asked once, after the first frame, and never
     // awaited — startup never blocks on a dialog. v1.1.26: init()
     // is awaited FIRST so the permission request cannot race ahead
@@ -890,6 +898,17 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     }
   }
 
+  /// App-wide keep-screen-on (v1.9.5): a call ending switches
+  /// the shared wakelock off (CallService._cleanup/_resetState),
+  /// so re-assert the foreground rule on every call-status
+  /// change — otherwise the screen could time out mid-chat
+  /// right after a hangup. The service owns the ordering
+  /// (immediate + delayed re-assert); this listener just
+  /// triggers it. Removed in dispose().
+  void _onCallStatusForWakelock() {
+    unawaited(ScreenWakeService.instance.refresh());
+  }
+
   /// Battery-optimisation exemption prompt (v1.6.0, item 10):
   /// fires once, when a call first connects. The foreground
   /// service alone does not survive realme/ColorOS background
@@ -945,6 +964,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   @override
   void dispose() {
     CallService.instance.status.removeListener(_maybePromptBatteryExemption);
+    CallService.instance.status.removeListener(_onCallStatusForWakelock);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -952,6 +972,22 @@ class _SignalCloneAppState extends State<SignalCloneApp>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     NotificationService.isAppInForeground = state == AppLifecycleState.resumed;
+    // v1.9.5 — app-wide keep-screen-on: the screen stays awake
+    // while Tabut is in the foreground (voice recording,
+    // messaging, or just using the app) and the normal timeout
+    // returns when it goes to the background. 'inactive' is
+    // deliberately NOT here — it also fires for in-app dialogs,
+    // the image picker and permission sheets, which are not
+    // "leaving the app"; the service itself keeps the wakelock
+    // on while a call is live, so backgrounding mid-call does
+    // not switch the screen off.
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ScreenWakeService.instance.setForeground(true));
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(ScreenWakeService.instance.setForeground(false));
+    }
     // v1.6.7: 'inactive' is deliberately NOT here — it also fires
     // for in-app dialogs, the image picker and permission sheets,
     // which are not "leaving the app".

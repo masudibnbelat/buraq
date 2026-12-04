@@ -4,6 +4,7 @@
 // be stable for the same key.
 import 'package:buraq/services/builtin_avatar.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 
 void main() {
   // Plain test(), NOT testWidgets: rasterizing needs the Flutter
@@ -31,6 +32,40 @@ void main() {
         0x1A,
         0x0A,
       ], reason: asset);
+    }
+  });
+
+  test('rasterized avatar fills the whole square', () async {
+    // Regression test for the v1.9.3 bug: Picture.toImage()
+    // does not scale, so the old code drew the 200x200 SVG at
+    // natural size in the top-left of the 512 canvas — the
+    // uploaded photo showed small, stuck in one corner of the
+    // round DP (group "fucklore"). The pastel circle touches
+    // every edge of the square, so the mid-edge pixels must be
+    // opaque, and the corners must stay transparent (the circle
+    // does not reach them — the image is centred, not
+    // stretched off-frame).
+    for (final asset in kBuiltinAvatarAssets) {
+      final png = await renderBuiltinAvatarPng(asset);
+      expect(png, isNotNull, reason: asset);
+      final decoded = img.decodePng(png!);
+      expect(decoded, isNotNull, reason: asset);
+      expect(decoded!.width, 512, reason: asset);
+      expect(decoded.height, 512, reason: asset);
+      for (final p in const [
+        [256, 2],
+        [256, 509],
+        [2, 256],
+        [509, 256],
+        [256, 256],
+      ]) {
+        expect(
+          decoded.getPixel(p[0], p[1]).a,
+          greaterThan(0),
+          reason: '$asset (${p[0]},${p[1]})',
+        );
+      }
+      expect(decoded.getPixel(0, 0).a, 0, reason: asset);
     }
   });
 

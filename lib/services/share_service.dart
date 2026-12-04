@@ -514,11 +514,14 @@ class ShareService {
       // only built when a viewer joins (see _offerToViewer), so no
       // ICE candidate is ever sent into the void.
       await _captureLocal();
-      // Both kinds: start the passive level meter now that the
-      // real capture is live (best-effort, never throws). The
-      // host screen draws its mic level bars from it; the meter
-      // sits at zero while the mic is off (default).
-      await _startMicLevel();
+      // v1.9.5 — the passive level meter does NOT start here any
+      // more: it is a second, live AudioRecord of its own, so
+      // starting it on every share lit the mic privacy indicator
+      // for the whole share even with the mic OFF (its bars sit
+      // at zero while the mic is off anyway). It now starts in
+      // [toggleMicMute] when the host mic actually turns on, and
+      // stops when it turns off; [_cleanup] still stops it as
+      // the safety net.
       if (peerUsername != null && peerUsername.isNotEmpty) {
         // Tell the peer a share is waiting (no password in the signal).
         ChatService.instance.sendSignal(
@@ -585,6 +588,11 @@ class ShareService {
   /// no file, no encoder — the PCM bytes themselves are never
   /// read, only the amplitude. Any failure here is swallowed:
   /// the meter falls back to zero and the share is unaffected.
+  ///
+  /// v1.9.5 — runs ONLY while the host mic is on (started from
+  /// [toggleMicMute], stopped there and in [_cleanup]): a live
+  /// AudioRecord of its own, it must never hold the mic open
+  /// during a mic-off share.
   Future<void> _startMicLevel() async {
     try {
       await _stopMicLevel();
@@ -814,36 +822,77 @@ class ShareService {
   /// "Mic off" and [lastError] says so. Returns true when the
   /// requested change took effect, false when turning on
   /// failed. Never throws.
+  ///
+  /// v1.9.6 — INACTIVE M-LINE (mic bug, third round): the v1.9.2
+  /// pill verified a local enabled sender — but the audio m-line
+  /// was already frozen as a=inactive in every offer, because
+  /// the mic track is DISABLED at every offer-creation moment
+  /// (mic off by default; the start-time capture and the late
+  /// capture both leave it disabled until the toggle enables
+  /// it). A disabled track negotiates a=inactive (Unified Plan
+  /// JSEP), and enabling it afterwards never restarts RTP — so
+  /// the pill went green, the meter animated, and neither viewer
+  /// heard anything, in BOTH kinds. Now turning on enables the
+  /// track FIRST and re-offers after that, so the offer carries
+  /// an active audio m-line; a failed re-offer leaves the pill
+  /// off. The two-way viewer mic ([toggleJoinMic]) never had
+  /// this bug — its track is captured enabled.
   Future<bool> toggleMicMute() async {
     if (state.value != ShareState.live) return false;
     final turningOn = micMuted.value;
     try {
       if (_roleIsHost) {
-        if (turningOn && _localAudioTrack == null) {
+        if (turningOn) {
           // No mic track yet — capture one now.
-          final ok = await _captureMicTrack();
-          if (!ok) return false;
-        }
-        for (final t in _localStream?.getAudioTracks() ?? const []) {
-          t.enabled = turningOn;
-        }
-        if (!turningOn) {
+          if (_localAudioTrack == null) {
+            if (!await _captureMicTrack()) return false;
+          }
+          // v1.9.6 — ENABLE FIRST, THEN RE-OFFER (mic bug, third
+          // round): a disabled track negotiates its audio m-line
+          // as a=inactive (Unified Plan JSEP), so every offer
+          // ever sent while the mic was off froze the m-line
+          // inactive — enabling the track afterwards never
+          // restarted RTP, and the pill still went green because
+          // the local sender existed and was enabled. The offer
+          // must be created with the track ENABLED. No PC yet
+          // (no viewer joined) is fine — the track rides the
+          // first offer, enabled.
+          for (final t in _localStream?.getAudioTracks() ?? const []) {
+            t.enabled = true;
+          }
+          var sending = await _renegotiate() && await _verifyMicSending();
+          if (!sending) {
+            // The re-offer never went out, or no audio sender is
+            // live on the PC — re-capture once, then enable +
+            // re-offer + verify again; still nothing means stay
+            // off (see the doc above).
+            var recovered = false;
+            if (await _captureMicTrack()) {
+              for (final t in _localStream?.getAudioTracks() ?? const []) {
+                t.enabled = true;
+              }
+              recovered = await _renegotiate() && await _verifyMicSending();
+            }
+            if (!recovered) {
+              for (final t in _localStream?.getAudioTracks() ?? const []) {
+                t.enabled = false;
+              }
+              lastError = 'Mic could not be shared. Tap Mic again.';
+              return false;
+            }
+          }
+        } else {
+          // v1.9.5 — mic off means the level meter stops too:
+          // it is a live AudioRecord of its own and must not
+          // keep the mic (and the privacy indicator) open while
+          // the mic is off.
+          for (final t in _localStream?.getAudioTracks() ?? const []) {
+            t.enabled = false;
+          }
           micLevel.value = 0;
+          unawaited(_stopMicLevel());
           micMuted.value = true;
           return true;
-        }
-        if (!await _verifyMicSending()) {
-          // Enabled locally but no audio sender is live on the
-          // PC — re-capture + renegotiate once more; still
-          // nothing means stay off (see the doc above).
-          final ok = await _captureMicTrack();
-          if (!ok || !await _verifyMicSending()) {
-            for (final t in _localStream?.getAudioTracks() ?? const []) {
-              t.enabled = false;
-            }
-            lastError = 'Mic could not be shared. Tap Mic again.';
-            return false;
-          }
         }
       } else {
         _remoteAudioTrack?.enabled = turningOn;
@@ -851,6 +900,10 @@ class ShareService {
     } catch (_) {
       return false;
     }
+    // v1.9.5 — the mic is really on now (host side): start the
+    // passive level meter — it only ever runs while the mic is
+    // on, never during a mic-off share. Viewer side has no meter.
+    if (_roleIsHost && turningOn) unawaited(_startMicLevel());
     micMuted.value = !turningOn;
     return true;
   }
@@ -905,9 +958,16 @@ class ShareService {
   /// audio+video capture failed on the audio side). The track
   /// starts DISABLED (mic is off by default) — the caller
   /// enables it. Returns false when the mic could not be opened
-  /// (denied / no mic) — the share goes on video-only. If a
-  /// viewer is already connected, the PC is renegotiated so the
-  /// new track reaches them.
+  /// (denied / no mic) — the share goes on video-only.
+  ///
+  /// v1.9.6 — NO renegotiation here: the offer must be created
+  /// with the track ENABLED (see [toggleMicMute]) — an offer
+  /// created while the track is still disabled negotiates the
+  /// audio m-line as a=inactive, and no RTP ever flows on it.
+  /// The caller enables the track first and re-offers after
+  /// that; a viewer already connected gets the new track that
+  /// way. At start time ([_captureLocal]) there is no PC yet,
+  /// so nothing is lost.
   Future<bool> _captureMicTrack() async {
     if (_localStream == null) return false;
     MediaStream? mic;
@@ -947,15 +1007,22 @@ class ShareService {
       } catch (_) {}
       return false;
     }
-    // v1.9.2: the caller needs to know whether the re-offer
-    // actually went out — a silent failure here was the mic bug.
-    return _renegotiate();
+    // v1.9.6: no renegotiation here — the caller ([toggleMicMute])
+    // enables the track first and re-offers after that (see the
+    // doc above). An offer created while the track is still
+    // disabled negotiates the audio m-line as a=inactive.
+    return true;
   }
 
   /// Re-offer the current tracks to the connected viewer (host
   /// only, after a track was added mid-share — the mic turned on
   /// late). The viewer answers a re-offer exactly like the first
   /// one ([_handleOffer]), so no viewer change was needed.
+  ///
+  /// v1.9.6 — also called on EVERY mic-on, after the track is
+  /// enabled ([toggleMicMute]): the offer must be created with
+  /// the track enabled, or the audio m-line negotiates as
+  /// a=inactive and no RTP ever flows.
   ///
   /// v1.9.2 — returns whether the offer was created and handed
   /// to the signal layer, retrying up to 3 times: the old
@@ -2105,8 +2172,17 @@ class ShareService {
     micMuted.value = true;
     cameraEnabled.value = true;
     viewerUsername.value = '';
+    // v1.9.5 — DISPOSE, not just close (same as CallService):
+    // flutter_webrtc only restores MODE_NORMAL in
+    // peerConnectionDispose, when the last observer is removed.
+    // close() alone left the phone in call mode after the first
+    // share, so later voice messages played through the earpiece
+    // instead of the headphones / loudspeaker.
     try {
       await _pc?.close();
+    } catch (_) {}
+    try {
+      await _pc?.dispose();
     } catch (_) {}
     _pc = null;
     for (final track in _localStream?.getTracks() ?? <MediaStreamTrack>[]) {
