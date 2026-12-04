@@ -24,6 +24,7 @@ import '../services/share_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
 import 'calls_screen.dart';
@@ -148,6 +149,12 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     if (_tab != 0) setState(() => _tab = 0);
     _chatListKey.currentState?.resetToInbox();
+    // v1.6.10: a warm resume is a new chance to discover an
+    // update published since the last launch — re-check GitHub
+    // and start the background download if one is out. This
+    // only runs on a real backgrounding (main.dart gates the
+    // signal), never for in-app resumes.
+    _chatListKey.currentState?.checkForUpdateOnResume();
   }
 
   Future<void> _maybeRejoinCall() async {
@@ -615,16 +622,19 @@ class _ChatListPageState extends State<ChatListPage>
       builder: (ctx) => AlertDialog(
         title: const Text('Notifications are off'),
         content: const Text(
-          'buraq can\'t show new-message or incoming-call banners while notifications are off. Turn them on to hear new messages and calls.',
+          'tabut can\'t show new-message or incoming-call banners while notifications are off. Turn them on to hear new messages and calls.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Not now'),
           ),
-          FilledButton(
+          // v1.7.0: shared pill — primary (confirm side;
+          // "Not now" stays a quiet TextButton).
+          BuraqPillButton(
+            label: 'Open settings',
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Open settings'),
+            variant: BuraqPillVariant.primary,
           ),
         ],
       ),
@@ -634,6 +644,11 @@ class _ChatListPageState extends State<ChatListPage>
     } else if (mounted) {
       await prefs.setBool('notifications_off_prompt_dismissed_v1', true);
     }
+    // v1.6.10: a background download may have finished while
+    // this prompt was up — the completed dialog defers while a
+    // dialog is open (ModalRoute.isCurrent), and nothing else
+    // re-triggers it, so offer it now that Home is on top again.
+    if (mounted) _maybeShowCompletedUpdate();
   }
 
   /// Entry update modal (v1.4.7): as soon as the app opens and an
@@ -648,9 +663,29 @@ class _ChatListPageState extends State<ChatListPage>
   /// completed dialog appears when it finishes — see
   /// [_onUpdaterChanged] / [_maybeShowCompletedUpdate]. A
   /// download that finished in an earlier run is offered at once
-  /// via [AppUpdater.pendingCompletedUpdate], before the 24h
-  /// throttle below can swallow it.
+  /// via [AppUpdater.pendingCompletedUpdate], before the auto
+  /// check below runs.
+  ///
+  /// v1.6.10 — this runs on EVERY launch AND on every warm
+  /// resume after a real backgrounding (see
+  /// [checkForUpdateOnResume]): the old code only ran it from
+  /// initState, so returning to a backgrounded app never checked
+  /// at all, and the (now removed) 24h throttle swallowed the
+  /// rest of the day. [_updateCheckRunning] stops two runs
+  /// overlapping (cold launch + a fast resume racing it).
+  bool _updateCheckRunning = false;
+
   Future<void> _checkForAppUpdate() async {
+    if (_updateCheckRunning) return;
+    _updateCheckRunning = true;
+    try {
+      await _checkForAppUpdateLocked();
+    } finally {
+      _updateCheckRunning = false;
+    }
+  }
+
+  Future<void> _checkForAppUpdateLocked() async {
     final pending = await AppUpdater.instance.pendingCompletedUpdate();
     if (pending != null && mounted) {
       if (await AppUpdater.instance.isVersionSkipped(pending.version)) {
@@ -661,8 +696,7 @@ class _ChatListPageState extends State<ChatListPage>
       return;
     }
     // v1.6.7: a background download that failed on an earlier run
-    // is retried at once — the 24h throttle below must not make
-    // the user wait a day for the retry.
+    // is retried at once — never make the user wait for the retry.
     final failed = await AppUpdater.instance.failedBackgroundVersion();
     if (failed != null && mounted) {
       final retry = await AppUpdater.instance.checkForUpdate();
@@ -680,6 +714,25 @@ class _ChatListPageState extends State<ChatListPage>
     if (info == null || !mounted) return;
     if (await AppUpdater.instance.isVersionSkipped(info.version)) return;
     unawaited(AppUpdater.instance.startBackgroundDownload(info));
+  }
+
+  /// Warm-resume re-check (v1.6.10): called from HomeScreen's
+  /// reset-to-Chats path, which main.dart only fires after a
+  /// REAL backgrounding (paused/hidden — never for a permission
+  /// dialog, picker or call return, and never while a call or
+  /// share is live). Clears the once-per-launch guard first, or
+  /// the cold launch would have already spent it and this call
+  /// would return null without ever asking GitHub. The check
+  /// itself is silent and the download is silent; the completed
+  /// dialog can only appear over Home itself (see
+  /// [_maybeShowCompletedUpdate]), so this can never pop a
+  /// dialog over a chat or a call. A download already running
+  /// for the same version is joined, never duplicated (see
+  /// [AppUpdater.startBackgroundDownload]).
+  void checkForUpdateOnResume() {
+    if (!mounted) return;
+    AppUpdater.instance.resetLaunchCheck();
+    unawaited(_checkForAppUpdate());
   }
 
   /// A background download just finished (v1.6.7): remember it
@@ -2483,7 +2536,7 @@ class _ChatListPageState extends State<ChatListPage>
                   ctx,
                   icon: Icons.qr_code_scanner_rounded,
                   title: 'Scan QR',
-                  subtitle: 'Scan a Buraq code to find someone',
+                  subtitle: 'Scan a Tabut code to find someone',
                   onTap: () {
                     Navigator.pop(ctx);
                     Navigator.push(
@@ -2705,7 +2758,7 @@ class _ChatListPageState extends State<ChatListPage>
                       children: [
                         Expanded(
                           child: Text(
-                            'buraq',
+                            'tabut',
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
                                   fontWeight: FontWeight.bold,
@@ -3125,36 +3178,25 @@ class _ChatListPageState extends State<ChatListPage>
               ],
             ),
             const SizedBox(height: 12),
+            // v1.7.0: shared pills — Accept primary, Delete
+            // danger, equal flex, ~2.2% gap. (Was errorContainer
+            // light red; the pill's dark red matches Delete.)
             Row(
               children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: () => _acceptRequest(r.username),
-                    icon: const Icon(Icons.check_rounded, size: 18),
-                    label: const Text('Accept'),
-                    style: FilledButton.styleFrom(
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                    ),
-                  ),
+                BuraqPillButton(
+                  icon: Icons.check_rounded,
+                  label: 'Accept',
+                  onPressed: () => _acceptRequest(r.username),
+                  variant: BuraqPillVariant.primary,
+                  expanded: true,
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: () => _declineRequest(r.username),
-                    icon: const Icon(Icons.delete_rounded, size: 18),
-                    label: const Text('Delete'),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: scheme.errorContainer,
-                      foregroundColor: scheme.onErrorContainer,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                    ),
-                  ),
+                SizedBox(width: Responsive.wPct(context, 0.022)),
+                BuraqPillButton(
+                  icon: Icons.delete_rounded,
+                  label: 'Delete',
+                  onPressed: () => _declineRequest(r.username),
+                  variant: BuraqPillVariant.danger,
+                  expanded: true,
                 ),
               ],
             ),

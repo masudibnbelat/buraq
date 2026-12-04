@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../services/app_updater.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 
 /// In-app update as a MODERN, SIMPLE centered dialog (v1.4.7
 /// redesign — the old one had a red "Update available" pill and a
@@ -198,6 +201,37 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         });
       }
     }
+    // v1.6.10: an update known here but not yet downloaded starts
+    // downloading at once — see [_maybeStartBackgroundDownload].
+    if (mounted) _maybeStartBackgroundDownload();
+  }
+
+  /// Start the ONE background download for the update this
+  /// dialog shows (v1.6.10): ANY check that finds an update
+  /// starts the download at once — the dialog must never sit on
+  /// a dead Update button while an update is known to exist (the
+  /// exact bug the user reported: Settings found v1.6.8, the
+  /// dialog showed Skip / Update, and nothing downloaded until
+  /// he tapped it). The download is joined, never duplicated,
+  /// when one is already running/finished for this version (see
+  /// [AppUpdater.startBackgroundDownload]); progress and
+  /// completion arrive live via the downloadChanged listener.
+  /// Explicitly opening this dialog is the user looking at the
+  /// update, so it starts even for a version skipped on entry —
+  /// Skip only suppresses the automatic Home pop-up, never a
+  /// download the user chose to look at. Install in Settings is
+  /// never hidden by a Skip, for the same reason.
+  void _maybeStartBackgroundDownload() {
+    final info = _latest;
+    if (info == null) return;
+    if (_downloadedPath != null) return;
+    final u = AppUpdater.instance;
+    if (u.backgroundUpdate?.version == info.version &&
+        (u.isBackgroundDownloading || u.backgroundDownloadedPath != null)) {
+      return;
+    }
+    unawaited(u.startBackgroundDownload(info));
+    if (mounted) setState(_syncFromUpdater);
   }
 
   Future<void> _check() async {
@@ -223,7 +257,11 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     // v1.6.7: this fresh check may have found the version the
     // background download is already fetching (or finished) —
     // mirror it instead of showing a dead Update button.
+    // v1.6.10: and if nothing is downloading yet, start it now
+    // — a manual check that finds an update downloads it at
+    // once, exactly like the automatic one.
     if (mounted) setState(_syncFromUpdater);
+    if (mounted) _maybeStartBackgroundDownload();
   }
 
   /// Start (or join) the ONE background download (v1.6.7). The
@@ -396,31 +434,34 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                     ),
                   ),
                 ] else
+                  // v1.7.0: both actions are the shared pill
+                  // component — Skip neutral, Install green
+                  // (success). _twoButtons already gives each an
+                  // equal Expanded slot.
                   _twoButtons(
-                    left: TextButton(
+                    left: BuraqPillButton(
+                      label: 'Skip update',
                       onPressed: _skip,
-                      child: const Text('Skip update'),
+                      variant: BuraqPillVariant.neutral,
                     ),
-                    right: FilledButton.icon(
+                    right: BuraqPillButton(
+                      icon: Icons.install_mobile_rounded,
+                      label: 'Install',
                       onPressed: _install,
-                      icon: const Icon(Icons.install_mobile_rounded, size: 18),
-                      label: const Text('Install'),
-                      // Green Install button (v1.4.10): just "Install".
-                      style: FilledButton.styleFrom(
-                        backgroundColor: AppColors.actionGreen,
-                        foregroundColor: Colors.white,
-                      ),
+                      variant: BuraqPillVariant.success,
                     ),
                   ),
               ] else ...[
                 _twoButtons(
-                  left: TextButton(
+                  left: BuraqPillButton(
+                    label: 'Skip update',
                     onPressed: _skip,
-                    child: const Text('Skip update'),
+                    variant: BuraqPillVariant.neutral,
                   ),
-                  right: FilledButton(
+                  right: BuraqPillButton(
+                    label: 'Update',
                     onPressed: _download,
-                    child: const Text('Update'),
+                    variant: BuraqPillVariant.primary,
                   ),
                 ),
               ],

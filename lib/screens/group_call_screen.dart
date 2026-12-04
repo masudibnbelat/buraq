@@ -4,6 +4,8 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../services/group_call_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/pill_button.dart';
+import '../widgets/responsive.dart';
 
 /// Group call screen (v1.4.12): small-group mesh call, up to 4 other
 /// members. Grid of remote videos + my preview, elapsed time, mute /
@@ -155,7 +157,10 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              FilledButton.icon(
+              // v1.7.0: shared pills — Join green, Decline red.
+              BuraqPillButton(
+                icon: Icons.call_rounded,
+                label: 'Join',
                 onPressed: () async {
                   setState(() => _accepted = true);
                   final ok = await _svc.acceptIncoming();
@@ -172,25 +177,17 @@ class _GroupCallScreenState extends State<GroupCallScreen> {
                     Navigator.maybePop(context);
                   }
                 },
-                style: FilledButton.styleFrom(
-                  backgroundColor: Colors.green,
-                  foregroundColor: Colors.white,
-                ),
-                icon: const Icon(Icons.call_rounded),
-                label: const Text('Join'),
+                variant: BuraqPillVariant.success,
               ),
-              const SizedBox(width: 12),
-              FilledButton.icon(
+              SizedBox(width: Responsive.wPct(context, 0.033)),
+              BuraqPillButton(
+                icon: Icons.call_end_rounded,
+                label: 'Decline',
                 onPressed: () async {
                   await _svc.declineIncoming();
                   if (mounted) Navigator.maybePop(context);
                 },
-                style: FilledButton.styleFrom(
-                  backgroundColor: Colors.red,
-                  foregroundColor: Colors.white,
-                ),
-                icon: const Icon(Icons.call_end_rounded),
-                label: const Text('Decline'),
+                variant: BuraqPillVariant.danger,
               ),
             ],
           ),

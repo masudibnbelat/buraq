@@ -3,8 +3,12 @@ import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
-/// Parse a scanned Buraq QR / invite code. Returns the username, or
-/// null when the text is not a Buraq code.
+import '../widgets/pill_button.dart';
+import '../widgets/responsive.dart';
+
+/// Parse a scanned Tabut QR / invite code. Returns the username, or
+/// null when the text is not a Tabut code. (The payload scheme
+/// stays `buraq://user/<username>` — technical, not user-visible.)
 ///
 /// Accepted forms:
 ///   * `buraq://user/<username>` — what the QR encodes now (the
@@ -78,26 +82,29 @@ class QrViewScreen extends StatelessWidget {
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 24),
+              // v1.7.0: shared pills — Copy neutral, Share primary.
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  FilledButton.icon(
+                  BuraqPillButton(
+                    icon: Icons.copy_rounded,
+                    label: 'Copy link',
                     onPressed: () {
                       Clipboard.setData(ClipboardData(text: _qrData));
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(content: Text('Invite code copied')),
                       );
                     },
-                    icon: const Icon(Icons.copy_rounded, size: 18),
-                    label: const Text('Copy link'),
+                    variant: BuraqPillVariant.neutral,
                   ),
-                  const SizedBox(width: 12),
-                  OutlinedButton.icon(
+                  SizedBox(width: Responsive.wPct(context, 0.033)),
+                  BuraqPillButton(
+                    icon: Icons.share_rounded,
+                    label: 'Share',
                     onPressed: () => SharePlus.instance.share(
-                      ShareParams(text: 'Chat with me on Buraq: $_qrData'),
+                      ShareParams(text: 'Chat with me on Tabut: $_qrData'),
                     ),
-                    icon: const Icon(Icons.share_rounded, size: 18),
-                    label: const Text('Share'),
+                    variant: BuraqPillVariant.primary,
                   ),
                 ],
               ),

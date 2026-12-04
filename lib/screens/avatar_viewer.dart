@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 
 /// What the viewer reports back to Settings when it closes.
 enum AvatarViewerResult {
@@ -56,7 +57,7 @@ class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
       if (res.statusCode != 200) {
         throw 'Could not download photo (${res.statusCode}).';
       }
-      await Gal.putImageBytes(res.bodyBytes, name: 'buraq-avatar');
+      await Gal.putImageBytes(res.bodyBytes, name: 'tabut-avatar');
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -89,13 +90,13 @@ class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Cancel'),
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-              foregroundColor: Theme.of(ctx).colorScheme.onError,
-            ),
+          // v1.7.0: shared pill — danger (confirm side;
+          // Cancel stays a quiet TextButton). Was scheme.error
+          // bright red; the pill's dark red matches Delete.
+          BuraqPillButton(
+            label: 'Remove',
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Remove'),
+            variant: BuraqPillVariant.danger,
           ),
         ],
       ),

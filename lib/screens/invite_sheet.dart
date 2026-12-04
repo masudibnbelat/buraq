@@ -6,6 +6,7 @@ import 'package:share_plus/share_plus.dart';
 import '../config/api_config.dart';
 import '../models/models.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../widgets/responsive.dart';
@@ -45,7 +46,7 @@ class _QrModal extends StatelessWidget {
 
   void _shareLink() {
     SharePlus.instance.share(
-      ShareParams(text: 'Chat with me on buraq: $_inviteLink'),
+      ShareParams(text: 'Chat with me on tabut: $_inviteLink'),
     );
   }
 
@@ -100,22 +101,24 @@ class _QrModal extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 16),
+            // v1.7.0: the shared pill component — Copy neutral,
+            // Share primary, equal flex, ~3.3% gap.
             Row(
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => _copyLink(context),
-                    icon: const Icon(Icons.copy_rounded, size: 18),
-                    label: const Text('Copy link'),
-                  ),
+                BuraqPillButton(
+                  icon: Icons.copy_rounded,
+                  label: 'Copy link',
+                  onPressed: () => _copyLink(context),
+                  variant: BuraqPillVariant.neutral,
+                  expanded: true,
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: _shareLink,
-                    icon: const Icon(Icons.share_rounded, size: 18),
-                    label: const Text('Share'),
-                  ),
+                SizedBox(width: Responsive.wPct(context, 0.033)),
+                BuraqPillButton(
+                  icon: Icons.share_rounded,
+                  label: 'Share',
+                  onPressed: _shareLink,
+                  variant: BuraqPillVariant.primary,
+                  expanded: true,
                 ),
               ],
             ),
@@ -338,24 +341,15 @@ class _InviteSheetState extends State<InviteSheet> {
             const SizedBox(height: 12),
             SlideFadeIn(
               delay: const Duration(milliseconds: 260),
-              child: SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: FilledButton(
-                  onPressed: _busy ? null : _inviteByUsername,
-                  style: FilledButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                  child: _busy
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Text('Send request'),
-                ),
+              // v1.7.0: shared pill — primary, large, full width,
+              // with its built-in busy spinner.
+              child: BuraqPillButton(
+                label: 'Send request',
+                onPressed: _busy ? null : _inviteByUsername,
+                variant: BuraqPillVariant.primary,
+                fullWidth: true,
+                large: true,
+                busy: _busy,
               ),
             ),
           ],

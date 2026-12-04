@@ -15,6 +15,7 @@ import '../services/chat_pins.dart';
 import '../services/chat_service.dart';
 import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
@@ -254,9 +255,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          // v1.7.0: shared pill — primary (confirm side;
+          // Cancel stays a quiet TextButton).
+          BuraqPillButton(
+            label: 'Save',
             onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Save'),
+            variant: BuraqPillVariant.primary,
           ),
         ],
       ),
@@ -362,11 +366,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       child: const Text('Cancel'),
                     ),
                     const SizedBox(width: 8),
-                    Expanded(
-                      child: FilledButton(
-                        onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-                        child: const Text('Save'),
-                      ),
+                    // v1.7.0: shared pill — primary, expanded.
+                    BuraqPillButton(
+                      label: 'Save',
+                      onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+                      variant: BuraqPillVariant.primary,
+                      expanded: true,
                     ),
                   ],
                 ),
@@ -711,24 +716,25 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         child: const Text('Cancel'),
                       ),
                       const SizedBox(width: 12),
-                      Expanded(
-                        child: FilledButton(
-                          onPressed: () {
-                            final n = int.tryParse(ctrl.text.trim());
-                            if (n == null || n <= 0) {
-                              Navigator.pop(ctx);
-                              return;
-                            }
-                            final mult = switch (unit) {
-                              'Seconds' => 1,
-                              'Hours' => 3600,
-                              'Days' => 86400,
-                              _ => 60,
-                            };
-                            Navigator.pop(ctx, n * mult);
-                          },
-                          child: const Text('Set'),
-                        ),
+                      // v1.7.0: shared pill — primary, expanded.
+                      BuraqPillButton(
+                        label: 'Set',
+                        onPressed: () {
+                          final n = int.tryParse(ctrl.text.trim());
+                          if (n == null || n <= 0) {
+                            Navigator.pop(ctx);
+                            return;
+                          }
+                          final mult = switch (unit) {
+                            'Seconds' => 1,
+                            'Hours' => 3600,
+                            'Days' => 86400,
+                            _ => 60,
+                          };
+                          Navigator.pop(ctx, n * mult);
+                        },
+                        variant: BuraqPillVariant.primary,
+                        expanded: true,
                       ),
                     ],
                   ),
@@ -845,25 +851,29 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
               ),
               const SizedBox(height: 16),
+              // v1.7.0: the shared pill component — Copy
+              // neutral, Share primary.
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  FilledButton.icon(
+                  BuraqPillButton(
+                    icon: Icons.copy_rounded,
+                    label: 'Copy link',
                     onPressed: () {
                       Navigator.pop(ctx);
                       _copyLink();
                     },
-                    icon: const Icon(Icons.copy_rounded, size: 18),
-                    label: const Text('Copy link'),
+                    variant: BuraqPillVariant.neutral,
                   ),
-                  const SizedBox(width: 12),
-                  OutlinedButton.icon(
+                  SizedBox(width: Responsive.wPct(context, 0.033)),
+                  BuraqPillButton(
+                    icon: Icons.share_rounded,
+                    label: 'Share',
                     onPressed: () {
                       Navigator.pop(ctx);
                       _share();
                     },
-                    icon: const Icon(Icons.share_rounded, size: 18),
-                    label: const Text('Share'),
+                    variant: BuraqPillVariant.primary,
                   ),
                 ],
               ),
@@ -910,7 +920,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   void _share() {
     SharePlus.instance.share(
-      ShareParams(text: 'Chat with me on Buraq: $_qrData'),
+      ShareParams(text: 'Chat with me on Tabut: $_qrData'),
     );
   }
 

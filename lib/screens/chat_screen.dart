@@ -35,6 +35,7 @@ import '../utils/links.dart';
 import '../utils/time_format.dart';
 import '../models/models.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import '../widgets/voice_recorder.dart';
 import 'drawing_screen.dart';
@@ -2942,24 +2943,12 @@ class _ChatScreenState extends State<ChatScreen>
                           ),
                         ),
                         SizedBox(width: Responsive.wPct(ctx, 0.02)),
-                        FilledButton(
+                        // v1.7.0: shared pill — primary (confirm
+                        // side; Cancel stays a quiet TextButton).
+                        BuraqPillButton(
+                          label: 'Save',
                           onPressed: () => save(ctx),
-                          style: FilledButton.styleFrom(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: Responsive.wPct(ctx, 0.06),
-                              vertical: Responsive.hPct(ctx, 0.016),
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                          ),
-                          child: Text(
-                            'Save',
-                            style: TextStyle(
-                              fontSize: buttonSize,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
+                          variant: BuraqPillVariant.primary,
                         ),
                       ],
                     ),
@@ -3315,10 +3304,10 @@ class _ChatScreenState extends State<ChatScreen>
   /// The sticker button opens THIS panel — the old emoji grid is
   /// gone from the sticker path entirely. (There is no separate
   /// emoji button in the composer; emojis come from the keyboard.)
-  /// Each pack is a tab in the panel; the built-in "Buraq Faces"
+  /// Each pack is a tab in the panel; the built-in "Tabut Faces"
   /// pack ships as bundled PNG assets under
   /// assets/stickers/default/, so it works fully offline on both
-  /// phones. "Buraq Animated" (v1.6.22) is the second pack:
+  /// phones. "Tabut Animated" (v1.6.22) is the second pack:
   /// animated WebP faces in the same flat style, under
   /// assets/stickers/animated/. More packs plug in here as new
   /// entries — the record carries the ref pack id and the file
@@ -3326,7 +3315,7 @@ class _ChatScreenState extends State<ChatScreen>
   /// follow the same record.
   static const _stickerPacks = [
     (
-      name: 'Buraq Faces',
+      name: 'Tabut Faces',
       pack: 'default',
       ext: 'png',
       stickers: <String>[
@@ -3351,7 +3340,7 @@ class _ChatScreenState extends State<ChatScreen>
       ],
     ),
     (
-      name: 'Buraq Animated',
+      name: 'Tabut Animated',
       pack: 'animated',
       ext: 'webp',
       stickers: <String>[
@@ -4116,24 +4105,18 @@ class _ChatScreenState extends State<ChatScreen>
                               style: const TextStyle(fontSize: 12),
                             ),
                           ),
-                          FilledButton(
+                          // v1.7.0: shared pills — Accept primary,
+                          // Decline neutral.
+                          BuraqPillButton(
+                            label: 'Accept',
                             onPressed: _acceptRequest,
-                            style: FilledButton.styleFrom(
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(20),
-                              ),
-                            ),
-                            child: const Text('Accept'),
+                            variant: BuraqPillVariant.primary,
                           ),
                           const SizedBox(width: 8),
-                          OutlinedButton(
+                          BuraqPillButton(
+                            label: 'Decline',
                             onPressed: _declineRequest,
-                            style: OutlinedButton.styleFrom(
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(20),
-                              ),
-                            ),
-                            child: const Text('Decline'),
+                            variant: BuraqPillVariant.neutral,
                           ),
                         ],
                       ),
@@ -4224,13 +4207,13 @@ class _ChatScreenState extends State<ChatScreen>
                         left: 0,
                         right: 0,
                         child: Center(
-                          child: FilledButton.tonalIcon(
+                          // v1.7.0: shared pill — neutral (was
+                          // tonalIcon; same floating pill, one design).
+                          child: BuraqPillButton(
+                            icon: Icons.arrow_downward_rounded,
+                            label: 'New messages',
                             onPressed: () => _scrollToBottom(force: true),
-                            icon: const Icon(
-                              Icons.arrow_downward_rounded,
-                              size: 18,
-                            ),
-                            label: const Text('New messages'),
+                            variant: BuraqPillVariant.neutral,
                           ),
                         ),
                       ),
@@ -4514,66 +4497,15 @@ class _ChatScreenState extends State<ChatScreen>
   Widget _selectionBar(ColorScheme scheme) {
     final m = _selected!;
     final canEdit = m.isMine && m.kind == MessageKind.text;
-    // v1.6.1: % sizes + pill shape, matching the new sheets — on
-    // a 360px phone: icon 20, label 14, vertical padding ~13.
-    // Colours: Delete dark red (v1.6.13 — was scheme.error
-    // bright red 0xFFD32F2F), Edit green. v1.6.7: Pin + Copy are
-    // THEME colours (surface + onSurface), not green — the old
-    // code gave all four the green style, so Pin/Copy clashed
-    // with Delete/Edit and with the background.
+    // v1.6.10: the pills are ONE component now —
+    // [BuraqPillButton] (lib/widgets/pill_button.dart), shared
+    // with the update dialog, invite sheet and Leave group.
+    // Colours: Delete dark red, Edit green, Pin + Copy THEME
+    // colours (highest surface + 1px outline, v1.6.9 contrast
+    // fix — never green/red, never blending into the bar).
+    // % sizes — on a 360px phone: icon 20, label 14.
     final pillIconSize = math.min(Responsive.wPct(context, 0.055), 22.0);
     final pillLabelSize = math.min(Responsive.wPct(context, 0.038), 14.0);
-    // v1.6.7: tight horizontal padding — the old 2%-of-width
-    // padding plus FilledButton.icon's own icon/label gap left
-    // "Delete" no room and it truncated to "Del...". The label
-    // is also wrapped in a scale-down FittedBox below, so no
-    // label can ever truncate again.
-    final pillPadding = EdgeInsets.symmetric(
-      horizontal: Responsive.wPct(context, 0.015),
-      vertical: Responsive.hPct(context, 0.02),
-    );
-    final pillShape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(20),
-    );
-    final deleteStyle = FilledButton.styleFrom(
-      // v1.6.13: dark red bg (was scheme.error bright red 0xFFD32F2F);
-      // white icon + label (scheme.onError) stays readable on it.
-      backgroundColor: AppColors.deleteRed,
-      foregroundColor: scheme.onError,
-      padding: pillPadding,
-      shape: pillShape,
-      // v1.6.7: no minimum width (see below).
-      minimumSize: const Size(0, 44),
-    );
-    // Green for Edit only: green bg, white icon + label.
-    final editStyle = FilledButton.styleFrom(
-      backgroundColor: AppColors.actionGreen,
-      foregroundColor: Colors.white,
-      padding: pillPadding,
-      shape: pillShape,
-      // v1.6.7: no minimum width — each button sizes to its own
-      // label (see the Row below), it must never be stretched.
-      minimumSize: const Size(0, 44),
-    );
-    // Theme style for Pin / Copy (v1.6.7, contrast fixed v1.6.9):
-    // the theme's HIGHEST surface + onSurface text — v1.6.7 used
-    // surfaceContainerHigh, which on the dark chat background
-    // (#1B1B1B page, #333333 pill) nearly blended into the bar
-    // behind it (the user's "agula ki korcen?" screenshot).
-    // Highest surface (#3B3B3B dark / #E3E3E3 light) plus a real
-    // outline border lifts the pill clearly off the background
-    // in both themes — still theme-coloured, never green/red.
-    // Pills are also a touch taller (44) so they stop looking
-    // cramped and small.
-    final themeStyle = FilledButton.styleFrom(
-      backgroundColor: scheme.surfaceContainerHighest,
-      foregroundColor: scheme.onSurface,
-      padding: pillPadding,
-      shape: pillShape.copyWith(
-        side: BorderSide(color: scheme.outline, width: 1),
-      ),
-      minimumSize: const Size(0, 44),
-    );
     return SafeArea(
       child: TweenAnimationBuilder<double>(
         key: ValueKey('sel-${m.id}'),
@@ -4598,87 +4530,99 @@ class _ChatScreenState extends State<ChatScreen>
                 Responsive.hPct(context, 0.008),
               ),
               child: Row(
-                // v1.6.7: NOT equal widths — the user said so
-                // plainly ("sob gula btn soman kora jabe na"):
-                // each button takes only what its text needs
-                // (Delete is wider than Pin, Unpin wider still),
-                // and the leftover space is shared as even gaps
-                // around/between them (spaceEvenly). The old
-                // equal Expanded flex forced "Delete" into too
-                // little room and it truncated to "Del...". The
-                // scale-down FittedBox on each label is the
-                // backstop, so no label can ever truncate again.
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                // v1.6.23 order: Pin | Delete | Edit | Copy — Pin
-                // FIRST, in 1-1 chats and groups alike (was
-                // group-only and last). Pin toggles: the label
-                // reads Unpin on a message that is already pinned.
-                children: [
-                  FilledButton.icon(
-                    onPressed: () => _togglePin(m),
-                    icon: Icon(Icons.push_pin_rounded, size: pillIconSize),
-                    label: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        _pins?.isPinned(m.id) == true ? 'Unpin' : 'Pin',
-                        style: TextStyle(fontSize: pillLabelSize),
-                        maxLines: 1,
-                        softWrap: false,
-                      ),
-                    ),
-                    style: themeStyle,
-                  ),
-                  FilledButton.icon(
-                    onPressed: () => _showDeleteOptions(m),
-                    icon: Icon(Icons.delete_rounded, size: pillIconSize),
-                    label: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        'Delete',
-                        style: TextStyle(fontSize: pillLabelSize),
-                        maxLines: 1,
-                        softWrap: false,
-                      ),
-                    ),
-                    style: deleteStyle,
-                  ),
-                  if (canEdit)
-                    FilledButton.icon(
-                      onPressed: () => _editMessage(m),
-                      icon: Icon(Icons.edit_rounded, size: pillIconSize),
-                      label: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          'Edit',
-                          style: TextStyle(fontSize: pillLabelSize),
-                          maxLines: 1,
-                          softWrap: false,
-                        ),
-                      ),
-                      style: editStyle,
-                    ),
-                  if (m.kind == MessageKind.text && m.text.isNotEmpty)
-                    FilledButton.icon(
-                      onPressed: () => _copyMessage(m),
-                      icon: Icon(Icons.copy_rounded, size: pillIconSize),
-                      label: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          'Copy',
-                          style: TextStyle(fontSize: pillLabelSize),
-                          maxLines: 1,
-                          softWrap: false,
-                        ),
-                      ),
-                      style: themeStyle,
-                    ),
-                ],
+                // v1.6.10 — OVERRIDE of the v1.6.7 "buttons must
+                // NOT be equal widths" rule: the user reversed
+                // it himself ("majhkhane porjapto gap ache, ami
+                // chai egula puron hoye button gular width boro
+                // hok"). Text-sized + spaceEvenly left LARGE
+                // empty gaps in the middle and at the sides (his
+                // 2026-12-04 screenshot). Now every pill is
+                // equal-flex Expanded, so the row fills its full
+                // width with only ~8px gaps between pills (see
+                // [_selectionPills]). Labels still never
+                // truncate — BuraqPillButton's scale-down
+                // FittedBox. Order (v1.6.23): Pin | Delete |
+                // Edit | Copy — Pin FIRST, in 1-1 chats and
+                // groups alike. Pin toggles: the label reads
+                // Unpin on a message that is already pinned.
+                children: _selectionPills(
+                  m,
+                  canEdit,
+                  pillIconSize,
+                  pillLabelSize,
+                ),
               ),
             ),
           ),
         ),
       ),
     );
+  }
+
+  /// The selection-bar pills as equal-flex Expanded widgets
+  /// (v1.6.10 — see the Row comment in [_selectionBar] for why
+  /// the v1.6.7 text-sized rule was reversed), joined with only
+  /// ~8px gaps so the row fills its full width. Order (v1.6.23):
+  /// Pin | Delete | Edit | Copy — Edit only for my own text
+  /// messages, Copy only for text messages with text. All four
+  /// are [BuraqPillButton]s: Delete dark red, Edit green, Pin /
+  /// Copy theme-coloured with the 1px outline.
+  List<Widget> _selectionPills(
+    ChatMessage m,
+    bool canEdit,
+    double iconSize,
+    double labelSize,
+  ) {
+    final pills = <Widget>[
+      BuraqPillButton(
+        icon: Icons.push_pin_rounded,
+        label: _pins?.isPinned(m.id) == true ? 'Unpin' : 'Pin',
+        onPressed: () => _togglePin(m),
+        variant: BuraqPillVariant.neutral,
+        expanded: true,
+        iconSize: iconSize,
+        labelSize: labelSize,
+      ),
+      BuraqPillButton(
+        icon: Icons.delete_rounded,
+        label: 'Delete',
+        onPressed: () => _showDeleteOptions(m),
+        variant: BuraqPillVariant.danger,
+        expanded: true,
+        iconSize: iconSize,
+        labelSize: labelSize,
+      ),
+      if (canEdit)
+        BuraqPillButton(
+          icon: Icons.edit_rounded,
+          label: 'Edit',
+          onPressed: () => _editMessage(m),
+          variant: BuraqPillVariant.success,
+          expanded: true,
+          iconSize: iconSize,
+          labelSize: labelSize,
+        ),
+      if (m.kind == MessageKind.text && m.text.isNotEmpty)
+        BuraqPillButton(
+          icon: Icons.copy_rounded,
+          label: 'Copy',
+          onPressed: () => _copyMessage(m),
+          variant: BuraqPillVariant.neutral,
+          expanded: true,
+          iconSize: iconSize,
+          labelSize: labelSize,
+        ),
+    ];
+    // Join with ~8px gaps only (2.2% of width, v1.7.0 % rule)
+    // — no large empty space anywhere, and no trailing gap
+    // when Edit/Copy are absent.
+    final gap = Responsive.wPct(context, 0.022);
+    final out = <Widget>[];
+    for (var i = 0; i < pills.length; i++) {
+      if (i > 0) out.add(SizedBox(width: gap));
+      out.add(pills[i]);
+    }
+    return out;
   }
 
   /// Media state for a received message whose file has not
@@ -4753,20 +4697,24 @@ class _ChatScreenState extends State<ChatScreen>
       );
     }
     if (m.downloadFailed) {
-      return FilledButton.icon(
+      // v1.7.0: shared pill — primary.
+      return BuraqPillButton(
+        icon: Icons.refresh_rounded,
+        label: 'Tap to retry download',
         onPressed: () {
           m.downloadFailed = false;
           _autoDownloadStarted.remove(m.id);
           _downloadIncoming(m);
         },
-        icon: const Icon(Icons.refresh_rounded, size: 18),
-        label: const Text('Tap to retry download'),
+        variant: BuraqPillVariant.primary,
       );
     }
-    return FilledButton.icon(
+    // v1.7.0: shared pill — primary.
+    return BuraqPillButton(
+      icon: Icons.download_rounded,
+      label: 'Tap to download',
       onPressed: () => _downloadIncoming(m),
-      icon: const Icon(Icons.download_rounded, size: 18),
-      label: const Text('Tap to download'),
+      variant: BuraqPillVariant.primary,
     );
   }
 
@@ -5865,7 +5813,10 @@ class _ChatScreenState extends State<ChatScreen>
                             if (ShareService.parseShareLink(m.text) != null)
                               Padding(
                                 padding: const EdgeInsets.only(top: 6),
-                                child: FilledButton.icon(
+                                // v1.7.0: shared pill — primary.
+                                child: BuraqPillButton(
+                                  icon: Icons.play_arrow_rounded,
+                                  label: 'Join share',
                                   onPressed: () {
                                     final parsed = ShareService.parseShareLink(
                                       m.text,
@@ -5885,11 +5836,7 @@ class _ChatScreenState extends State<ChatScreen>
                                       ),
                                     );
                                   },
-                                  icon: const Icon(
-                                    Icons.play_arrow_rounded,
-                                    size: 18,
-                                  ),
-                                  label: const Text('Join share'),
+                                  variant: BuraqPillVariant.primary,
                                 ),
                               ),
                             // Voice bubbles show the WhatsApp footer: clock

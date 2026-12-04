@@ -13,6 +13,7 @@ import '../services/group_meta.dart';
 import '../services/local_db.dart';
 import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'group_call_screen.dart';
 
@@ -149,9 +150,12 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          // v1.7.0: shared pill — primary (confirm side;
+          // Cancel stays a quiet TextButton).
+          BuraqPillButton(
+            label: 'Save',
             onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Save'),
+            variant: BuraqPillVariant.primary,
           ),
         ],
       ),
@@ -234,9 +238,11 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          // v1.7.0: shared pill — danger.
+          BuraqPillButton(
+            label: 'Remove',
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Remove'),
+            variant: BuraqPillVariant.danger,
           ),
         ],
       ),
@@ -265,9 +271,12 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          // v1.7.0: shared pill — primary (confirm side;
+          // Cancel stays a quiet TextButton).
+          BuraqPillButton(
+            label: 'Save',
             onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Save'),
+            variant: BuraqPillVariant.primary,
           ),
         ],
       ),
@@ -290,9 +299,11 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          // v1.7.0: shared pill — danger.
+          BuraqPillButton(
+            label: 'Leave',
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Leave'),
+            variant: BuraqPillVariant.danger,
           ),
         ],
       ),
@@ -602,18 +613,16 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       ),
                     ),
                     const SizedBox(height: 16),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 52,
-                      child: FilledButton.icon(
-                        onPressed: _leave,
-                        style: FilledButton.styleFrom(
-                          backgroundColor: scheme.error,
-                          foregroundColor: scheme.onError,
-                        ),
-                        icon: const Icon(Icons.exit_to_app_rounded),
-                        label: const Text('Leave group'),
-                      ),
+                    // v1.7.0: the shared pill component — danger,
+                    // large, full width. (Was scheme.error bright
+                    // red; the pill's dark red matches Delete.)
+                    BuraqPillButton(
+                      icon: Icons.exit_to_app_rounded,
+                      label: 'Leave group',
+                      onPressed: _leave,
+                      variant: BuraqPillVariant.danger,
+                      fullWidth: true,
+                      large: true,
                     ),
                     const SizedBox(height: 12),
                     Text(
@@ -812,11 +821,12 @@ class _FriendPickDialogState extends State<FriendPickDialog> {
                     child: const Text('Cancel'),
                   ),
                   const SizedBox(width: 12),
-                  Expanded(
-                    child: FilledButton(
-                      onPressed: () => Navigator.pop(context, _picked.toList()),
-                      child: Text('Add (${_picked.length})'),
-                    ),
+                  // v1.7.0: shared pill — primary, expanded.
+                  BuraqPillButton(
+                    label: 'Add (${_picked.length})',
+                    onPressed: () => Navigator.pop(context, _picked.toList()),
+                    variant: BuraqPillVariant.primary,
+                    expanded: true,
                   ),
                 ],
               ),

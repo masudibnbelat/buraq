@@ -8,6 +8,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'recovery_screen.dart';
 
@@ -208,7 +209,7 @@ class _AuthScreenState extends State<AuthScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('buraq')),
+      appBar: AppBar(title: const Text('tabut')),
       body: SingleChildScrollView(
         padding: EdgeInsets.all(Responsive.horizontalPadding(context) + 8),
         child: Center(
@@ -318,26 +319,14 @@ class _AuthScreenState extends State<AuthScreen> {
           ),
         ],
         const SizedBox(height: 20),
-        SizedBox(
-          height: 56,
-          child: FilledButton(
-            style: FilledButton.styleFrom(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(28),
-              ),
-            ),
-            onPressed: _busy ? null : _submitForm,
-            child: _busy
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Text(
-                    'Continue',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
-                  ),
-          ),
+        // v1.7.0: shared pill — primary, large, full width.
+        BuraqPillButton(
+          label: 'Continue',
+          onPressed: _busy ? null : _submitForm,
+          variant: BuraqPillVariant.primary,
+          fullWidth: true,
+          large: true,
+          busy: _busy,
         ),
         const SizedBox(height: 8),
         TextButton(
@@ -391,26 +380,14 @@ class _AuthScreenState extends State<AuthScreen> {
           ),
         ],
         const SizedBox(height: 20),
-        SizedBox(
-          height: 56,
-          child: FilledButton(
-            style: FilledButton.styleFrom(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(28),
-              ),
-            ),
-            onPressed: _busy ? null : _saveSecret,
-            child: _busy
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Text(
-                    'Save & continue',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
-                  ),
-          ),
+        // v1.7.0: shared pill — primary, large, full width.
+        BuraqPillButton(
+          label: 'Save & continue',
+          onPressed: _busy ? null : _saveSecret,
+          variant: BuraqPillVariant.primary,
+          fullWidth: true,
+          large: true,
+          busy: _busy,
         ),
       ],
     );

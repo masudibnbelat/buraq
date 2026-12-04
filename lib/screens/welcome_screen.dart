@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../theme/app_theme.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'auth_screen.dart';
 
-/// Welcome — just the logo, "Welcome to Buraq", one short
+/// Welcome — just the logo, "Welcome to Tabut", one short
 /// description and a Lets Go button. No feature cards any more
 /// (removed v1.0.3, user order).
 class WelcomeScreen extends StatelessWidget {
@@ -41,7 +42,7 @@ class WelcomeScreen extends StatelessWidget {
               ),
               SizedBox(height: Responsive.hPct(context, 0.03)),
               const Text(
-                'Welcome to buraq',
+                'Welcome to tabut',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
               ),
@@ -52,31 +53,23 @@ class WelcomeScreen extends StatelessWidget {
                 style: TextStyle(fontSize: 15, color: scheme.onSurfaceVariant),
               ),
               SizedBox(height: Responsive.hPct(context, 0.05)),
-              SizedBox(
-                width: double.infinity,
-                height: 56,
-                child: FilledButton(
-                  style: FilledButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(28),
-                    ),
-                  ),
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => AuthScreen(
-                          themeController: themeController,
-                          onSignedIn: onSignedIn,
-                        ),
+              // v1.7.0: shared pill — primary, large, full width.
+              BuraqPillButton(
+                label: 'Lets Go',
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => AuthScreen(
+                        themeController: themeController,
+                        onSignedIn: onSignedIn,
                       ),
-                    );
-                  },
-                  child: const Text(
-                    'Lets Go',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
-                  ),
-                ),
+                    ),
+                  );
+                },
+                variant: BuraqPillVariant.primary,
+                fullWidth: true,
+                large: true,
               ),
             ],
           ),

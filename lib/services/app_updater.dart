@@ -42,7 +42,13 @@ import 'call_service.dart';
 /// fallback for a manual check (Update screen) when the redirect
 /// gives no tag — and a 403 there reports a friendly rate-limit
 /// line, never a raw error.
-/// Auto-checks run at most once per 24h and fail silently.
+/// Auto-checks run on EVERY app launch (v1.6.10 — the old 24h
+/// throttle is gone: it stamped the check time in the morning,
+/// before a release was published, and then swallowed every
+/// later launch that day, so a release published mid-day was
+/// never discovered and its download never started. The check
+/// itself is the quota-free redirect endpoint, so checking per
+/// launch is cheap) and fail silently.
 ///
 /// A failed check (offline, GitHub down, rate limit) returns null
 /// AND sets [lastCheckError] — the Update screen shows that reason
@@ -98,10 +104,6 @@ class AppUpdater {
 
   static const _apkName = 'buraq-update.apk';
 
-  /// Last auto-check epoch ms — auto-checks run at most once per
-  /// 24h (manual checks ignore this key).
-  static const _lastAutoCheckKey = 'updater_last_auto_check_ms';
-
   /// Version the user skipped on entry ("Skip update", v1.4.7) —
   /// the auto-show does not nag again for this version. A newer
   /// version still shows. Explicit opens from Settings ignore this.
@@ -119,8 +121,7 @@ class AppUpdater {
   static const _bgFileKey = 'updater_bg_filename';
 
   /// A background download that FAILED (v1.6.7): its version is
-  /// remembered so the next app launch retries it at once, instead
-  /// of waiting out the 24h auto-check throttle.
+  /// remembered so the next app launch retries it at once.
   static const _bgFailedVersionKey = 'updater_bg_failed_version';
 
   // --- Background-download state (v1.6.7) -----------------------
@@ -651,25 +652,23 @@ class AppUpdater {
     );
   }
 
-  /// Auto-check, at most once per app launch AND at most once per
-  /// 24h. Home calls this; a second call in the same launch returns
-  /// null at once. Failures are SILENT here — lastCheckError is
+  /// Auto-check, at most once per app launch (v1.6.10 — the old
+  /// 24h throttle is REMOVED: it stamped the check time on the
+  /// first launch of the day and then returned null for every
+  /// later launch, so a release published mid-day was never
+  /// discovered and its background download never started — the
+  /// exact bug the user reported on 2026-12-04 with v1.6.7
+  /// installed and v1.6.8 already published. The check is the
+  /// quota-free redirect endpoint, so checking on every launch
+  /// is cheap). Home calls this; a second call in the same
+  /// launch returns null at once — see [resetLaunchCheck],
+  /// which a real backgrounding clears so a warm resume can
+  /// check again. Failures are SILENT here — lastCheckError is
   /// cleared so a rate-limited network never shows a scary error
   /// on launch. Use [checkForUpdate] for a manual check.
   Future<UpdateInfo?> checkOncePerLaunch() async {
     if (_checkedThisLaunch) return null;
     _checkedThisLaunch = true;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final last = prefs.getInt(_lastAutoCheckKey) ?? 0;
-      final now = DateTime.now().millisecondsSinceEpoch;
-      if (now - last < const Duration(hours: 24).inMilliseconds) {
-        return null;
-      }
-      await prefs.setInt(_lastAutoCheckKey, now);
-    } catch (_) {
-      // Prefs unavailable — still try once rather than blocking.
-    }
     try {
       return await checkForUpdate();
     } catch (_) {
@@ -678,6 +677,16 @@ class AppUpdater {
       // Auto path never surfaces an error.
       lastCheckError = null;
     }
+  }
+
+  /// Clear the once-per-launch guard (v1.6.10): called when the
+  /// app was REALLY backgrounded (paused/hidden), so the warm
+  /// resume re-check in Home is not swallowed by the guard the
+  /// cold launch already set. Never called for in-app resumes
+  /// (permission dialog, picker, call return) — those are not a
+  /// new launch and must not re-check.
+  void resetLaunchCheck() {
+    _checkedThisLaunch = false;
   }
 
   /// Downloads the APK to the app cache, calling [onProgress] with

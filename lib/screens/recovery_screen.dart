@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 
 /// Forgot-password screen — recovery word ONLY.
@@ -163,29 +164,14 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                   textInputAction: TextInputAction.next,
                 ),
                 const SizedBox(height: 12),
-                SizedBox(
-                  height: 56,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(28),
-                      ),
-                    ),
-                    onPressed: _busy || _identified ? null : _identify,
-                    child: _busy
-                        ? const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Text(
-                            'Continue',
-                            style: TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                  ),
+                // v1.7.0: shared pill — primary, large, full width.
+                BuraqPillButton(
+                  label: 'Continue',
+                  onPressed: _busy || _identified ? null : _identify,
+                  variant: BuraqPillVariant.primary,
+                  fullWidth: true,
+                  large: true,
+                  busy: _busy,
                 ),
                 if (_identified) ...[
                   const SizedBox(height: 20),
@@ -214,29 +200,14 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                     onSubmitted: (_) => _confirmSecret(),
                   ),
                   const SizedBox(height: 20),
-                  SizedBox(
-                    height: 56,
-                    child: FilledButton(
-                      style: FilledButton.styleFrom(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(28),
-                        ),
-                      ),
-                      onPressed: _busy ? null : _confirmSecret,
-                      child: _busy
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Text(
-                              'Change password',
-                              style: TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                    ),
+                  // v1.7.0: shared pill — primary, large, full width.
+                  BuraqPillButton(
+                    label: 'Change password',
+                    onPressed: _busy ? null : _confirmSecret,
+                    variant: BuraqPillVariant.primary,
+                    fullWidth: true,
+                    large: true,
+                    busy: _busy,
                   ),
                 ],
                 if (_status != null) ...[

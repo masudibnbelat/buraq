@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import '../services/voice_service.dart';
 import '../theme/app_theme.dart';
 import 'common.dart';
+import 'pill_button.dart';
 
 /// Real voice recording in the composer, WhatsApp-style (the layout
 /// from the user's screenshots): one tap on the mic starts, and
@@ -272,32 +273,21 @@ class _VoiceRecorderBarState extends State<VoiceRecorderBar> {
                       ),
                     ),
                     const SizedBox(width: 12),
-                    // Big Pause / Resume pill.
+                    // Big Pause / Resume pill (v1.7.0: the shared
+                    // pill component — neutral, large; was a one-off
+                    // FilledButton at height 56). The icon and label
+                    // still flip with the paused state, as before.
                     Expanded(
-                      child: SizedBox(
-                        height: 56,
-                        child: ValueListenableBuilder<bool>(
-                          valueListenable: _voice.paused,
-                          builder: (context, paused, _) => FilledButton.icon(
-                            onPressed: _togglePause,
-                            style: FilledButton.styleFrom(
-                              backgroundColor: scheme.surfaceContainerHighest,
-                              foregroundColor: scheme.onSurface,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(28),
-                              ),
-                            ),
-                            icon: Icon(
-                              paused
-                                  ? Icons.play_arrow_rounded
-                                  : Icons.pause_rounded,
-                              size: 26,
-                            ),
-                            label: Text(
-                              paused ? 'Resume' : 'Pause',
-                              style: const TextStyle(fontSize: 17),
-                            ),
-                          ),
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: _voice.paused,
+                        builder: (context, paused, _) => BuraqPillButton(
+                          icon: paused
+                              ? Icons.play_arrow_rounded
+                              : Icons.pause_rounded,
+                          label: paused ? 'Resume' : 'Pause',
+                          onPressed: _togglePause,
+                          variant: BuraqPillVariant.neutral,
+                          large: true,
                         ),
                       ),
                     ),

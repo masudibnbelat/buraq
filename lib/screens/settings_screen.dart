@@ -16,6 +16,7 @@ import '../services/chat_service.dart';
 import '../services/media_convert.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'app_lock_screen.dart';
 import 'avatar_viewer.dart';
@@ -111,6 +112,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// One auto-check for the About card (v1.1.22): runs once per
   /// Settings open, never on rebuild. The redirect path is
   /// quota-free, so this costs GitHub nothing in the common case.
+  ///
+  /// v1.6.10: a check that finds an update starts its background
+  /// download at once (unless the user skipped this version on
+  /// entry — Skip is respected for the silent start, but the
+  /// dialog itself still starts it when the user taps the card
+  /// to look at it). Opening Settings must never leave the user
+  /// staring at a dead Update button while an update is known
+  /// to exist — the download is already running by the time the
+  /// dialog opens, and it shows live progress.
   Future<void> _checkUpdateForCard() async {
     if (_checkingUpdate) return;
     setState(() => _checkingUpdate = true);
@@ -124,6 +134,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           AppUpdater.instance.lastCheckError == null &&
           AppUpdater.instance.lastKnownLatestVersion != null;
     });
+    if (info != null &&
+        !await AppUpdater.instance.isVersionSkipped(info.version)) {
+      unawaited(AppUpdater.instance.startBackgroundDownload(info));
+    }
   }
 
   /// Developer website (v1.6.8, replaces the v1.4.5 contact
@@ -213,9 +227,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Please register again.',
         ),
         actions: [
-          FilledButton(
+          // v1.7.0: shared pill — primary.
+          BuraqPillButton(
+            label: 'Register again',
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Register again'),
+            variant: BuraqPillVariant.primary,
           ),
         ],
       ),
@@ -555,19 +571,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       pageBuilder: (ctx, _, __) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: const Text('Are you sure?'),
-        content: const Text('You will be logged out of Buraq.'),
+        content: const Text('You will be logged out of Tabut.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('No'),
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-              foregroundColor: Theme.of(ctx).colorScheme.onError,
-            ),
+          // v1.7.0: shared pill — danger ("Yes, log out").
+          // (Was scheme.error bright red; the pill's dark red
+          // matches Delete / Leave.)
+          BuraqPillButton(
+            label: 'Yes',
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Yes'),
+            variant: BuraqPillVariant.danger,
           ),
         ],
       ),
@@ -637,24 +653,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
                 SizedBox(width: Responsive.wPct(ctx, 0.02)),
-                FilledButton(
+                // v1.7.0: shared pill — primary (confirm side;
+                // Cancel stays a quiet TextButton).
+                BuraqPillButton(
+                  label: 'Save',
                   onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-                  style: FilledButton.styleFrom(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: Responsive.wPct(ctx, 0.06),
-                      vertical: Responsive.hPct(ctx, 0.016),
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                  ),
-                  child: Text(
-                    'Save',
-                    style: TextStyle(
-                      fontSize: math.min(Responsive.wPct(ctx, 0.042), 16.0),
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  variant: BuraqPillVariant.primary,
                 ),
               ],
             ),
@@ -906,93 +910,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     SizedBox(height: Responsive.hPct(ctx, 0.01)),
                     statusRow(),
                     SizedBox(height: Responsive.hPct(ctx, 0.022)),
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton(
-                        style: FilledButton.styleFrom(
-                          padding: EdgeInsets.symmetric(
-                            vertical: Responsive.hPct(ctx, 0.018),
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(20),
-                          ),
-                        ),
-                        onPressed: !canSave
-                            ? null
-                            : () async {
-                                setSheet(() => saving = true);
-                                try {
-                                  final saved = await ApiClient().setUsername(
-                                    token,
-                                    name,
-                                  );
-                                  await AuthService.instance.updateUsername(
+                    // v1.7.0: shared pill — primary, large, full
+                    // width, with its built-in busy spinner.
+                    BuraqPillButton(
+                      label: 'Save username',
+                      onPressed: !canSave
+                          ? null
+                          : () async {
+                              setSheet(() => saving = true);
+                              try {
+                                final saved = await ApiClient().setUsername(
+                                  token,
+                                  name,
+                                );
+                                await AuthService.instance.updateUsername(
+                                  saved,
+                                );
+                                ChatService.instance.updateUsername(saved);
+                                final prefs =
+                                    await SharedPreferences.getInstance();
+                                // Display name was just the old
+                                // username — follow the new one.
+                                final savedName = prefs.getString(
+                                  'display_name_v1',
+                                );
+                                if (savedName == null || savedName == old) {
+                                  await prefs.setString(
+                                    'display_name_v1',
                                     saved,
                                   );
-                                  ChatService.instance.updateUsername(saved);
-                                  final prefs =
-                                      await SharedPreferences.getInstance();
-                                  // Display name was just the old
-                                  // username — follow the new one.
-                                  final savedName = prefs.getString(
-                                    'display_name_v1',
-                                  );
-                                  if (savedName == null || savedName == old) {
-                                    await prefs.setString(
-                                      'display_name_v1',
-                                      saved,
-                                    );
+                                }
+                                if (!mounted) return;
+                                setState(() {
+                                  if (_displayName == old) {
+                                    _displayName = saved;
                                   }
-                                  if (!mounted) return;
-                                  setState(() {
-                                    if (_displayName == old) {
-                                      _displayName = saved;
-                                    }
-                                  });
+                                });
+                                if (sheetCtx.mounted) {
+                                  Navigator.pop(sheetCtx);
+                                }
+                                showInfoSnack(
+                                  context,
+                                  'Username changed to @$saved. Your old '
+                                  'invite link no longer works.',
+                                );
+                              } on ApiException catch (e) {
+                                if (!mounted) return;
+                                if (e.isAccountGone) {
                                   if (sheetCtx.mounted) {
                                     Navigator.pop(sheetCtx);
                                   }
-                                  showInfoSnack(
-                                    context,
-                                    'Username changed to @$saved. Your old '
-                                    'invite link no longer works.',
-                                  );
-                                } on ApiException catch (e) {
-                                  if (!mounted) return;
-                                  if (e.isAccountGone) {
-                                    if (sheetCtx.mounted) {
-                                      Navigator.pop(sheetCtx);
-                                    }
-                                    await _handleAccountGone();
-                                  } else {
-                                    setSheet(() {
-                                      saving = false;
-                                      status = 'error';
-                                      errorMsg = e.message;
-                                    });
-                                  }
+                                  await _handleAccountGone();
+                                } else {
+                                  setSheet(() {
+                                    saving = false;
+                                    status = 'error';
+                                    errorMsg = e.message;
+                                  });
                                 }
-                              },
-                        child: saving
-                            ? SizedBox(
-                                width: statusIconSize,
-                                height: statusIconSize,
-                                child: const CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : Text(
-                                'Save username',
-                                style: TextStyle(
-                                  fontSize: math.min(
-                                    Responsive.wPct(ctx, 0.042),
-                                    16.0,
-                                  ),
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                      ),
+                              }
+                            },
+                      variant: BuraqPillVariant.primary,
+                      fullWidth: true,
+                      large: true,
+                      busy: saving,
                     ),
                     SizedBox(height: Responsive.hPct(ctx, 0.01)),
                     Center(
@@ -1182,9 +1163,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return InkWell(
       onTap: onTap,
       child: Padding(
+        // v1.7.1: row vertical padding 1.8% -> 1.2% of height
+        // (dead-space cut; the 48-56px icon tile still sets the
+        // row height, so rows stay comfortably tappable).
         padding: EdgeInsets.symmetric(
           horizontal: Responsive.wPct(context, 0.04),
-          vertical: Responsive.hPct(context, 0.018),
+          vertical: Responsive.hPct(context, 0.012),
         ),
         child: Row(
           children: [
@@ -1267,7 +1251,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           pad,
           0,
           pad,
-          Responsive.hPct(context, 0.012),
+          // v1.7.1: group bottom margin 1.2% -> 0.8% of height.
+          Responsive.hPct(context, 0.008),
         ),
         clipBehavior: Clip.antiAlias,
         child: Column(mainAxisSize: MainAxisSize.min, children: rows),
@@ -1275,10 +1260,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  // v1.7.1: label top padding 2.8% -> 1.4% of height (dead-space
+  // cut); label style itself unchanged.
   Widget _sectionLabel(String text) => Padding(
     padding: EdgeInsets.fromLTRB(
       Responsive.wPct(context, 0.05),
-      Responsive.hPct(context, 0.028),
+      Responsive.hPct(context, 0.014),
       Responsive.wPct(context, 0.05),
       Responsive.hPct(context, 0.008),
     ),
@@ -1336,9 +1323,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Padding(
                 padding: EdgeInsets.fromLTRB(
                   Responsive.horizontalPadding(context),
-                  Responsive.hPct(context, 0.03),
+                  // v1.7.1: header top 3.0% -> 1.5%, bottom
+                  // 2.0% -> 1.0% of height (dead-space cut; the
+                  // DP itself is untouched — still big, centred).
+                  Responsive.hPct(context, 0.015),
                   Responsive.horizontalPadding(context),
-                  Responsive.hPct(context, 0.02),
+                  Responsive.hPct(context, 0.01),
                 ),
                 child: Column(
                   children: [
@@ -1388,7 +1378,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ],
                     ),
-                    SizedBox(height: Responsive.hPct(context, 0.018)),
+                    // v1.7.1: DP -> name gap 1.8% -> 0.9% of height.
+                    SizedBox(height: Responsive.hPct(context, 0.009)),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
@@ -1499,7 +1490,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _row(
                   icon: Icons.lock_rounded,
                   title: 'App lock',
-                  subtitle: 'Lock Buraq with a password',
+                  subtitle: 'Lock Tabut with a password',
                   trailing: Switch(
                     value: _appLock,
                     onChanged: _onAppLockToggle,
@@ -1555,7 +1546,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   child: Padding(
                     padding: EdgeInsets.symmetric(
                       horizontal: Responsive.wPct(context, 0.04),
-                      vertical: Responsive.hPct(context, 0.018),
+                      // v1.7.1: update row padding 1.8% -> 1.2%,
+                      // same cut as _row.
+                      vertical: Responsive.hPct(context, 0.012),
                     ),
                     child: Row(
                       children: [
@@ -1579,7 +1572,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               // (v1.4.5); the version sits under it,
                               // also small.
                               const Text(
-                                'buraq',
+                                'tabut',
                                 style: TextStyle(
                                   fontSize: 14,
                                   fontWeight: FontWeight.w600,
@@ -1681,13 +1674,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _row(
                   icon: Icons.logout_rounded,
                   title: 'Log out',
-                  subtitle: 'Sign out of Buraq on this phone',
+                  subtitle: 'Sign out of Tabut on this phone',
                   danger: true,
                   onTap: _confirmLogout,
                 ),
               ],
             ),
-            SizedBox(height: Responsive.hPct(context, 0.03)),
+            // v1.7.1: list bottom spacer 3.0% -> 1.5% of height.
+            SizedBox(height: Responsive.hPct(context, 0.015)),
           ],
         ),
       ),

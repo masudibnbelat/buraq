@@ -16,6 +16,7 @@ import '../services/friend_requests.dart';
 import '../services/media_convert.dart';
 import '../services/story_service.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'media_gallery_panel.dart';
 
@@ -683,11 +684,12 @@ class StoryComposer {
                         child: const Text('Cancel'),
                       ),
                       const SizedBox(width: 8),
-                      Expanded(
-                        child: FilledButton(
-                          onPressed: () => Navigator.pop(ctx, chosen),
-                          child: const Text('Done'),
-                        ),
+                      // v1.7.0: shared pill — primary, expanded.
+                      BuraqPillButton(
+                        label: 'Done',
+                        onPressed: () => Navigator.pop(ctx, chosen),
+                        variant: BuraqPillVariant.primary,
+                        expanded: true,
                       ),
                     ],
                   ),
@@ -725,9 +727,12 @@ class StoryComposer {
             onPressed: () => Navigator.pop(ctx),
             child: const Text('Cancel'),
           ),
-          FilledButton(
+          // v1.7.0: shared pill — primary (confirm side;
+          // Cancel stays a quiet TextButton).
+          BuraqPillButton(
+            label: 'Post',
             onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('Post'),
+            variant: BuraqPillVariant.primary,
           ),
         ],
       ),
@@ -1457,13 +1462,15 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
                         ),
                         const SizedBox(height: 24),
                         Center(
-                          child: FilledButton.icon(
+                          // v1.7.0: shared pill — primary.
+                          child: BuraqPillButton(
+                            icon: Icons.add_rounded,
+                            label: 'Add to story',
                             onPressed: () => StoryComposer.showAddSheet(
                               context,
                               onChanged: _load,
                             ),
-                            icon: const Icon(Icons.add_rounded),
-                            label: const Text('Add to story'),
+                            variant: BuraqPillVariant.primary,
                           ),
                         ),
                       ],
@@ -2165,9 +2172,11 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
             style: const TextStyle(color: Colors.white, fontSize: 16),
           ),
           const SizedBox(height: 16),
-          FilledButton.tonal(
+          // v1.7.0: shared pill — neutral (was tonal).
+          BuraqPillButton(
+            label: 'Retry',
             onPressed: _openCurrent,
-            child: const Text('Retry'),
+            variant: BuraqPillVariant.neutral,
           ),
         ],
       ),

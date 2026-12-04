@@ -5,6 +5,7 @@ import '../services/auth_service.dart';
 import '../services/friend_requests.dart';
 import '../services/group_meta.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 
 /// Create a group: a name + optional members.
@@ -241,24 +242,14 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
             SizedBox(height: Responsive.hPct(context, 0.03)),
             SlideFadeIn(
               delay: const Duration(milliseconds: 240),
-              child: SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: FilledButton(
-                  onPressed: _creating ? null : _create,
-                  style: FilledButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                  child: _creating
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Text('Create group'),
-                ),
+              // v1.7.0: shared pill — primary, large, full width.
+              child: BuraqPillButton(
+                label: 'Create group',
+                onPressed: _creating ? null : _create,
+                variant: BuraqPillVariant.primary,
+                fullWidth: true,
+                large: true,
+                busy: _creating,
               ),
             ),
           ],

@@ -9,6 +9,7 @@ import 'package:share_plus/share_plus.dart';
 import '../services/chat_service.dart';
 import '../services/share_service.dart';
 import '../widgets/common.dart';
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 
 /// Screen Share + Camera Share from inside an inbox, WITHOUT a call.
@@ -430,19 +431,28 @@ class _ShareScreenState extends State<ShareScreen> {
             ],
             const SizedBox(height: 20),
             if (!_live && !_starting) ...[
+              // v1.7.0: shared pills — primary, large, full width.
               if (_isViewer)
-                FilledButton.icon(
+                BuraqPillButton(
+                  icon: Icons.play_arrow_rounded,
+                  label: 'Join share',
                   onPressed: _busy ? null : _joinFromLink,
-                  icon: const Icon(Icons.play_arrow_rounded),
-                  label: const Text('Join share'),
+                  variant: BuraqPillVariant.primary,
+                  fullWidth: true,
+                  large: true,
+                  busy: _busy,
                 )
               else
-                FilledButton.icon(
+                BuraqPillButton(
+                  icon: Icons.play_arrow_rounded,
+                  label: isScreen
+                      ? 'Start screen sharing'
+                      : 'Start camera sharing',
                   onPressed: _busy ? null : _startSharing,
-                  icon: const Icon(Icons.play_arrow_rounded),
-                  label: Text(
-                    isScreen ? 'Start screen sharing' : 'Start camera sharing',
-                  ),
+                  variant: BuraqPillVariant.primary,
+                  fullWidth: true,
+                  large: true,
+                  busy: _busy,
                 ),
               if (_busy) ...[
                 const SizedBox(height: 8),
@@ -471,25 +481,27 @@ class _ShareScreenState extends State<ShareScreen> {
                           style: const TextStyle(fontSize: 13),
                         ),
                         const SizedBox(height: 12),
+                        // v1.7.0: shared pills — Copy neutral,
+                        // Share primary, equal flex, ~2.2% gap.
                         Row(
                           children: [
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                onPressed: _copyLink,
-                                icon: const Icon(Icons.copy_rounded, size: 18),
-                                label: const Text('Copy link'),
-                              ),
+                            BuraqPillButton(
+                              icon: Icons.copy_rounded,
+                              label: 'Copy link',
+                              onPressed: _copyLink,
+                              variant: BuraqPillVariant.neutral,
+                              expanded: true,
                             ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                onPressed: () => Share.share(
-                                  _service.session!.link,
-                                  subject: 'buraq screen share',
-                                ),
-                                icon: const Icon(Icons.share_rounded, size: 18),
-                                label: const Text('Share…'),
+                            SizedBox(width: Responsive.wPct(context, 0.022)),
+                            BuraqPillButton(
+                              icon: Icons.share_rounded,
+                              label: 'Share…',
+                              onPressed: () => Share.share(
+                                _service.session!.link,
+                                subject: 'tabut screen share',
                               ),
+                              variant: BuraqPillVariant.primary,
+                              expanded: true,
                             ),
                           ],
                         ),
@@ -499,21 +511,16 @@ class _ShareScreenState extends State<ShareScreen> {
                 ),
                 const SizedBox(height: 12),
               ],
-              SizedBox(
-                width: double.infinity,
-                height: 56,
-                child: FilledButton.icon(
-                  onPressed: _busy ? null : _stopSharing,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: scheme.error,
-                    foregroundColor: scheme.onError,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                  icon: const Icon(Icons.stop_rounded),
-                  label: Text(_isViewer ? 'Leave share' : 'Stop sharing'),
-                ),
+              // v1.7.0: shared pill — danger, large, full width
+              // (was scheme.error bright red; the pill's dark red
+              // matches Delete / Leave elsewhere).
+              BuraqPillButton(
+                icon: Icons.stop_rounded,
+                label: _isViewer ? 'Leave share' : 'Stop sharing',
+                onPressed: _busy ? null : _stopSharing,
+                variant: BuraqPillVariant.danger,
+                fullWidth: true,
+                large: true,
               ),
             ],
             if (_starting) ...[

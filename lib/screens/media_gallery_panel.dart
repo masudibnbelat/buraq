@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
 
+import '../widgets/pill_button.dart';
+import '../widgets/responsive.dart';
 import 'photo_editor_screen.dart';
 
 /// What the full-screen preview returns when the user taps its
@@ -455,33 +457,25 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
             top: false,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              // v1.7.0: shared pills — Preview neutral, Send
+              // primary, equal flex, ~3.3% gap.
               child: Row(
                 children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _previewSelected,
-                      icon: const Icon(Icons.play_arrow_rounded),
-                      label: const Text('Preview'),
-                      style: OutlinedButton.styleFrom(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                      ),
-                    ),
+                  BuraqPillButton(
+                    icon: Icons.play_arrow_rounded,
+                    label: 'Preview',
+                    onPressed: _previewSelected,
+                    variant: BuraqPillVariant.neutral,
+                    expanded: true,
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: () =>
-                          widget.onPickMultiple?.call(_selectedInOrder),
-                      icon: const Icon(Icons.send_rounded),
-                      label: Text('Send (${_selected.length})'),
-                      style: FilledButton.styleFrom(
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                      ),
-                    ),
+                  SizedBox(width: Responsive.wPct(context, 0.033)),
+                  BuraqPillButton(
+                    icon: Icons.send_rounded,
+                    label: 'Send (${_selected.length})',
+                    onPressed: () =>
+                        widget.onPickMultiple?.call(_selectedInOrder),
+                    variant: BuraqPillVariant.primary,
+                    expanded: true,
                   ),
                 ],
               ),

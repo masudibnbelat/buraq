@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 
+import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'drawing_screen.dart';
 
@@ -335,10 +336,12 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                 ),
               ),
             const SizedBox(width: 8),
-            FilledButton.icon(
+            // v1.7.0: shared pill — primary.
+            BuraqPillButton(
+              icon: Icons.check_rounded,
+              label: 'Apply crop',
               onPressed: _applyCrop,
-              icon: const Icon(Icons.check_rounded, size: 18),
-              label: const Text('Apply crop'),
+              variant: BuraqPillVariant.primary,
             ),
             const SizedBox(width: 4),
             IconButton(

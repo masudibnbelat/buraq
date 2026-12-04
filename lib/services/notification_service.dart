@@ -407,7 +407,15 @@ class NotificationService {
       for (final n in active) {
         final title = n.title ?? '';
         final body = n.body ?? '';
-        if ((title == 'Buraq' || title == 'buraq') && body == 'New message') {
+        // v1.7.0: the app is now Tabut, but old pushes in flight
+        // (and the old server) still carry the 'Buraq' title —
+        // match both, or a stray old notification is never
+        // cleared.
+        if ((title == 'Buraq' ||
+                title == 'buraq' ||
+                title == 'Tabut' ||
+                title == 'tabut') &&
+            body == 'New message') {
           final id = n.id;
           if (id != null) {
             try {

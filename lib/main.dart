@@ -24,6 +24,7 @@ import 'services/notification_service.dart';
 import 'services/pending_incoming_call.dart';
 import 'services/share_service.dart';
 import 'theme/app_theme.dart';
+import 'widgets/pill_button.dart';
 
 /// Navigator key for the whole app — notification taps are handled
 /// here (main.dart), not in a screen, so a tap can open a chat or
@@ -31,7 +32,9 @@ import 'theme/app_theme.dart';
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 // Placeholder app identity — finalise in Phase 0 before release:
-// display name "Buraq", package com.buraq.app.
+// display name "Tabut" (renamed v1.7.0 — was "Buraq"),
+// package com.buraq.app (unchanged: renaming it would make
+// the update install as a new app and wipe chats/login).
 // See README.md.
 //
 // Live API: https://buraq-server-mnj7.onrender.com (see
@@ -72,7 +75,7 @@ String _fcmSenderName(Map<String, dynamic> data) =>
     data['from_name'] as String? ??
     data['from_user'] as String? ??
     data['from'] as String? ??
-    'buraq';
+    'tabut';
 
 /// Sender username out of an FCM data map (v1.4.23): same
 /// `from_user`-first, `from`-fallback rule as [_fcmSenderName].
@@ -592,7 +595,7 @@ class _LoadingApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'buraq',
+      title: 'tabut',
       debugShowCheckedModeBanner: false,
       home: Scaffold(
         backgroundColor: isDark ? AppColors.pageDark : Colors.white,
@@ -757,16 +760,19 @@ class _SignalCloneAppState extends State<SignalCloneApp>
         builder: (context) => AlertDialog(
           title: const Text('Calls when the app is closed'),
           content: const Text(
-            'On Android 14 and newer, Buraq needs the full-screen permission to ring for incoming calls when the app is fully closed. Without it, a call only shows as a quiet banner you can miss. Open Settings to allow it.',
+            'On Android 14 and newer, Tabut needs the full-screen permission to ring for incoming calls when the app is fully closed. Without it, a call only shows as a quiet banner you can miss. Open Settings to allow it.',
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(context).pop(false),
               child: const Text('Not now'),
             ),
-            FilledButton(
+            // v1.7.0: shared pill — primary (confirm side;
+            // "Not now" stays a quiet TextButton).
+            BuraqPillButton(
+              label: 'Open Settings',
               onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Open Settings'),
+              variant: BuraqPillVariant.primary,
             ),
           ],
         ),
@@ -822,16 +828,19 @@ class _SignalCloneAppState extends State<SignalCloneApp>
           builder: (context) => AlertDialog(
             title: const Text('Keep calls alive when the app is closed'),
             content: const Text(
-              'Android can stop Buraq in the background to save battery — on some phones (including realme) that cuts a live call when the app is swiped away. Allow Buraq to run without battery optimisation so your calls keep going.',
+              'Android can stop Tabut in the background to save battery — on some phones (including realme) that cuts a live call when the app is swiped away. Allow Tabut to run without battery optimisation so your calls keep going.',
             ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.of(context).pop(false),
                 child: const Text('Not now'),
               ),
-              FilledButton(
+              // v1.7.0: shared pill — primary (confirm side;
+              // "Not now" stays a quiet TextButton).
+              BuraqPillButton(
+                label: 'Allow',
                 onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('Allow'),
+                variant: BuraqPillVariant.primary,
               ),
             ],
           ),
@@ -1004,7 +1013,7 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       valueListenable: themeController,
       builder: (context, settings, _) {
         return MaterialApp(
-          title: 'buraq',
+          title: 'tabut',
           debugShowCheckedModeBanner: false,
           navigatorKey: navigatorKey,
           theme: themeController.lightTheme(),

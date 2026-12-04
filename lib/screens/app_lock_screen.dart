@@ -538,7 +538,7 @@ class _AppLockScreenState extends State<AppLockScreen> {
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             Text(
-                              'buraq',
+                              'tabut',
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,

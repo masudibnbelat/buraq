@@ -1832,8 +1832,8 @@ class CallService {
       });
     } catch (_) {
       _mediaError = isVideo
-          ? 'Camera unavailable — allow camera permission in Buraq\'s app settings'
-          : 'Microphone unavailable — allow microphone permission in Buraq\'s app settings';
+          ? 'Camera unavailable — allow camera permission in Tabut\'s app settings'
+          : 'Microphone unavailable — allow microphone permission in Tabut\'s app settings';
       rethrow;
     }
     if (status.value != CallStatus.incoming &&
@@ -2871,9 +2871,9 @@ class CallService {
       if (videoFramesGrew) {
         videoKbps =
             (videoBytes - _prevVideoBytes).clamp(0, 1 << 62) *
-                8 /
-                intervalSeconds /
-                1000;
+            8 /
+            intervalSeconds /
+            1000;
       }
     }
 
@@ -2965,21 +2965,15 @@ class CallService {
     }
     if (weakNow && !weakConnection.value) {
       weakConnection.value = true;
-    } else if (!weakNow &&
-        _goodPolls >= 2 &&
-        weakConnection.value) {
+    } else if (!weakNow && _goodPolls >= 2 && weakConnection.value) {
       weakConnection.value = false;
     }
     if (_weakPolls >= _stepDownAfterWeakPolls && !_videoSteppedDown) {
       _videoSteppedDown = true;
-      unawaited(
-        _applyVideoSenderCap(_videoBitrateLow, _videoFramerateLow),
-      );
+      unawaited(_applyVideoSenderCap(_videoBitrateLow, _videoFramerateLow));
     } else if (_videoSteppedDown && _goodPolls >= _stepUpAfterGoodPolls) {
       _videoSteppedDown = false;
-      unawaited(
-        _applyVideoSenderCap(_videoBitrateFull, _videoFramerateFull),
-      );
+      unawaited(_applyVideoSenderCap(_videoBitrateFull, _videoFramerateFull));
     }
   }
 

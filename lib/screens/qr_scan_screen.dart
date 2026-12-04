@@ -52,7 +52,7 @@ class _QrScanScreenState extends State<QrScanScreen> {
     final username = _usernameFromScan(raw);
     if (username == null) {
       if (!mounted) return;
-      showInfoSnack(context, 'That is not a Buraq code. Try again.');
+      showInfoSnack(context, 'That is not a Tabut code. Try again.');
       return;
     }
     if (username.toLowerCase() ==
@@ -106,7 +106,7 @@ class _QrScanScreenState extends State<QrScanScreen> {
             bottom: 32,
             child: Center(
               child: Text(
-                _checking ? 'Checking…' : 'Point the camera at a Buraq QR code',
+                _checking ? 'Checking…' : 'Point the camera at a Tabut QR code',
                 style: const TextStyle(
                   color: Colors.white,
                   fontSize: 15,
