@@ -261,52 +261,108 @@ class StoryService {
     }
   }
 
+  /// At most two story downloads at once (v2.0.6): every grid
+  /// thumb used to start a full-size download in parallel, so on
+  /// slow mobile data they all fought for the same few KB/s and
+  /// every one hit the timeout instead of any one finishing.
+  static int _activeDownloads = 0;
+
   /// One network fetch, shared by concurrent callers for the same
   /// story id. The entry is dropped when it settles so a later
   /// retry (after a failure) can fetch again.
-  static Future<Uint8List> _download(String token, ServerStory story) {
+  static Future<Uint8List> _download(
+    String token,
+    ServerStory story, {
+    void Function(double)? onProgress,
+  }) {
     final existing = _inFlight[story.id];
     if (existing != null) return existing;
     // whenComplete runs on success AND failure, and the returned
     // future still carries the original value/error to its awaiters.
-    final fut = _fetchBytes(
+    final fut = _fetchBytesWithSlot(
       token,
       story,
+      onProgress: onProgress,
     ).whenComplete(() => _inFlight.remove(story.id));
     _inFlight[story.id] = fut;
     return fut;
   }
 
-  static Future<Uint8List> _fetchBytes(String token, ServerStory story) async {
+  static Future<Uint8List> _fetchBytesWithSlot(
+    String token,
+    ServerStory story, {
+    void Function(double)? onProgress,
+  }) async {
+    while (_activeDownloads >= 2) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    _activeDownloads++;
+    try {
+      return await _fetchBytes(token, story, onProgress: onProgress);
+    } finally {
+      _activeDownloads--;
+    }
+  }
+
+  /// Streamed download (v2.0.6): `http.get` buffers the whole body
+  /// and its 60 s timeout killed a 200–500 KB photo on the user's
+  /// ~5 KB/s mobile data before it could finish — the viewer sat
+  /// on "Loading…" and the thumb stayed a placeholder. Streaming
+  /// reads chunk by chunk with a 180 s total cap and reports
+  /// progress, so a slow download finishes instead of failing.
+  static Future<Uint8List> _fetchBytes(
+    String token,
+    ServerStory story, {
+    void Function(double)? onProgress,
+  }) async {
     final url = story.mediaUrl.startsWith('http')
         ? story.mediaUrl
         : '${ApiConfig.baseUrl}${story.mediaUrl}';
-    final res = await http
-        .get(Uri.parse(url), headers: {'Authorization': 'Bearer $token'})
-        .timeout(ApiConfig.longTimeout);
-    if (res.statusCode >= 200 && res.statusCode < 300) {
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', Uri.parse(url));
+      req.headers['Authorization'] = 'Bearer $token';
+      final res = await client.send(req).timeout(const Duration(seconds: 180));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw ApiException(
+          'Could not load story media (${res.statusCode}).',
+          kind: ApiErrorKind.serverError,
+        );
+      }
+      final total = res.contentLength ?? -1;
+      final bytes = <int>[];
+      await for (final chunk in res.stream.timeout(
+        const Duration(seconds: 180),
+      )) {
+        bytes.addAll(chunk);
+        if (total > 0 && onProgress != null) {
+          onProgress(bytes.length / total);
+        }
+      }
       // v2.0.5: an empty 200 must never be cached — the old code
       // stored 0-byte media, and every later open read that empty
       // file back as if the story had loaded.
-      if (res.bodyBytes.isEmpty) {
+      if (bytes.isEmpty) {
         throw ApiException(
           'Story media is empty on the server.',
           kind: ApiErrorKind.serverError,
         );
       }
-      return res.bodyBytes;
+      return Uint8List.fromList(bytes);
+    } finally {
+      client.close();
     }
-    throw ApiException(
-      'Could not load story media (${res.statusCode}).',
-      kind: ApiErrorKind.serverError,
-    );
   }
 
   /// Raw story media bytes (photo/video), authenticated. The server
   /// serves the story file, not the download-once media blob.
   /// Cached: memory + disk, so a story opened twice (or whose thumb
   /// already fetched it in the feed) loads at once, no download.
-  Future<Uint8List> storyMediaBytes(String token, ServerStory story) async {
+  Future<Uint8List> storyMediaBytes(
+    String token,
+    ServerStory story, {
+    void Function(double)? onProgress,
+  }) async {
     // Memory hit — only if it actually holds bytes (v2.0.5: an
     // empty entry poisons every open, see _fetchBytes).
     final mem = _photoMem[story.id];
@@ -330,7 +386,7 @@ class StoryService {
       }
     }
     // Network (shared with any in-flight fetch for this story).
-    final bytes = await _download(token, story);
+    final bytes = await _download(token, story, onProgress: onProgress);
     _rememberPhoto(story.id, bytes);
     try {
       await file.parent.create(recursive: true);
@@ -342,7 +398,11 @@ class StoryService {
   /// Cached video file for a story (temp `story_media/<id>.mp4`).
   /// The file is the cache: it is NOT deleted when the viewer
   /// closes, so reopening the story plays at once, no download.
-  Future<File> storyMediaFile(String token, ServerStory story) async {
+  Future<File> storyMediaFile(
+    String token,
+    ServerStory story, {
+    void Function(double)? onProgress,
+  }) async {
     final file = await _cacheFile(story, '.mp4');
     if (await file.exists()) {
       // v2.0.5: a 0-byte .mp4 is a failed download, not a video —
@@ -352,7 +412,7 @@ class StoryService {
         await file.delete();
       } catch (_) {}
     }
-    final bytes = await _download(token, story);
+    final bytes = await _download(token, story, onProgress: onProgress);
     try {
       await file.parent.create(recursive: true);
       await file.writeAsBytes(bytes);

@@ -10,6 +10,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
+import '../services/avatar_cache.dart';
 import '../services/app_lock_service.dart';
 import '../services/app_updater.dart';
 import '../services/auth_service.dart';
@@ -81,6 +82,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // My profile (server): display name everyone sees + avatar.
   String _displayName = '';
   bool _hasAvatar = false;
+  // Saved profile photo on this phone (v2.0.6): the photo seen
+  // while online must keep showing offline too.
+  String? _avatarPath;
+  File? get _avatarFile => _avatarPath != null ? File(_avatarPath!) : null;
   bool _uploadingAvatar = false;
 
   String get _me => AuthService.instance.username ?? '';
@@ -337,14 +342,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (local != null && local.isNotEmpty && mounted) {
       setState(() => _displayName = local);
     }
+    // v2.0.6: seed from the SAVED photo — the old code never
+    // called AvatarCache here, so offline the server fetch failed,
+    // _hasAvatar stayed false and the built-in illustration
+    // showed instead of the photo seen while online.
+    final saved = await AvatarCache.instance.localPath(_me);
+    if (saved != null && mounted) {
+      setState(() {
+        _avatarPath = saved;
+        _hasAvatar = true;
+      });
+    }
     try {
       final profile = await ApiClient().getProfile(_me);
       if (!mounted) return;
+      final hasAvatar = profile['has_avatar'] as bool? ?? false;
       setState(() {
         final name = profile['display_name'] as String?;
         if (name != null && name.isNotEmpty) _displayName = name;
-        _hasAvatar = profile['has_avatar'] as bool? ?? false;
+        _hasAvatar = hasAvatar;
       });
+      // Save the photo for offline use (no-op if already fresh).
+      final file = await AvatarCache.instance.refresh(_me, hasAvatar);
+      if (mounted && file != null) {
+        setState(() => _avatarPath = file);
+      }
     } on ApiException catch (e) {
       // The server says this username does not exist any more
       // (v1.1.20: DB wiped, token still verifies) — say so honestly
@@ -1549,6 +1571,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   color: scheme.primary,
                                   radius: avatarRadius,
                                   imageUrl: avatarUrl,
+                                  // v2.0.6: the saved file wins
+                                  // offline, like every other screen.
+                                  imageFile: _avatarFile,
                                   avatarKey: _me,
                                 ),
                         ),

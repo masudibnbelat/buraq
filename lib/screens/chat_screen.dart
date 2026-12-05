@@ -23,6 +23,7 @@ import '../services/chat_pins.dart';
 import '../services/group_meta.dart';
 import '../services/share_service.dart';
 import '../services/chat_service.dart';
+import '../services/disappearing_timer.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/local_db.dart';
@@ -327,6 +328,10 @@ class _ChatScreenState extends State<ChatScreen>
   @override
   void initState() {
     super.initState();
+    // v2.0.6: the buddy store must be loaded before any
+    // isAccepted check below — an unloaded store reads as "not
+    // a buddy" and sends a request instead of a message.
+    unawaited(FriendRequestStore.instance.load());
     // Realtime on return from background (v1.4.29): a message
     // that arrived while this chat was backgrounded must appear
     // without leaving and reopening the chat.
@@ -464,6 +469,17 @@ class _ChatScreenState extends State<ChatScreen>
       final name = data['name'] as String?;
       final hasPhoto = data['has_photo'] as bool? ?? false;
       final version = (data['photo_version'] as num?)?.toInt() ?? 0;
+      // v2.0.6: Home paints the chat list from these prefs keys
+      // — the header here refreshed from getGroup, but Home kept
+      // the old version until its next myGroups poll, so the list
+      // showed the old photo while the chat showed the new one.
+      // Group Info already writes these (v1.9.9); the chat
+      // header refresh must too.
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('group_photo_${widget.chat.groupId!}', hasPhoto);
+        await prefs.setInt('group_photo_v_${widget.chat.groupId!}', version);
+      } catch (_) {}
       final nicks = data['nicknames'] as Map?;
       if (nicks != null && _groupMeta != null) {
         await _groupMeta!.syncNicknames({
@@ -733,6 +749,8 @@ class _ChatScreenState extends State<ChatScreen>
     final prefs = await SharedPreferences.getInstance();
     final secs = prefs.getInt('chat_disappearing_secs_${widget.chat.id}') ?? 0;
     if (!mounted) return;
+    // v2.0.6: seed the shared live copy (Home row tag).
+    DisappearingTimers.set(widget.chat.id, secs);
     setState(() => _disappearingSecs = secs);
     // Nothing loaded yet here — the real prune runs in
     // _loadPersisted; this only arms timers for rows already in
@@ -745,6 +763,8 @@ class _ChatScreenState extends State<ChatScreen>
   /// re-arm prune timers. Turning it Off cancels every armed timer
   /// so nothing disappears after the peer switched it off.
   void _applyDisappearingSecs(int secs) {
+    // v2.0.6: the peer's change reaches the Home row tag too.
+    DisappearingTimers.set(widget.chat.id, secs);
     setState(() => _disappearingSecs = secs);
     if (secs <= 0) {
       for (final t in _disappearingTimers.values) {
@@ -915,6 +935,9 @@ class _ChatScreenState extends State<ChatScreen>
       // v1.6.7: receipts already known for newer messages
       // backfill the middle ones on open.
       _backfillFromNewestKnown();
+      // v2.0.6: retry the send outbox too — a text whose flush
+      // was missed sat Pending (clock icon) forever.
+      ChatService.instance.retryPending();
       // Retry pending media downloads (v1.1.35, offline-first): a
       // message that arrived while this chat was closed — or while
       // the phone was offline — may still be waiting for its file.
@@ -1619,12 +1642,41 @@ class _ChatScreenState extends State<ChatScreen>
     });
   }
 
+  /// Reading position saved when the app goes to the
+  /// background (v2.0.6) — restored on resume, so the user lands
+  /// on the same message they were reading.
+  double? _savedScrollOffset;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      if (_scroll.hasClients) {
+        _savedScrollOffset = _scroll.offset;
+      }
+      return;
+    }
     // Back from background: merge anything that landed in the
     // store while this chat was away (Home saves every arrival).
     if (state == AppLifecycleState.resumed) {
-      unawaited(_refreshFromStore());
+      unawaited(
+        _refreshFromStore().then((_) {
+          // Restore the saved reading position after the merge —
+          // arrivals must not yank the list to the bottom.
+          if (_savedScrollOffset != null && mounted && _scroll.hasClients) {
+            final target = _savedScrollOffset!.clamp(
+              0.0,
+              _scroll.position.maxScrollExtent,
+            );
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _scroll.hasClients) {
+                _scroll.jumpTo(target);
+              }
+            });
+            _savedScrollOffset = null;
+          }
+        }),
+      );
       // Presence may have flipped while away — refresh it too.
       _loadPresence();
     }
@@ -1951,6 +2003,11 @@ class _ChatScreenState extends State<ChatScreen>
       await _acceptRequest();
     }
     // First message to someone new is a REQUEST, not a free chat.
+    // v2.0.6: await the store first — a not-yet-loaded store
+    // reads every buddy as "not accepted" and the message goes
+    // out as a request instead (the reported "buddy list e
+    // thakar porew sms jacce na" bug).
+    await store.load();
     final isRequest =
         !store.isAccepted(widget.chat.username) && !_incomingRequest;
     // send() ALWAYS returns a UUID id now: online it goes out at
@@ -2170,6 +2227,7 @@ class _ChatScreenState extends State<ChatScreen>
     FocusScope.of(context).unfocus();
     final store = FriendRequestStore.instance;
     if (_incomingRequest) await _acceptRequest();
+    await store.load();
     final isRequest =
         !_isNote &&
         !store.isAccepted(widget.chat.username) &&
@@ -2432,6 +2490,7 @@ class _ChatScreenState extends State<ChatScreen>
       );
       m.uploadProgress = -1;
       final store = FriendRequestStore.instance;
+      await store.load();
       final isRequest =
           !store.isAccepted(widget.chat.username) && !_incomingRequest;
       final liveId = _live!.send(
@@ -2799,8 +2858,11 @@ class _ChatScreenState extends State<ChatScreen>
   /// history, do NOT yank the list — show the "new message ↓"
   /// pill instead, and let me tap it when I want to go down.
   void _scrollToBottom({bool force = false}) {
-    if (!force && !_isNearBottom()) {
-      if (mounted && !_showJumpToBottom) {
+    if (!force &&
+        (!_scroll.hasClients ||
+            !_scroll.position.hasContentDimensions ||
+            !_isNearBottom())) {
+      if (mounted && _scroll.hasClients && !_showJumpToBottom) {
         setState(() => _showJumpToBottom = true);
       }
       return;
@@ -3694,6 +3756,7 @@ class _ChatScreenState extends State<ChatScreen>
     }
     final store = FriendRequestStore.instance;
     if (_incomingRequest) await _acceptRequest();
+    await store.load();
     final isRequest =
         !store.isAccepted(widget.chat.username) && !_incomingRequest;
     final liveId = _live?.send(
@@ -4090,17 +4153,17 @@ class _ChatScreenState extends State<ChatScreen>
           ),
         ),
         actions: [
-          // Disappearing-messages badge (v1.4.2): the old full-width
-          // banner under the AppBar is gone — the timer now lives
-          // here as a small circle: 1D / 1h / 1min / 30s.
+          // Disappearing-messages badge (v1.4.2, smaller in
+          // v2.0.6 — the 34px circle dominated the header): a
+          // 26px circle with the same 1D / 1h / 1min / 30s text.
           if (_disappearingSecs > 0)
             Padding(
               padding: const EdgeInsets.only(right: 4),
               child: Tooltip(
                 message: 'Delete message: $_disappearingLabel',
                 child: Container(
-                  width: 34,
-                  height: 34,
+                  width: 26,
+                  height: 26,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
@@ -4109,7 +4172,7 @@ class _ChatScreenState extends State<ChatScreen>
                   child: Text(
                     _disappearingShort,
                     style: TextStyle(
-                      fontSize: 11,
+                      fontSize: 10,
                       fontWeight: FontWeight.w700,
                       color: scheme.onPrimaryContainer,
                     ),
@@ -5467,6 +5530,11 @@ class _ChatScreenState extends State<ChatScreen>
         ? ownBubbleBg
         : Theme.of(context).brightness == Brightness.dark
         ? AppColors.otherBubbleDark
+        : m.kind == MessageKind.voice
+        // v2.0.6: a received voice bubble in light mode was
+        // almost invisible on the pale chat background —
+        // surfaceContainer is a clear step darker.
+        ? Theme.of(context).colorScheme.surfaceContainer
         : Theme.of(context).colorScheme.surfaceContainerHighest;
     final fg = m.isMine
         ? Theme.of(context).colorScheme.onPrimary
@@ -5620,8 +5688,13 @@ class _ChatScreenState extends State<ChatScreen>
                       margin: const EdgeInsets.symmetric(vertical: 4),
                       // Big emoji sits bare on the chat background —
                       // no bubble padding squeezing it (v1.4.27).
+                      // v2.0.6: voice bubbles lose bottom padding
+                      // (8 -> 4) — the height had too much dead
+                      // space under the player.
                       padding: isBigEmoji
                           ? EdgeInsets.zero
+                          : m.kind == MessageKind.voice
+                          ? const EdgeInsets.fromLTRB(12, 8, 12, 4)
                           : const EdgeInsets.symmetric(
                               horizontal: 12,
                               vertical: 8,
@@ -5961,10 +6034,15 @@ class _ChatScreenState extends State<ChatScreen>
                             if (ShareService.parseShareLink(m.text) != null)
                               Padding(
                                 padding: const EdgeInsets.only(top: 6),
-                                // v1.7.0: shared pill — primary.
+                                // v2.0.6: neutral on my blue bubble
+                                // (a blue pill on blue was invisible),
+                                // primary on a received bubble.
                                 child: BuraqPillButton(
                                   icon: Icons.play_arrow_rounded,
                                   label: 'Join share',
+                                  variant: m.isMine
+                                      ? BuraqPillVariant.neutral
+                                      : BuraqPillVariant.primary,
                                   onPressed: () {
                                     final parsed = ShareService.parseShareLink(
                                       m.text,
@@ -5982,7 +6060,6 @@ class _ChatScreenState extends State<ChatScreen>
                                       ),
                                     );
                                   },
-                                  variant: BuraqPillVariant.primary,
                                 ),
                               ),
                             // Voice bubbles show the WhatsApp footer: clock

@@ -13,6 +13,7 @@ import '../services/call_service.dart';
 import '../services/group_call_service.dart';
 import '../services/chat_mute.dart';
 import '../services/chat_service.dart';
+import '../services/disappearing_timer.dart';
 import '../services/group_meta.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
@@ -33,6 +34,7 @@ import 'group_call_screen.dart';
 import 'group_create_screen.dart';
 import 'profile_screen.dart';
 import 'qr_scan_screen.dart';
+import 'qr_view_screen.dart';
 import 'share_screen.dart';
 import 'update_screen.dart';
 import 'invite_sheet.dart';
@@ -1175,6 +1177,7 @@ class _ChatListPageState extends State<ChatListPage>
     // chat only system rows were left). Groups are pruned here
     // too; their preview is rebuilt below by
     // _loadGroupsInBackground from the same pruned store.
+    final disappearing = <String, int>{};
     for (var i = 0; i < chats.length; i++) {
       // v1.4.35: a newer reload started while this one was still
       // awaiting SQLite — abandon this stale run, it must not
@@ -1193,6 +1196,7 @@ class _ChatListPageState extends State<ChatListPage>
       final isDeclined = c.lastMessage == FriendRequestStore.declinedPreview;
       try {
         final secs = prefs.getInt('chat_disappearing_secs_${c.id}') ?? 0;
+        if (secs > 0) disappearing[c.id] = secs;
         final msgs = secs > 0
             ? await ChatStore.instance.pruneExpired(c.id, secs)
             : await ChatStore.instance.load(c.id);
@@ -1223,6 +1227,8 @@ class _ChatListPageState extends State<ChatListPage>
     // Newest first (pinned rows are lifted in build()).
     chats.sort((a, b) => b.time.compareTo(a.time));
     if (!mounted || seq != _reloadSeq) return;
+    // v2.0.6: seed the live auto-delete tag values with the list.
+    DisappearingTimers.seed(disappearing);
     setState(() {
       _profiles = profiles;
       _avatarPaths = avatarPaths;
@@ -2435,10 +2441,15 @@ class _ChatListPageState extends State<ChatListPage>
 
   void _onSearchChanged(String v) {
     _searchTimer?.cancel();
+    // v2.0.6: a pasted profile invite link (https /invite/<user>,
+    // tabut://user/<user>, buraq://user/<user>) searches for that
+    // username instead of failing validation.
+    final linked = parseBuraqUserLink(v.trim());
+    final raw = linked ?? v;
     // Local search (v1.4.17): updates at once, every keystroke,
     // even for short queries and display names — no 4-char floor
     // and no server round-trip before my own chats show.
-    final q = v.trim().toLowerCase().replaceFirst(RegExp(r'^@'), '');
+    final q = raw.trim().toLowerCase().replaceFirst(RegExp(r'^@'), '');
     setState(() {
       _searchQuery = q;
       _found = null;
@@ -3511,40 +3522,55 @@ class _ChatListPageState extends State<ChatListPage>
   /// there is an incoming request, so a new request is visible
   /// at a glance (selected or not); otherwise the selected pill
   /// is the darker blue (v1.4.7).
+  /// Short auto-delete text for a Home row tag (v2.0.6): same
+  /// 1D / 1h / 1min / 30s as the chat header badge.
+  String _disappearingShort(int s) {
+    if (s >= 86400) return '${s ~/ 86400}D';
+    if (s >= 3600) return '${s ~/ 3600}h';
+    if (s >= 60) return '${s ~/ 60}min';
+    return '${s}s';
+  }
+
   Widget _filterPill(ColorScheme scheme, _InboxFilter f, String label) {
     final selected = _filter == f;
     final hasRequests =
         f == _InboxFilter.request &&
         FriendRequestStore.instance.incomingList.isNotEmpty;
+    final filled = hasRequests || selected;
     final bg = hasRequests
         ? AppColors.requestAmber
         : selected
         ? AppColors.ownBubble
-        : scheme.surfaceContainerHighest;
+        // v2.0.6: an inactive pill is the NORMAL background — only
+        // its BORDER carries the old button colour
+        // (surfaceContainerHighest), and it is slightly smaller.
+        : scheme.surface;
     return GestureDetector(
       onTap: () => _onFilterTap(f),
       behavior: HitTestBehavior.opaque,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
-        // v1.6.0: % padding — 4% of width / 1.2% of height.
+        // v2.0.6: % padding, slightly smaller — 3.5% of width /
+        // 1% of height (was 4% / 1.2%).
         padding: EdgeInsets.symmetric(
-          horizontal: Responsive.wPct(context, 0.04),
-          vertical: Responsive.hPct(context, 0.012),
+          horizontal: Responsive.wPct(context, 0.035),
+          vertical: Responsive.hPct(context, 0.01),
         ),
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(20),
+          border: filled
+              ? null
+              : Border.all(color: scheme.surfaceContainerHighest),
         ),
         child: Text(
           label,
           style: TextStyle(
-            // v1.6.0: % size — 3.8% of width (14 on a 360px
-            // phone), capped at 15.
-            fontSize: math.min(Responsive.wPct(context, 0.038), 15.0),
+            // v2.0.6: % size — 3.6% of width (13 on a 360px
+            // phone), capped at 14 (was 3.8% / 15).
+            fontSize: math.min(Responsive.wPct(context, 0.036), 14.0),
             fontWeight: FontWeight.w600,
-            color: hasRequests || selected
-                ? Colors.white
-                : scheme.onSurfaceVariant,
+            color: filled ? Colors.white : scheme.onSurfaceVariant,
           ),
         ),
       ),
@@ -3706,6 +3732,45 @@ class _ChatListPageState extends State<ChatListPage>
               ),
               overflow: TextOverflow.ellipsis,
             ),
+          ),
+          ValueListenableBuilder<Map<String, int>>(
+            valueListenable: DisappearingTimers.notifier,
+            builder: (context, timers, _) {
+              final secs = timers[chat.id] ?? 0;
+              if (secs <= 0) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(left: 4),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.timer_rounded,
+                        size: 10,
+                        color: scheme.onPrimaryContainer,
+                      ),
+                      const SizedBox(width: 2),
+                      Text(
+                        _disappearingShort(secs),
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onPrimaryContainer,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
           ),
           if (pinned) ...[
             const SizedBox(width: 4),

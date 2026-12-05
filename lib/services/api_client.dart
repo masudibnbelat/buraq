@@ -634,6 +634,26 @@ class ApiClient {
     timeout: ApiConfig.longTimeout,
   );
 
+  /// LiveKit share token (v2.0.7): the screen / camera share rides
+  /// LiveKit Cloud (SFU) now, not P2P. The server checks the share
+  /// password exactly like /share/join (host included — the host
+  /// needs a token to publish) and mints a short-lived LiveKit
+  /// access token. Returns {url, token, room, host_username,
+  /// kind}. The URL + token come from the server, so the app never
+  /// holds the LiveKit API secret — the secret lives only in the
+  /// server's env. A 503 means LiveKit is not configured on the
+  /// server yet (LIVEKIT_* env vars missing).
+  Future<Map<String, dynamic>> livekitShareToken(
+    String token,
+    String roomId,
+    String password,
+  ) async => _post(
+    '/livekit/share-token',
+    {'room_id': roomId, 'password': password},
+    token: token,
+    timeout: ApiConfig.longTimeout,
+  );
+
   Future<void> revokeShare(String token, String roomId) async => _post(
     '/share/revoke',
     {'room_id': roomId},

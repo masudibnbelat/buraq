@@ -31,6 +31,24 @@ class DeepLinkService {
     } catch (_) {}
   }
 
+  /// The username in a user deep link, or null. Accepted:
+  /// `tabut://user/<username>` (invite page "Open in Tabut"),
+  /// `buraq://user/<username>` (old QR), and the https invite
+  /// link `https://<host>/invite/<username>`.
+  static String? userLinkUsername(String link) {
+    final text = link.trim();
+    for (final scheme in ['tabut://user/', 'buraq://user/']) {
+      if (text.startsWith(scheme)) {
+        final name = text.substring(scheme.length).trim().toLowerCase();
+        if (name.isNotEmpty) return name;
+        return null;
+      }
+    }
+    final invite = RegExp(r'/invite/([A-Za-z0-9._-]+)/?$').firstMatch(text);
+    if (invite != null) return invite.group(1)!.toLowerCase();
+    return null;
+  }
+
   /// The invite code in a group-invite deep link, or null.
   static String? groupInviteCode(String link) {
     final text = link.trim();

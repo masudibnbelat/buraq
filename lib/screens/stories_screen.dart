@@ -1020,7 +1020,10 @@ class StoryComposer {
     final mediaKind = kind == StoryKind.video ? 'video' : 'image';
     var storyPath = pickedPath;
     var bytes = await File(pickedPath).readAsBytes();
-    final converted = await MediaConvert.convertMediaFile(
+    // v2.0.6: story-sized upload (1280px/q70 photo, 720p
+    // video) — the full chat-sized file never finished
+    // downloading on slow mobile data.
+    final converted = await MediaConvert.convertStoryMediaFile(
       File(pickedPath),
       mediaKind,
     );
@@ -2102,6 +2105,92 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
   }
 }
 
+/// Viewers sheet for a story (v2.0.6): opens at once with a
+/// spinner and fills in when the server answers, so the eye tap
+/// feels instant even on slow data. The fetch runs in initState;
+/// a failure shows a plain message + Retry.
+class _ViewersSheet extends StatefulWidget {
+  const _ViewersSheet({required this.token, required this.storyId});
+  final String token;
+  final String storyId;
+
+  @override
+  State<_ViewersSheet> createState() => _ViewersSheetState();
+}
+
+class _ViewersSheetState extends State<_ViewersSheet> {
+  List<StoryViewer>? _viewers;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _viewers = null;
+      _error = null;
+    });
+    try {
+      final viewers = await StoryService().viewers(
+        widget.token,
+        widget.storyId,
+      );
+      if (mounted) setState(() => _viewers = viewers);
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Could not load viewers.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final viewers = _viewers;
+    return SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (viewers == null && _error == null)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 24),
+              child: CircularProgressIndicator(),
+            )
+          else if (_error != null)
+            ListTile(
+              title: Text(_error!),
+              trailing: TextButton(
+                onPressed: _load,
+                child: const Text('Retry'),
+              ),
+            )
+          else ...[
+            ListTile(
+              title: Text(
+                '${viewers!.length} view${viewers.length == 1 ? '' : 's'}',
+              ),
+            ),
+            if (viewers.isEmpty) const ListTile(title: Text('No views yet.')),
+            for (final v in viewers)
+              ListTile(
+                leading: UserAvatar(
+                  name: v.displayName,
+                  color: Colors.teal,
+                  imageUrl: v.hasAvatar
+                      ? ApiClient().avatarUrl(v.username)
+                      : null,
+                  avatarKey: v.username,
+                ),
+                title: Text(v.displayName),
+                subtitle: Text('@${v.username}'),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 /// One accepted friend in the Buddies tab: username + display
 /// name + whether they have an avatar, plus live online state.
 class _Buddy {
@@ -2677,6 +2766,14 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   VideoPlayerController? _videoCtrl;
   bool _videoReady = false;
   bool _loading = true;
+  // Download progress 0..1 (v2.0.6): "Loading…" with a percent
+  // beats a bare spinner on slow data — the user can see it is
+  // actually arriving.
+  double _progress = 0;
+  // True while a video controller is still initialising (v2.0.6):
+  // disposing mid-initialise can crash the video player, so
+  // dispose waits for it (see _disposeVideo).
+  bool _videoInitializing = false;
   // Why the media failed to load, in the user's words — set by
   // _openCurrent. Before v1.4.19 every failure showed the same bare
   // 'Could not load this story.' (and video stories spun forever),
@@ -2723,9 +2820,9 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
       _bytes = null;
       _videoReady = false;
       _mediaError = null;
+      _progress = 0;
     });
-    await _videoCtrl?.dispose();
-    _videoCtrl = null;
+    await _disposeVideo();
     if (token != null) {
       // v2.0.4: the view is recorded fire-and-forget — awaiting it
       // first cost a whole round trip before the media download
@@ -2736,27 +2833,46 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
           if (story.kind == 'photo') {
             // Cached (memory/disk) — instant when the feed thumb
             // already fetched this story, or it was opened before.
-            // v2.0.5: hard 60 s cap — on the user's slow data the
-            // download used to hang past the spinner with no
-            // error at all, so the viewer sat on "Loading…"
-            // forever. A timeout now becomes an error + Retry.
+            // v2.0.6: streamed download, 180 s cap + progress —
+            // the old 60 s http.get killed a photo on slow data
+            // before it could finish.
             final b = await StoryService()
-                .storyMediaBytes(token, story)
-                .timeout(ApiConfig.longTimeout);
+                .storyMediaBytes(
+                  token,
+                  story,
+                  onProgress: (p) {
+                    if (mounted) setState(() => _progress = p);
+                  },
+                )
+                .timeout(const Duration(seconds: 180));
             if (!mounted) return;
             setState(() => _bytes = b);
           } else {
             // Cached video file — no download when already seen.
             final file = await StoryService()
-                .storyMediaFile(token, story)
-                .timeout(ApiConfig.longTimeout);
+                .storyMediaFile(
+                  token,
+                  story,
+                  onProgress: (p) {
+                    if (mounted) setState(() => _progress = p);
+                  },
+                )
+                .timeout(const Duration(seconds: 180));
             if (!mounted) return;
             final c = VideoPlayerController.file(file);
             _videoCtrl = c;
             // v2.0.5: initialise() on a bad file can hang with
             // no timeout of its own — cap it too, or a video
             // story spins forever even after loading finished.
-            await c.initialize().timeout(ApiConfig.longTimeout);
+            // v2.0.6: track the initialise so dispose never kills
+            // the controller mid-initialise (that crashed the
+            // viewer black on delete).
+            _videoInitializing = true;
+            try {
+              await c.initialize().timeout(ApiConfig.longTimeout);
+            } finally {
+              _videoInitializing = false;
+            }
             if (!mounted) return;
             setState(() => _videoReady = true);
             // Play failing must never put the spinner back: the
@@ -2844,51 +2960,45 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     );
   }
 
+  /// Eye (v2.0.6): the sheet opens AT ONCE with a spinner and
+  /// the viewer list fills in when the server answers — the old
+  /// code awaited the network BEFORE showing anything, so on slow
+  /// data a tap looked dead for seconds and three taps seemed to
+  /// do nothing at all.
   Future<void> _showViewers() async {
     final token = _token;
-    if (token == null) return;
-    List<StoryViewer> viewers = [];
-    try {
-      viewers = await StoryService().viewers(token, _story.id);
-    } catch (e) {
-      if (mounted) showInfoSnack(context, 'Could not load viewers.');
-      return;
-    }
-    if (!mounted) return;
+    if (token == null || !mounted) return;
+    final storyId = _story.id;
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              title: Text(
-                '${viewers.length} view${viewers.length == 1 ? '' : 's'}',
-              ),
-            ),
-            if (viewers.isEmpty) const ListTile(title: Text('No views yet.')),
-            for (final v in viewers)
-              ListTile(
-                leading: UserAvatar(
-                  name: v.displayName,
-                  color: Colors.teal,
-                  imageUrl: v.hasAvatar
-                      ? ApiClient().avatarUrl(v.username)
-                      : null,
-                  avatarKey: v.username,
-                ),
-                title: Text(v.displayName),
-                subtitle: Text('@${v.username}'),
-              ),
-          ],
-        ),
-      ),
+      builder: (ctx) => _ViewersSheet(token: token, storyId: storyId),
     );
+  }
+
+  /// Dispose the video controller safely: if initialise() is
+  /// still running, wait for it to finish first — disposing
+  /// mid-initialise crashed the viewer to a black screen.
+  Future<void> _disposeVideo() async {
+    final c = _videoCtrl;
+    _videoCtrl = null;
+    _videoReady = false;
+    if (c == null) return;
+    if (_videoInitializing) {
+      try {
+        await c.initialize().timeout(const Duration(seconds: 10));
+      } catch (_) {}
+    }
+    try {
+      await c.dispose();
+    } catch (_) {}
   }
 
   @override
   void dispose() {
-    _videoCtrl?.dispose();
+    // v2.0.6: safe dispose (see _disposeVideo) — a bare dispose
+    // here crashed the viewer black when a video was still
+    // initialising.
+    unawaited(_disposeVideo());
     // v2.0.4: the cached video file stays on disk (temp
     // `story_media/`) so reopening the story plays at once.
     super.dispose();
@@ -2932,14 +3042,18 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
         child: _loading
             // v2.0.4: a first-time (uncached) load shows a labelled
             // spinner instead of a bare one on black.
-            ? const Column(
+            // v2.0.6: + the download percent, so slow data visibly
+            // makes progress instead of looking stuck.
+            ? Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  CircularProgressIndicator(color: Colors.white),
-                  SizedBox(height: 16),
+                  const CircularProgressIndicator(color: Colors.white),
+                  const SizedBox(height: 16),
                   Text(
-                    'Loading…',
-                    style: TextStyle(color: Colors.white70, fontSize: 14),
+                    _progress > 0
+                        ? 'Loading… ${(_progress * 100).round()}%'
+                        : 'Loading…',
+                    style: const TextStyle(color: Colors.white70, fontSize: 14),
                   ),
                 ],
               )
@@ -3027,10 +3141,13 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                   icon: const Icon(Icons.delete_outline_rounded),
                   color: Colors.white,
                   tooltip: 'Delete story',
-                  onPressed: () async {
-                    await widget.onDelete(s);
+                  onPressed: () {
+                    // Pop at once — the delete + feed reload run
+                    // behind the Story tab, never in front of it.
+                    final doomed = s;
+                    Navigator.pop(context);
+                    unawaited(widget.onDelete(doomed));
                     widget.onChanged();
-                    if (mounted) Navigator.pop(context);
                   },
                 ),
             ],
@@ -3064,7 +3181,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
       onTap: _showViewers,
       borderRadius: BorderRadius.circular(20),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: chip,
       ),
     );

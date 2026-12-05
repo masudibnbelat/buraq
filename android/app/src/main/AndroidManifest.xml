@@ -31,6 +31,17 @@
                 <data android:scheme="tabut" android:host="group-invite" />
                 <data android:scheme="buraq" android:host="group-invite" />
             </intent-filter>
+            <!-- Deep link (v2.0.6): the profile invite page's
+                 "Open in Tabut" button (tabut://user/<username>)
+                 and any tabut:// / buraq:// user link open the
+                 app and deliver the URI the same way. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tabut" android:host="user" />
+                <data android:scheme="buraq" android:host="user" />
+            </intent-filter>
         </activity>
         <meta-data
             android:name="flutterEmbedding"

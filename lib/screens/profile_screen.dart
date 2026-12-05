@@ -8,6 +8,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../config/api_config.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
@@ -16,6 +17,7 @@ import '../services/call_service.dart';
 import '../services/chat_mute.dart';
 import '../services/chat_pins.dart';
 import '../services/chat_service.dart';
+import '../services/disappearing_timer.dart';
 import '../services/friend_requests.dart';
 import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
@@ -124,8 +126,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// (v1.9.9) — the bell above is the only mute control.
   bool _muted = false;
 
-  /// Buddie (friend) state for the visitor (v2.0.4): the Add
-  /// Buddie pill below the action row. Mirrors the member
+  /// Buddy (friend) state for the visitor (v2.0.4): the Add
+  /// Buddy pill below the action row. Mirrors the member
   /// modal's logic — same request envelope, same store.
   bool _isFriend = false;
   bool _hasOutgoing = false;
@@ -185,17 +187,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
       : widget.username!;
   bool get _isMine => _username == _ownUsername;
 
-  /// QR payload: `buraq://user/<username>` — a real resolvable
-  /// identifier inside the app. Scanning it identifies the user:
-  /// parse the username after `buraq://user/` (see
-  /// `parseBuraqUserLink` in qr_view_screen.dart), then confirm the
-  /// account exists via GET /users/:username/profile and open their
-  /// ProfileScreen. The old payload was an
-  /// `https://<server>/invite/<username>` URL —
-  /// NOT resolvable: the server has no /invite route (it 404s), so
-  /// a scanned QR led nowhere. Do not put the https invite URL back
-  /// until a real web /invite/<username> page exists.
-  String get _qrData => 'buraq://user/$_username';
+  /// QR payload (v2.0.6): the https invite link
+  /// `${ApiConfig.baseUrl}/invite/<username>` — the server serves a
+  /// real invite page at that URL (server 1.1.1), so the QR works in
+  /// a browser too, and the app parses it back to the username
+  /// (`parseBuraqUserLink` in qr_view_screen.dart). One link
+  /// everywhere: this modal, the full-screen QR view and the
+  /// invite sheet all encode the same URL.
+  String get _qrData => '${ApiConfig.baseUrl}/invite/$_username';
 
   @override
   void initState() {
@@ -222,10 +221,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
     } else {
       _loadVisitorProfile();
     }
-    // Buddie state seed (v2.0.4): the store is loaded at app
+    // Buddy state seed (v2.0.4): the store is loaded at app
     // start (main.dart), so the in-memory sets are already the
     // truth — read them synchronously so a friend's profile
-    // never flashes the Add Buddie pill. _loadVisitorProfile
+    // never flashes the Add Buddy pill. _loadVisitorProfile
     // re-reads them after await load() as the async backstop.
     if (!_isMine) {
       final store = FriendRequestStore.instance;
@@ -332,7 +331,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Future<void> _loadVisitorProfile() async {
     setState(() => _loading = true);
-    // Buddie state (v2.0.4): the request store is the source of
+    // Buddy state (v2.0.4): the request store is the source of
     // truth for friend / pending — re-read after load() so a
     // request accepted or declined elsewhere is reflected here.
     await FriendRequestStore.instance.load();
@@ -800,6 +799,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('chat_disappearing_secs_$_chatId', secs);
+    // v2.0.6: the Home row tag + the open chat badge update live.
+    DisappearingTimers.set(_chatId, secs);
     if (!mounted) return;
     setState(() => _disappearingSecs = secs);
     // Sync to the peer (v1.6.0, 1-1 only): the envelope carries the
@@ -1063,7 +1064,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   void _copyLink() {
     Clipboard.setData(ClipboardData(text: _qrData));
-    showInfoSnack(context, 'Invite code copied — buraq://user/$_username');
+    showInfoSnack(context, 'Invite link copied.');
   }
 
   /// Voice or video call to this person (visitor profiles only).
@@ -1129,17 +1130,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (mounted) setState(() => _muted = next);
   }
 
-  /// Send a buddie (friend) request (v2.0.4): the same 'request'
+  /// Send a buddy (friend) request (v2.0.4): the same 'request'
   /// envelope a first message sends — it arrives in their Request
   /// filter with Accept / Delete, exactly like the member modal's
   /// request and a request sent from a chat.
-  Future<void> _sendBuddieRequest() async {
+  Future<void> _sendBuddyRequest() async {
     if (_sendingRequest) return;
     setState(() => _sendingRequest = true);
     try {
       ChatService.instance.send(
         toUsername: _username,
-        text: "Hi! I'd like to add you as a buddie.",
+        text: "Hi! I'd like to add you as a buddy.",
         kind: 'request',
       );
       await FriendRequestStore.instance.markOutgoing(_username);
@@ -1149,12 +1150,46 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _hasOutgoing = true;
         _sendingRequest = false;
       });
-      showInfoSnack(context, 'Buddie request sent.');
+      showInfoSnack(context, 'Buddy request sent.');
     } catch (_) {
       if (!mounted) return;
       setState(() => _sendingRequest = false);
       showInfoSnack(context, 'Could not send the request. Try again.');
     }
+  }
+
+  /// Remove Buddy (v2.0.6): the Buddy pill on a friend's profile
+  /// asks first — the confirmation modal the user asked for — and
+  /// confirming removes them from the Buddy List at once. The page
+  /// stays open so the pill flips back to Add Buddy.
+  Future<void> _removeBuddy() async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove Buddy?'),
+        content: Text('@$_username will no longer be in your Buddy List.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          BuraqPillButton(
+            label: 'Remove Buddy',
+            onPressed: () => Navigator.pop(ctx, true),
+            variant: BuraqPillVariant.danger,
+          ),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    await FriendRequestStore.instance.removeContact(_username);
+    if (!mounted) return;
+    setState(() {
+      _isFriend = false;
+      _hasOutgoing = false;
+      _requestSent = false;
+    });
+    showInfoSnack(context, 'Buddy removed.');
   }
 
   @override
@@ -1278,21 +1313,33 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         ),
                       ],
                     ),
-                    // Add Buddie (v2.0.4): full-width primary pill
-                    // BELOW the action row — never a 5th button in
-                    // the row. Same request as the member modal and
-                    // a first message: a 'request' envelope, and
-                    // the other side accepts from their Request
-                    // filter. Friends and own profile: no pill.
-                    if (!_isFriend &&
+                    // Buddy button (v2.0.6): the pill follows the
+                    // friend-request state — Add Buddy when not a
+                    // buddy, Buddy (tap = Remove Buddy confirmation)
+                    // when already a buddy, Request sent while a
+                    // request is pending. Full-width, below the
+                    // action row — never a 5th button in the row.
+                    // Before this, a friend got NO pill at all, so
+                    // the spot under the action row was blank.
+                    if (_isFriend) ...[
+                      SizedBox(height: Responsive.heightOf(context) * 0.02),
+                      BuraqPillButton(
+                        icon: Icons.check_rounded,
+                        label: 'Buddy',
+                        onPressed: _removeBuddy,
+                        variant: BuraqPillVariant.neutral,
+                        fullWidth: true,
+                        large: true,
+                      ),
+                    ] else if (!_isFriend &&
                         !_hasIncoming &&
                         !_hasOutgoing &&
                         !_requestSent) ...[
                       SizedBox(height: Responsive.heightOf(context) * 0.02),
                       BuraqPillButton(
                         icon: Icons.person_add_rounded,
-                        label: 'Add Buddie',
-                        onPressed: _sendingRequest ? null : _sendBuddieRequest,
+                        label: 'Add Buddy',
+                        onPressed: _sendingRequest ? null : _sendBuddyRequest,
                         variant: BuraqPillVariant.primary,
                         fullWidth: true,
                         large: true,
@@ -1458,12 +1505,12 @@ class ProfileActionButton extends StatelessWidget {
 /// design — the same big photo, display name, @username and
 /// Message / Audio / Video buttons as the profile view — plus
 /// one conditional element based on whether the member is
-/// already a friend (buddie):
-/// * not a friend: an "Add to buddie request" button — the
+/// already a friend (buddy):
+/// * not a friend: an "Add Buddy" button — the
 ///   request arrives in their Request filter (accept / delete).
-/// * already a friend: a "buddie" name tag instead of the
-///   request button, plus a "Delete buddie" option (confirmed
-///   first; after deleting they no longer show in the buddie list).
+/// * already a friend: a "buddy" name tag instead of the
+///   request button, plus a "Remove Buddy" option (confirmed
+///   first; after deleting they no longer show in the buddy list).
 Future<void> showMemberProfileModal(
   BuildContext context, {
   required String username,
@@ -1644,17 +1691,17 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
     );
   }
 
-  /// Send a buddie (friend) request: the same 'request' envelope
+  /// Send a buddy (friend) request: the same 'request' envelope
   /// a first message sends, with a short greeting as its text —
   /// it arrives in their Request filter with Accept / Delete,
   /// exactly like a request sent from a chat.
-  Future<void> _sendBuddieRequest() async {
+  Future<void> _sendBuddyRequest() async {
     if (_sendingRequest) return;
     setState(() => _sendingRequest = true);
     try {
       ChatService.instance.send(
         toUsername: _username,
-        text: "Hi! I'd like to add you as a buddie.",
+        text: "Hi! I'd like to add you as a buddy.",
         kind: 'request',
       );
       await FriendRequestStore.instance.markOutgoing(_username);
@@ -1664,7 +1711,7 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
         _hasOutgoing = true;
         _sendingRequest = false;
       });
-      showInfoSnack(context, 'Buddie request sent.');
+      showInfoSnack(context, 'Buddy request sent.');
     } catch (_) {
       if (!mounted) return;
       setState(() => _sendingRequest = false);
@@ -1672,23 +1719,23 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
     }
   }
 
-  /// Delete this buddie (friend): confirmed first, like the
+  /// Delete this buddy (friend): confirmed first, like the
   /// app's other delete confirmations. The person leaves the
-  /// buddie list at once (FriendRequestStore.removeContact) —
+  /// buddy list at once (FriendRequestStore.removeContact) —
   /// the Buddies tab reads the same accepted set.
-  Future<void> _deleteBuddie() async {
+  Future<void> _deleteBuddy() async {
     final yes = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Delete buddie?'),
-        content: Text('@$_username will no longer be in your buddie list.'),
+        title: const Text('Remove Buddy?'),
+        content: Text('@$_username will no longer be in your Buddy List.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Cancel'),
           ),
           BuraqPillButton(
-            label: 'Delete',
+            label: 'Remove Buddy',
             onPressed: () => Navigator.pop(ctx, true),
             variant: BuraqPillVariant.danger,
           ),
@@ -1700,7 +1747,7 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
     if (!mounted) return;
     Navigator.pop(context);
     if (widget.parentContext.mounted) {
-      showInfoSnack(widget.parentContext, 'Buddie deleted.');
+      showInfoSnack(widget.parentContext, 'Buddy deleted.');
     }
   }
 
@@ -1809,7 +1856,7 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
             SizedBox(height: Responsive.heightOf(context) * 0.025),
             // Conditional element: friend or not.
             if (_isFriend) ...[
-              // Already a friend: a "buddie" name tag instead of
+              // Already a friend: a "buddy" name tag instead of
               // the request button…
               Container(
                 padding: const EdgeInsets.symmetric(
@@ -1830,7 +1877,7 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
                     ),
                     const SizedBox(width: 6),
                     Text(
-                      'buddie',
+                      'Buddy',
                       style: TextStyle(
                         color: scheme.onPrimaryContainer,
                         fontWeight: FontWeight.w600,
@@ -1840,11 +1887,11 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
                 ),
               ),
               const SizedBox(height: 12),
-              // …plus a "Delete buddie" option.
+              // …plus a "Remove Buddy" option.
               TextButton.icon(
-                onPressed: _deleteBuddie,
+                onPressed: _deleteBuddy,
                 icon: const Icon(Icons.person_remove_rounded, size: 20),
-                label: const Text('Delete buddie'),
+                label: const Text('Remove Buddy'),
                 style: TextButton.styleFrom(foregroundColor: scheme.error),
               ),
             ] else if (!_isSelf && _hasIncoming) ...[
@@ -1865,8 +1912,8 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
             ] else if (!_isSelf) ...[
               BuraqPillButton(
                 icon: Icons.person_add_rounded,
-                label: 'Add to buddie request',
-                onPressed: _sendingRequest ? null : _sendBuddieRequest,
+                label: 'Add Buddy',
+                onPressed: _sendingRequest ? null : _sendBuddyRequest,
                 variant: BuraqPillVariant.primary,
                 fullWidth: true,
                 large: true,

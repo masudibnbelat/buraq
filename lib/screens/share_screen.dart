@@ -463,425 +463,441 @@ class _ShareScreenState extends State<ShareScreen> {
         ),
       );
     }
-    return Scaffold(
-      appBar: AppBar(title: Text(_title)),
-      body: ResponsiveCenter(
-        maxWidth: 600,
-        padding: 0,
-        child: ListView(
-          padding: EdgeInsets.all(Responsive.horizontalPadding(context)),
-          children: [
-            SegmentedButton<bool>(
-              segments: const [
-                ButtonSegment(
-                  value: false,
-                  icon: Icon(Icons.ios_share, size: 18),
-                  label: Text('Share'),
-                ),
-                ButtonSegment(
-                  value: true,
-                  icon: Icon(Icons.visibility_outlined, size: 18),
-                  label: Text('Join'),
+    // v2.0.6: a VIEWER who goes back leaves the share — the
+    // old code popped the screen and left the singleton live
+    // (timer still counting, no video), so the next Join tap
+    // failed as "already joined" and the user saw a stuck
+    // CONNECTING screen. The HOST keeps sharing in the
+    // background (foreground service) when they go back.
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop && _isViewer && _live) {
+          unawaited(_service.stopShare());
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(title: Text(_title)),
+        body: ResponsiveCenter(
+          maxWidth: 600,
+          padding: 0,
+          child: ListView(
+            padding: EdgeInsets.all(Responsive.horizontalPadding(context)),
+            children: [
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment(
+                    value: false,
+                    icon: Icon(Icons.ios_share, size: 18),
+                    label: Text('Share'),
+                  ),
+                  ButtonSegment(
+                    value: true,
+                    icon: Icon(Icons.visibility_outlined, size: 18),
+                    label: Text('Join'),
+                  ),
+                ],
+                selected: {_joinMode},
+                onSelectionChanged: _live || _starting
+                    ? null
+                    : (v) => setState(() {
+                        _joinMode = v.first;
+                        _error = null;
+                      }),
+              ),
+              const SizedBox(height: 16),
+              _previewBox(scheme, widget.kind == ShareKind.screen),
+              const SizedBox(height: 12),
+              // One short status line per state — only this line
+              // rebuilds on the elapsed tick (v1.7.6).
+              Center(child: _statusLine()),
+              // v1.9.2 — auto-reconnect: "Reconnecting…" while ICE
+              // restarts after a network drop (Wi-Fi → mobile data).
+              _reconnectBanner(),
+              // v1.7.6 — viewer-joined / viewer-left transition
+              // (host only): the chip slides + fades in when a
+              // viewer joins and out when they leave, instead of
+              // the status line silently changing.
+              if (_live && !_isViewer) ...[
+                const SizedBox(height: 8),
+                Center(
+                  child: ValueListenableBuilder<String>(
+                    valueListenable: _service.viewerUsername,
+                    builder: (context, viewer, _) {
+                      return AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 250),
+                        transitionBuilder: (child, animation) => FadeTransition(
+                          opacity: animation,
+                          child: SlideTransition(
+                            position: Tween<Offset>(
+                              begin: const Offset(0, 0.3),
+                              end: Offset.zero,
+                            ).animate(animation),
+                            child: child,
+                          ),
+                        ),
+                        child: viewer.isEmpty
+                            ? Text(
+                                'Waiting for a viewer…',
+                                key: const ValueKey('waiting'),
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              )
+                            : Row(
+                                key: ValueKey('watching-$viewer'),
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.visibility_rounded,
+                                    size: 16,
+                                    color: AppColors.onlineGreen,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    '@$viewer is watching',
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                      );
+                    },
+                  ),
                 ),
               ],
-              selected: {_joinMode},
-              onSelectionChanged: _live || _starting
-                  ? null
-                  : (v) => setState(() {
-                      _joinMode = v.first;
-                      _error = null;
-                    }),
-            ),
-            const SizedBox(height: 16),
-            _previewBox(scheme, widget.kind == ShareKind.screen),
-            const SizedBox(height: 12),
-            // One short status line per state — only this line
-            // rebuilds on the elapsed tick (v1.7.6).
-            Center(child: _statusLine()),
-            // v1.9.2 — auto-reconnect: "Reconnecting…" while ICE
-            // restarts after a network drop (Wi-Fi → mobile data).
-            _reconnectBanner(),
-            // v1.7.6 — viewer-joined / viewer-left transition
-            // (host only): the chip slides + fades in when a
-            // viewer joins and out when they leave, instead of
-            // the status line silently changing.
-            if (_live && !_isViewer) ...[
-              const SizedBox(height: 8),
-              Center(
-                child: ValueListenableBuilder<String>(
-                  valueListenable: _service.viewerUsername,
-                  builder: (context, viewer, _) {
-                    return AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 250),
-                      transitionBuilder: (child, animation) => FadeTransition(
-                        opacity: animation,
-                        child: SlideTransition(
-                          position: Tween<Offset>(
-                            begin: const Offset(0, 0.3),
-                            end: Offset.zero,
-                          ).animate(animation),
-                          child: child,
+              if (_live && !_isViewer && _inviteSent) ...[
+                const SizedBox(height: 6),
+                const Center(
+                  child: Text(
+                    'Invite sent in the chat.',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                ),
+              ],
+              // v1.7.9 — HOST toggles (mic lives inside both shares
+              // now, OFF by default). Camera shares: Camera on/off
+              // + Mic on/off + Switch camera. Screen shares: Mic
+              // on/off only. The mic pill + level strip listen to
+              // micMuted, so button + meter follow the real state
+              // at once. Tapping Mic on the first time captures
+              // the mic (permission prompt) and starts sending.
+              if (!_isViewer && _live) ...[
+                const SizedBox(height: 12),
+                Center(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      if (_isCamera)
+                        ValueListenableBuilder<bool>(
+                          valueListenable: _service.cameraEnabled,
+                          builder: (context, camOn, _) {
+                            return BuraqPillButton(
+                              icon: camOn
+                                  ? Icons.videocam_rounded
+                                  : Icons.videocam_off_rounded,
+                              label: camOn ? 'Camera on' : 'Camera off',
+                              onPressed: _service.toggleCamera,
+                              variant: camOn
+                                  ? BuraqPillVariant.neutral
+                                  : BuraqPillVariant.danger,
+                            );
+                          },
+                        ),
+                      ValueListenableBuilder<bool>(
+                        valueListenable: _service.micMuted,
+                        builder: (context, muted, _) {
+                          return BuraqPillButton(
+                            icon: muted
+                                ? Icons.mic_off_rounded
+                                : Icons.mic_rounded,
+                            label: muted ? 'Mic off' : 'Mic on',
+                            // v1.9.2 — the toggle is honest now: if
+                            // the mic could not be shared the pill
+                            // stays off and we say so (see
+                            // ShareService.toggleMicMute).
+                            onPressed: () async {
+                              final ok = await _service.toggleMicMute();
+                              if (!context.mounted) return;
+                              if (!ok && muted) {
+                                showInfoSnack(
+                                  context,
+                                  _service.lastError.isNotEmpty
+                                      ? _service.lastError
+                                      : 'Mic could not be shared. '
+                                            'Tap Mic again.',
+                                );
+                              }
+                            },
+                            variant: muted
+                                ? BuraqPillVariant.neutral
+                                : BuraqPillVariant.success,
+                          );
+                        },
+                      ),
+                      if (_isCamera)
+                        ActionChip(
+                          label: const Text('Switch camera'),
+                          onPressed: () => _service.switchCamera(),
+                        ),
+                    ],
+                  ),
+                ),
+                // Live mic level, only while the mic is on — the
+                // real level from ShareService.micLevel.
+                ValueListenableBuilder<bool>(
+                  valueListenable: _service.micMuted,
+                  builder: (context, muted, _) {
+                    if (muted) return const SizedBox.shrink();
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: SizedBox(
+                        height: 20,
+                        width: Responsive.wPct(context, 0.55),
+                        child: _MicLevelBars(
+                          level: _service.micLevel,
+                          maxHeight: 20,
                         ),
                       ),
-                      child: viewer.isEmpty
-                          ? Text(
-                              'Waiting for a viewer…',
-                              key: const ValueKey('waiting'),
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: scheme.onSurfaceVariant,
-                              ),
-                            )
-                          : Row(
-                              key: ValueKey('watching-$viewer'),
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.visibility_rounded,
-                                  size: 16,
-                                  color: AppColors.onlineGreen,
-                                ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  '@$viewer is watching',
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ],
-                            ),
                     );
                   },
                 ),
-              ),
-            ],
-            if (_live && !_isViewer && _inviteSent) ...[
-              const SizedBox(height: 6),
-              const Center(
-                child: Text(
-                  'Invite sent in the chat.',
-                  style: TextStyle(fontSize: 13),
-                ),
-              ),
-            ],
-            // v1.7.9 — HOST toggles (mic lives inside both shares
-            // now, OFF by default). Camera shares: Camera on/off
-            // + Mic on/off + Switch camera. Screen shares: Mic
-            // on/off only. The mic pill + level strip listen to
-            // micMuted, so button + meter follow the real state
-            // at once. Tapping Mic on the first time captures
-            // the mic (permission prompt) and starts sending.
-            if (!_isViewer && _live) ...[
-              const SizedBox(height: 12),
-              Center(
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    if (_isCamera)
+              ],
+              // v1.7.8/1.7.9 — VIEWER mute (both shares carry audio
+              // now): mutes what they HEAR, the host keeps sharing.
+              // v1.9.1 — two-way viewer: Camera on/off + Mic on/off
+              // publish the viewer's own camera/mic back to the
+              // host (off by default; first tap captures). The Mute
+              // pill is unchanged — it only controls hearing.
+              if (_isViewer && _live) ...[
+                const SizedBox(height: 12),
+                Center(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
                       ValueListenableBuilder<bool>(
-                        valueListenable: _service.cameraEnabled,
+                        valueListenable: _service.joinCameraEnabled,
                         builder: (context, camOn, _) {
                           return BuraqPillButton(
                             icon: camOn
                                 ? Icons.videocam_rounded
                                 : Icons.videocam_off_rounded,
                             label: camOn ? 'Camera on' : 'Camera off',
-                            onPressed: _service.toggleCamera,
+                            onPressed: () => _service.toggleJoinCamera(),
                             variant: camOn
-                                ? BuraqPillVariant.neutral
-                                : BuraqPillVariant.danger,
+                                ? BuraqPillVariant.success
+                                : BuraqPillVariant.neutral,
                           );
                         },
                       ),
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _service.micMuted,
-                      builder: (context, muted, _) {
-                        return BuraqPillButton(
-                          icon: muted
-                              ? Icons.mic_off_rounded
-                              : Icons.mic_rounded,
-                          label: muted ? 'Mic off' : 'Mic on',
-                          // v1.9.2 — the toggle is honest now: if
-                          // the mic could not be shared the pill
-                          // stays off and we say so (see
-                          // ShareService.toggleMicMute).
-                          onPressed: () async {
-                            final ok = await _service.toggleMicMute();
-                            if (!context.mounted) return;
-                            if (!ok && muted) {
-                              showInfoSnack(
-                                context,
-                                _service.lastError.isNotEmpty
-                                    ? _service.lastError
-                                    : 'Mic could not be shared. '
-                                          'Tap Mic again.',
-                              );
-                            }
-                          },
-                          variant: muted
-                              ? BuraqPillVariant.neutral
-                              : BuraqPillVariant.success,
-                        );
-                      },
-                    ),
-                    if (_isCamera)
-                      ActionChip(
-                        label: const Text('Switch camera'),
-                        onPressed: () => _service.switchCamera(),
+                      ValueListenableBuilder<bool>(
+                        valueListenable: _service.joinMicEnabled,
+                        builder: (context, micOn, _) {
+                          return BuraqPillButton(
+                            icon: micOn
+                                ? Icons.mic_rounded
+                                : Icons.mic_off_rounded,
+                            label: micOn ? 'Mic on' : 'Mic off',
+                            onPressed: () => _service.toggleJoinMic(),
+                            variant: micOn
+                                ? BuraqPillVariant.success
+                                : BuraqPillVariant.neutral,
+                          );
+                        },
                       ),
-                  ],
-                ),
-              ),
-              // Live mic level, only while the mic is on — the
-              // real level from ShareService.micLevel.
-              ValueListenableBuilder<bool>(
-                valueListenable: _service.micMuted,
-                builder: (context, muted, _) {
-                  if (muted) return const SizedBox.shrink();
-                  return Padding(
-                    padding: const EdgeInsets.only(top: 10),
-                    child: SizedBox(
-                      height: 20,
-                      width: Responsive.wPct(context, 0.55),
-                      child: _MicLevelBars(
-                        level: _service.micLevel,
-                        maxHeight: 20,
+                      ValueListenableBuilder<bool>(
+                        valueListenable: _service.micMuted,
+                        builder: (context, muted, _) {
+                          return BuraqPillButton(
+                            icon: muted
+                                ? Icons.mic_off_rounded
+                                : Icons.mic_rounded,
+                            label: muted ? 'Unmute' : 'Mute',
+                            onPressed: () => _service.toggleMicMute(),
+                            variant: muted
+                                ? BuraqPillVariant.danger
+                                : BuraqPillVariant.neutral,
+                          );
+                        },
                       ),
-                    ),
-                  );
-                },
-              ),
-            ],
-            // v1.7.8/1.7.9 — VIEWER mute (both shares carry audio
-            // now): mutes what they HEAR, the host keeps sharing.
-            // v1.9.1 — two-way viewer: Camera on/off + Mic on/off
-            // publish the viewer's own camera/mic back to the
-            // host (off by default; first tap captures). The Mute
-            // pill is unchanged — it only controls hearing.
-            if (_isViewer && _live) ...[
-              const SizedBox(height: 12),
-              Center(
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _service.joinCameraEnabled,
-                      builder: (context, camOn, _) {
-                        return BuraqPillButton(
-                          icon: camOn
-                              ? Icons.videocam_rounded
-                              : Icons.videocam_off_rounded,
-                          label: camOn ? 'Camera on' : 'Camera off',
-                          onPressed: () => _service.toggleJoinCamera(),
-                          variant: camOn
-                              ? BuraqPillVariant.success
-                              : BuraqPillVariant.neutral,
-                        );
-                      },
-                    ),
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _service.joinMicEnabled,
-                      builder: (context, micOn, _) {
-                        return BuraqPillButton(
-                          icon: micOn
-                              ? Icons.mic_rounded
-                              : Icons.mic_off_rounded,
-                          label: micOn ? 'Mic on' : 'Mic off',
-                          onPressed: () => _service.toggleJoinMic(),
-                          variant: micOn
-                              ? BuraqPillVariant.success
-                              : BuraqPillVariant.neutral,
-                        );
-                      },
-                    ),
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _service.micMuted,
-                      builder: (context, muted, _) {
-                        return BuraqPillButton(
-                          icon: muted
-                              ? Icons.mic_off_rounded
-                              : Icons.mic_rounded,
-                          label: muted ? 'Unmute' : 'Mute',
-                          onPressed: () => _service.toggleMicMute(),
-                          variant: muted
-                              ? BuraqPillVariant.danger
-                              : BuraqPillVariant.neutral,
-                        );
-                      },
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              ValueListenableBuilder<bool>(
-                valueListenable: _service.micMuted,
-                builder: (context, muted, _) {
-                  if (!muted) return const SizedBox.shrink();
-                  return const Padding(
-                    padding: EdgeInsets.only(top: 6),
-                    child: Text(
-                      'Muted — tap Unmute to listen again.',
-                      style: TextStyle(fontSize: 12),
-                      textAlign: TextAlign.center,
-                    ),
-                  );
-                },
-              ),
-            ],
-            if (_isViewer) ...[
-              const SizedBox(height: 12),
-              TextField(
-                controller: _linkCtrl,
-                maxLines: 2,
-                decoration: const InputDecoration(
-                  labelText: 'Share link',
-                  hintText: 'https://…/share/…?p=…',
+                ValueListenableBuilder<bool>(
+                  valueListenable: _service.micMuted,
+                  builder: (context, muted, _) {
+                    if (!muted) return const SizedBox.shrink();
+                    return const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Text(
+                        'Muted — tap Unmute to listen again.',
+                        style: TextStyle(fontSize: 12),
+                        textAlign: TextAlign.center,
+                      ),
+                    );
+                  },
                 ),
-              ),
-            ],
-            if (_error != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                _error!,
-                style: TextStyle(color: scheme.error),
-                textAlign: TextAlign.center,
-              ),
-            ],
-            const SizedBox(height: 20),
-            // v1.7.6 — Start ↔ Stop crossfade: one AnimatedSwitcher
-            // so stopping feels like the button changing state, not
-            // the whole page swapping.
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 200),
-              transitionBuilder: (child, animation) => FadeTransition(
-                opacity: animation,
-                child: ScaleTransition(
-                  scale: Tween<double>(
-                    begin: 0.97,
-                    end: 1.0,
-                  ).animate(animation),
-                  child: child,
+              ],
+              if (_isViewer) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _linkCtrl,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Share link',
+                    hintText: 'https://…/share/…?p=…',
+                  ),
                 ),
-              ),
-              child: _live
-                  ? BuraqPillButton(
-                      key: const ValueKey('stop'),
-                      icon: Icons.stop_rounded,
-                      label: _isViewer ? 'Leave share' : 'Stop sharing',
-                      onPressed: _busy ? null : _stopSharing,
-                      variant: BuraqPillVariant.danger,
-                      fullWidth: true,
-                      large: true,
-                    )
-                  : (!_starting
-                        ? BuraqPillButton(
-                            key: const ValueKey('start'),
-                            icon: Icons.play_arrow_rounded,
-                            label: _isViewer ? 'Join share' : _startLabel,
-                            onPressed: _busy
-                                ? null
-                                : (_isViewer ? _joinFromLink : _startSharing),
-                            variant: BuraqPillVariant.primary,
-                            fullWidth: true,
-                            large: true,
-                            busy: _busy,
-                          )
-                        : const SizedBox(
-                            key: ValueKey('starting'),
-                            height: 56,
-                            child: Center(child: CircularProgressIndicator()),
-                          )),
-            ),
-            if (!_live && _busy) ...[
-              const SizedBox(height: 8),
-              Text(
-                _isViewer
-                    ? 'Joining…'
-                    : 'Starting… Android asks for permission first.',
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 12),
-              ),
-            ],
-            // v1.7.6 — the link card fades in when the session
-            // exists instead of popping into the layout.
-            if (_live && !_isViewer)
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  style: TextStyle(color: scheme.error),
+                  textAlign: TextAlign.center,
+                ),
+              ],
+              const SizedBox(height: 20),
+              // v1.7.6 — Start ↔ Stop crossfade: one AnimatedSwitcher
+              // so stopping feels like the button changing state, not
+              // the whole page swapping.
               AnimatedSwitcher(
-                duration: const Duration(milliseconds: 250),
-                child: _service.session != null
-                    ? Padding(
-                        key: ValueKey('link-${_service.session!.roomId}'),
-                        padding: const EdgeInsets.only(top: 12),
-                        child: Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                const Text(
-                                  'Share link — opens in any browser, no app needed.',
-                                  style: TextStyle(fontWeight: FontWeight.w600),
-                                ),
-                                const SizedBox(height: 8),
-                                SelectableText(
-                                  _service.session!.link,
-                                  style: const TextStyle(fontSize: 13),
-                                ),
-                                const SizedBox(height: 12),
-                                // v1.7.0: shared pills — Copy neutral,
-                                // Share primary, equal flex, ~2.2% gap.
-                                Row(
-                                  children: [
-                                    BuraqPillButton(
-                                      icon: Icons.copy_rounded,
-                                      label: 'Copy link',
-                                      onPressed: _copyLink,
-                                      variant: BuraqPillVariant.neutral,
-                                      expanded: true,
+                duration: const Duration(milliseconds: 200),
+                transitionBuilder: (child, animation) => FadeTransition(
+                  opacity: animation,
+                  child: ScaleTransition(
+                    scale: Tween<double>(
+                      begin: 0.97,
+                      end: 1.0,
+                    ).animate(animation),
+                    child: child,
+                  ),
+                ),
+                child: _live
+                    ? BuraqPillButton(
+                        key: const ValueKey('stop'),
+                        icon: Icons.stop_rounded,
+                        label: _isViewer ? 'Leave share' : 'Stop sharing',
+                        onPressed: _busy ? null : _stopSharing,
+                        variant: BuraqPillVariant.danger,
+                        fullWidth: true,
+                        large: true,
+                      )
+                    : (!_starting
+                          ? BuraqPillButton(
+                              key: const ValueKey('start'),
+                              icon: Icons.play_arrow_rounded,
+                              label: _isViewer ? 'Join share' : _startLabel,
+                              onPressed: _busy
+                                  ? null
+                                  : (_isViewer ? _joinFromLink : _startSharing),
+                              variant: BuraqPillVariant.primary,
+                              fullWidth: true,
+                              large: true,
+                              busy: _busy,
+                            )
+                          : const SizedBox(
+                              key: ValueKey('starting'),
+                              height: 56,
+                              child: Center(child: CircularProgressIndicator()),
+                            )),
+              ),
+              if (!_live && _busy) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _isViewer
+                      ? 'Joining…'
+                      : 'Starting… Android asks for permission first.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ],
+              // v1.7.6 — the link card fades in when the session
+              // exists instead of popping into the layout.
+              if (_live && !_isViewer)
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 250),
+                  child: _service.session != null
+                      ? Padding(
+                          key: ValueKey('link-${_service.session!.roomId}'),
+                          padding: const EdgeInsets.only(top: 12),
+                          child: Card(
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  const Text(
+                                    'Share link — opens in any browser, no app needed.',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w600,
                                     ),
-                                    SizedBox(
-                                      width: Responsive.wPct(context, 0.022),
-                                    ),
-                                    BuraqPillButton(
-                                      icon: Icons.share_rounded,
-                                      label: 'Share…',
-                                      onPressed: () => Share.share(
-                                        _service.session!.link,
-                                        subject: _shareSubject,
+                                  ),
+                                  const SizedBox(height: 8),
+                                  SelectableText(
+                                    _service.session!.link,
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  // v1.7.0: shared pills — Copy neutral,
+                                  // Share primary, equal flex, ~2.2% gap.
+                                  Row(
+                                    children: [
+                                      BuraqPillButton(
+                                        icon: Icons.copy_rounded,
+                                        label: 'Copy link',
+                                        onPressed: _copyLink,
+                                        variant: BuraqPillVariant.neutral,
+                                        expanded: true,
                                       ),
-                                      variant: BuraqPillVariant.primary,
-                                      expanded: true,
-                                    ),
-                                  ],
-                                ),
-                              ],
+                                      SizedBox(
+                                        width: Responsive.wPct(context, 0.022),
+                                      ),
+                                      BuraqPillButton(
+                                        icon: Icons.share_rounded,
+                                        label: 'Share…',
+                                        onPressed: () => Share.share(
+                                          _service.session!.link,
+                                          subject: _shareSubject,
+                                        ),
+                                        variant: BuraqPillVariant.primary,
+                                        expanded: true,
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                        ),
-                      )
-                    : const SizedBox.shrink(key: ValueKey('no-link')),
-              ),
-            if (_service.state.value == ShareState.ended) ...[
-              const SizedBox(height: 12),
-              Text(
-                _isViewer
-                    ? 'Share ended. Closing…'
-                    : 'Share ended. The link no longer works.',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 8),
-              TextButton(
-                onPressed: () {
-                  _service.reset();
-                  setState(() => _error = null);
-                },
-                child: const Text('Start again'),
-              ),
+                        )
+                      : const SizedBox.shrink(key: ValueKey('no-link')),
+                ),
+              if (_service.state.value == ShareState.ended) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _isViewer
+                      ? 'Share ended. Closing…'
+                      : 'Share ended. The link no longer works.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: () {
+                    _service.reset();
+                    setState(() => _error = null);
+                  },
+                  child: const Text('Start again'),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

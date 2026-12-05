@@ -3,32 +3,35 @@ import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../config/api_config.dart';
+
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 
 /// Parse a scanned Tabut QR / invite code. Returns the username, or
-/// null when the text is not a Tabut code. (The payload scheme
-/// stays `buraq://user/<username>` — technical, not user-visible.)
+/// null when the text is not a Tabut code.
 ///
 /// Accepted forms:
-///   * `buraq://user/<username>` — what the QR encodes now (the
-///     resolvable in-app identifier).
-///   * `https://<host>/invite/<username>` — the OLD QR payload,
-///     kept for backwards compatibility with codes already shared;
-///     the server has no /invite route, so this form only identifies
-///     the username — the app must still confirm the account with
-///     GET /users/:username/profile before opening the chat.
+///   * `https://<host>/invite/<username>` — the canonical invite
+///     link (v2.0.6): what every QR now encodes, and what the
+///     server serves as a real invite page (server 1.1.1).
+///   * `tabut://user/<username>` — the deep-link form the invite
+///     page's "Open in Tabut" button uses.
+///   * `buraq://user/<username>` — old QR payloads, still accepted.
 ///
 /// The QR scanner (v1.4.12, QrScanScreen) calls this, then
 /// `ApiClient().userExists(username)` (false = no such user, do not
 /// open a chat), then opens `ProfileScreen(username: username)`.
+/// Home search calls it too, so a pasted invite link opens the
+/// profile instead of failing username validation.
 String? parseBuraqUserLink(String scanned) {
   final text = scanned.trim();
-  const scheme = 'buraq://user/';
-  if (text.startsWith(scheme)) {
-    final name = text.substring(scheme.length).trim().toLowerCase();
-    if (name.isNotEmpty) return name;
-    return null;
+  for (final scheme in ['tabut://user/', 'buraq://user/']) {
+    if (text.startsWith(scheme)) {
+      final name = text.substring(scheme.length).trim().toLowerCase();
+      if (name.isNotEmpty) return name;
+      return null;
+    }
   }
   final invite = RegExp(r'/invite/([A-Za-z0-9._-]+)/?$').firstMatch(text);
   if (invite != null) return invite.group(1)!.toLowerCase();
@@ -64,15 +67,14 @@ String? parseGroupInviteLink(String scanned) {
 }
 
 /// Full-screen QR view for MY invite code. The QR is the real
-/// QrImageView of `buraq://user/<username>` — scanning it identifies
-/// the user (see [parseBuraqUserLink]); it used to encode an https
-/// invite URL, but the server has no /invite route, so that QR led
-/// nowhere. Copy and Share both really work.
+/// QrImageView of the https invite link (v2.0.6, server 1.1.1 serves
+/// a real invite page there) — scanning it identifies the user
+/// (see [parseBuraqUserLink]). Copy and Share both really work.
 class QrViewScreen extends StatelessWidget {
   const QrViewScreen({super.key, required this.username});
   final String username;
 
-  String get _qrData => 'buraq://user/$username';
+  String get _qrData => '${ApiConfig.baseUrl}/invite/$username';
 
   @override
   Widget build(BuildContext context) {

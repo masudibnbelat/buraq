@@ -80,6 +80,22 @@ class MediaConvert {
     }
   }
 
+  /// Story media, smaller than a chat upload (v2.0.6): a story
+  /// photo at 1280 px / quality 70 is ~half the bytes of the
+  /// 1920 px / 80 chat version, and a story video is capped at
+  /// 720p — on the user's slow mobile data that is the difference
+  /// between a story that opens and one that times out.
+  static Future<File?> convertStoryMediaFile(File file, String mediaKind) {
+    switch (mediaKind) {
+      case 'image':
+        return convertImageForUpload(file, maxDimension: 1280, quality: 70);
+      case 'video':
+        return convertVideoForUpload(file, storySize: true);
+      default:
+        return Future.value(null);
+    }
+  }
+
   /// Image -> WebP (quality 80, longest side <= 1920 px).
   /// Returns the new file, or null when conversion is impossible
   /// or would not make the file smaller (caller keeps original).
@@ -104,8 +120,7 @@ class MediaConvert {
             ? img.copyResize(image, width: maxDimension)
             : img.copyResize(image, height: maxDimension);
       }
-      final encoded =
-          img.encodeWebP(image, lossless: false, quality: quality);
+      final encoded = img.encodeWebP(image, lossless: false, quality: quality);
       if (encoded.length >= bytes.length) return null;
       final out = await _convertedFile('.webp');
       await out.writeAsBytes(encoded);
@@ -119,12 +134,20 @@ class MediaConvert {
   /// Video -> MP4 (H.264 video + AAC audio), capped at 1080p.
   /// Returns the new file, or null when conversion is impossible
   /// or would not make the file smaller (caller keeps original).
-  static Future<File?> convertVideoForUpload(File file) async {
+  /// Stories pass [storySize] = true for the 720p cap (v2.0.6):
+  /// a 1080p story video is megabytes and never finishes
+  /// downloading on slow mobile data.
+  static Future<File?> convertVideoForUpload(
+    File file, {
+    bool storySize = false,
+  }) async {
     try {
       final originalSize = await file.length();
       final info = await VideoCompress.compressVideo(
         file.path,
-        quality: VideoQuality.Res1920x1080Quality,
+        quality: storySize
+            ? VideoQuality.Res1280x720Quality
+            : VideoQuality.Res1920x1080Quality,
         deleteOrigin: false,
         frameRate: 30,
       );
@@ -155,7 +178,7 @@ class MediaConvert {
   /// caller (settings _changeAvatar) retries with it, so the
   /// upload works against both 0.6.14 and 0.6.15.
   static Future<({List<int> bytes, String contentType})?>
-      convertAvatarForUpload(Uint8List bytes, {bool webp = true}) async {
+  convertAvatarForUpload(Uint8List bytes, {bool webp = true}) async {
     try {
       final decoded = img.decodeImage(bytes);
       if (decoded == null) return null;
@@ -176,10 +199,7 @@ class MediaConvert {
         encoded = encode(quality);
       }
       if (encoded.length > avatarMaxBytes) return null;
-      return (
-        bytes: encoded,
-        contentType: webp ? 'image/webp' : 'image/jpeg',
-      );
+      return (bytes: encoded, contentType: webp ? 'image/webp' : 'image/jpeg');
     } catch (e) {
       debugPrint('Buraq: avatar convert failed: $e');
       return null;

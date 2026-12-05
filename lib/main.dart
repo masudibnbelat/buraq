@@ -5,12 +5,14 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:livekit_client/livekit_client.dart' hide Priority;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/models.dart';
 import 'screens/app_lock_screen.dart';
 import 'screens/calls_screen.dart';
 import 'screens/chat_screen.dart';
+import 'screens/profile_screen.dart';
 import 'screens/welcome_screen.dart';
 import 'screens/home_screen.dart';
 import 'services/api_client.dart';
@@ -252,6 +254,16 @@ Future<void> main() async {
   } catch (_) {
     // Firebase absent (no google-services.json / no Play services):
     // the app still works — socket + local notifications as before.
+  }
+  // v2.0.7 — LiveKit once at startup, before any share room is
+  // opened: it wires the native WebRTC audio session. Cheap, and
+  // without it the first Room.connect pays the setup cost (or
+  // fails on some devices). Calls still use raw flutter_webrtc.
+  try {
+    await LiveKitClient.initialize();
+  } catch (_) {
+    // A failed init must not block the app — share will report
+    // its own error when opened, everything else works.
   }
   // v1.6.24: the saved theme loads BEFORE the loading screen, so
   // the splash follows it — dark = dark bg + white logo, light =
@@ -604,17 +616,36 @@ Future<ChatItem?> _chatForNotification(String chatId) async {
   );
 }
 
-/// Handle a pending deep link (v1.8.9): the browser group-invite
-/// page's "Open in Tabut" button (tabut://group-invite/<code>).
-/// Joins the group through the invite code and opens its chat.
-/// No-ops when there is no link, when it is not a group invite,
-/// or when the app is not logged in — the link stays pending in
+/// Handle a pending deep link (v1.8.9 group-invite, v2.0.6 user
+/// invite): the browser group-invite page's "Open in Tabut" button
+/// (tabut://group-invite/<code>) joins the group and opens its chat;
+/// the profile invite page's button (tabut://user/<username>) opens
+/// that person's profile (after confirming the account exists).
+/// No-ops when there is no link, when it is not a link we know, or
+/// when the app is not logged in — the link stays pending in
 /// MainActivity for the next check (after login or unlock), so it
 /// is never lost. Callers must only call this when the app is
 /// unlocked (initState / resume / unlock / login-success below).
 Future<void> _handlePendingDeepLink() async {
   final link = await DeepLinkService.pendingLink();
   if (link == null) return;
+  // v2.0.6: a user invite link opens the profile.
+  final invitedUser = DeepLinkService.userLinkUsername(link);
+  if (invitedUser != null) {
+    final auth = AuthService.instance;
+    if (!auth.isLoggedIn || auth.token == null) return;
+    try {
+      final exists = await ApiClient().userExists(invitedUser);
+      await DeepLinkService.clearPendingLink();
+      if (!exists) return;
+      navigatorKey.currentState?.push(
+        MaterialPageRoute(builder: (_) => ProfileScreen(username: invitedUser)),
+      );
+    } catch (_) {
+      await DeepLinkService.clearPendingLink();
+    }
+    return;
+  }
   final code = DeepLinkService.groupInviteCode(link);
   if (code == null) {
     await DeepLinkService.clearPendingLink();

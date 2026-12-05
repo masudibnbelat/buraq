@@ -10,6 +10,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../config/api_config.dart';
 import '../models/models.dart';
+import 'disappearing_timer.dart';
 import 'local_db.dart';
 
 /// One incoming live message (decoded from a `message` frame).
@@ -775,6 +776,8 @@ class ChatService {
   Future<void> _applyIncomingDisappearing(String chatId, int seconds) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('chat_disappearing_secs_$chatId', seconds);
+    // v2.0.6: the Home row tag reads the same value live.
+    DisappearingTimers.set(chatId, seconds);
     _disappearingController.add({
       'chatId': chatId,
       'username': chatId.startsWith('live-') ? chatId.substring(5) : '',
