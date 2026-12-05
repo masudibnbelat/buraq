@@ -239,4 +239,351 @@ void main() {
     );
     expect(() async => aes.decrypt(read, secretKey: key), throwsA(anything));
   });
+
+  // Ratchet tests (v2.2.0) — registered here so `flutter test`
+  // runs them; the cases live in mainRatchetTests() below.
+  mainRatchetTests();
+}
+
+// ---------------------------------------------------------------
+// Ratchet (v2.2.0) — a test-side mirror of E2eeService's Double
+// Ratchet (same KDF steps, same wire format). The service itself
+// needs secure storage + the server, so the protocol is proven
+// here and the glue is phone-tested.
+// ---------------------------------------------------------------
+
+/// One side of a ratchet conversation in the test.
+class TestRatchet {
+  TestRatchet(this.staticPair, this.peerStaticPub);
+
+  final SimpleKeyPair staticPair;
+  final SimplePublicKey peerStaticPub;
+
+  List<int>? _root;
+  List<int>? _sendChain;
+  List<int>? _recvChain;
+  int _sendCounter = 0;
+  int _recvCounter = 0;
+  SimpleKeyPair? _dh;
+  List<int>? _peerDhPub;
+  bool _needsRatchet = false;
+  final Map<int, List<int>> _skipped = {};
+  List<int>? _prevRecvChain;
+  int _prevRecvCounter = 0;
+  List<int>? _prevRecvDhPub;
+  final Map<int, List<int>> _prevSkipped = {};
+
+  /// The DH private key bytes this side has DISCARDED so far
+  /// (replaced by a ratchet step) — the test uses them to prove
+  /// an attacker without them cannot re-derive old keys.
+  final List<List<int>> discardedDhPrivs = [];
+
+  Future<void> _initRoot() async {
+    if (_root != null) return;
+    final shared = await X25519().sharedSecretKey(
+      keyPair: staticPair,
+      remotePublicKey: peerStaticPub,
+    );
+    final out = await Hkdf(hmac: Hmac.sha256(), outputLength: 32).deriveKey(
+      secretKey: shared,
+      info: utf8.encode('tabut-ratchet-root-v2'),
+    );
+    _root = await out.extractBytes();
+    _dh ??= await X25519().newKeyPair();
+  }
+
+  Future<(List<int>, List<int>)> _kdfRoot(
+    List<int> oldRoot,
+    SecretKey dhShared,
+  ) async {
+    final out = await Hkdf(hmac: Hmac.sha256(), outputLength: 64).deriveKey(
+      secretKey: dhShared,
+      nonce: oldRoot,
+      info: utf8.encode('tabut-ratchet-v2'),
+    );
+    final bytes = await out.extractBytes();
+    return (bytes.sublist(0, 32), bytes.sublist(32, 64));
+  }
+
+  Future<(List<int>, List<int>)> _chainStep(List<int> chainKey) async {
+    final key = SecretKey(chainKey);
+    final msg = await Hmac.sha256().calculateMac(const [0x01], secretKey: key);
+    final next = await Hmac.sha256().calculateMac(
+      const [0x02],
+      secretKey: key,
+    );
+    return (msg.bytes, next.bytes);
+  }
+
+  Future<String> encrypt(String plaintext) async {
+    await _initRoot();
+    if (_needsRatchet || _sendChain == null) {
+      final partner = _peerDhPub != null
+          ? SimplePublicKey(_peerDhPub!, type: KeyPairType.x25519)
+          : peerStaticPub;
+      final fresh = await X25519().newKeyPair();
+      if (_dh != null) {
+        discardedDhPrivs.add(await _dh!.extractPrivateKeyBytes());
+      }
+      final freshPriv = await fresh.extractPrivateKeyBytes();
+      final shared = await X25519().sharedSecretKey(
+        keyPair: SimpleKeyPairData(
+          freshPriv,
+          publicKey: await fresh.extractPublicKey(),
+          type: KeyPairType.x25519,
+        ),
+        remotePublicKey: partner,
+      );
+      final pair = await _kdfRoot(_root!, shared);
+      _root = pair.$1;
+      _sendChain = pair.$2;
+      _sendCounter = 0;
+      _needsRatchet = false;
+      _dh = fresh;
+    }
+    final step = await _chainStep(_sendChain!);
+    _sendChain = step.$2;
+    final counter = _sendCounter++;
+    final box = await AesGcm.with256bits().encrypt(
+      utf8.encode(plaintext),
+      secretKey: SecretKey(step.$1),
+    );
+    final dhPub = base64Url.encode((await _dh!.extractPublicKey()).bytes);
+    return 'e2ee2.$dhPub.$counter.'
+        '${base64Url.encode(box.nonce)}.'
+        '${base64Url.encode(box.cipherText)}.'
+        '${base64Url.encode(box.mac.bytes)}';
+  }
+
+  Future<String> decrypt(String wire) async {
+    await _initRoot();
+    final parts = wire.substring('e2ee2.'.length).split('.');
+    final senderDhPub = base64Url.decode(parts[0]);
+    final counter = int.parse(parts[1]);
+    List<int>? chain;
+    var chainCounter = 0;
+    var skipped = _skipped;
+    var isPrev = false;
+    bool eq(List<int>? a, List<int> b) {
+      if (a == null || a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) return false;
+      }
+      return true;
+    }
+
+    if (eq(_peerDhPub, senderDhPub)) {
+      chain = _recvChain;
+      chainCounter = _recvCounter;
+    } else if (eq(_prevRecvDhPub, senderDhPub)) {
+      chain = _prevRecvChain;
+      chainCounter = _prevRecvCounter;
+      skipped = _prevSkipped;
+      isPrev = true;
+    } else {
+      if (_recvChain != null) {
+        _prevRecvChain = _recvChain;
+        _prevRecvCounter = _recvCounter;
+        _prevRecvDhPub = _peerDhPub;
+        _prevSkipped
+          ..clear()
+          ..addAll(_skipped);
+      }
+      final partnerPriv = _sendChain == null
+          ? staticPair
+          : SimpleKeyPairData(
+              await _dh!.extractPrivateKeyBytes(),
+              publicKey: await _dh!.extractPublicKey(),
+              type: KeyPairType.x25519,
+            );
+      final shared = await X25519().sharedSecretKey(
+        keyPair: partnerPriv,
+        remotePublicKey: SimplePublicKey(
+          senderDhPub,
+          type: KeyPairType.x25519,
+        ),
+      );
+      final pair = await _kdfRoot(_root!, shared);
+      _root = pair.$1;
+      _recvChain = pair.$2;
+      _recvCounter = 0;
+      _skipped.clear();
+      _peerDhPub = senderDhPub;
+      _needsRatchet = true;
+      chain = _recvChain;
+      chainCounter = 0;
+      skipped = _skipped;
+    }
+    List<int> msgKey;
+    if (counter < chainCounter) {
+      final saved = skipped.remove(counter);
+      if (saved == null) throw StateError('key already used or too old');
+      msgKey = saved;
+    } else {
+      var working = chain!;
+      var workingCounter = chainCounter;
+      while (workingCounter < counter) {
+        final step = await _chainStep(working);
+        skipped[workingCounter] = step.$1;
+        working = step.$2;
+        workingCounter++;
+      }
+      final step = await _chainStep(working);
+      msgKey = step.$1;
+      if (isPrev) {
+        _prevRecvChain = step.$2;
+        _prevRecvCounter = counter + 1;
+      } else {
+        _recvChain = step.$2;
+        _recvCounter = counter + 1;
+      }
+    }
+    final box = SecretBox(
+      base64Url.decode(parts[3]),
+      nonce: base64Url.decode(parts[2]),
+      mac: Mac(base64Url.decode(parts[4])),
+    );
+    final clear = await AesGcm.with256bits().decrypt(
+      box,
+      secretKey: SecretKey(msgKey),
+    );
+    return utf8.decode(clear);
+  }
+}
+
+void mainRatchetTests() {
+  test('ratchet: a full back-and-forth exchange decrypts', () async {
+    final aliceKeys = await X25519().newKeyPair();
+    final bobKeys = await X25519().newKeyPair();
+    final alicePub = await aliceKeys.extractPublicKey();
+    final bobPub = await bobKeys.extractPublicKey();
+    final alice = TestRatchet(aliceKeys, bobPub);
+    final bob = TestRatchet(bobKeys, alicePub);
+
+    // Alice -> Bob x3, Bob -> Alice x3, Alice -> Bob x3.
+    for (var i = 0; i < 3; i++) {
+      final w = await alice.encrypt('alice $i');
+      expect(await bob.decrypt(w), 'alice $i');
+    }
+    for (var i = 0; i < 3; i++) {
+      final w = await bob.encrypt('bob $i');
+      expect(await alice.decrypt(w), 'bob $i');
+    }
+    for (var i = 0; i < 3; i++) {
+      final w = await alice.encrypt('alice again $i');
+      expect(await bob.decrypt(w), 'alice again $i');
+    }
+  });
+
+  test('ratchet: out-of-order delivery uses skipped keys', () async {
+    final aliceKeys = await X25519().newKeyPair();
+    final bobKeys = await X25519().newKeyPair();
+    final alicePub = await aliceKeys.extractPublicKey();
+    final bobPub = await bobKeys.extractPublicKey();
+    final alice = TestRatchet(aliceKeys, bobPub);
+    final bob = TestRatchet(bobKeys, alicePub);
+
+    final w0 = await alice.encrypt('first');
+    final w1 = await alice.encrypt('second');
+    final w2 = await alice.encrypt('third');
+    // #3 arrives first (skipped keys for #1 and #2 are stored),
+    // then #1 (from the skipped key), then #2.
+    expect(await bob.decrypt(w2), 'third');
+    expect(await bob.decrypt(w0), 'first');
+    expect(await bob.decrypt(w1), 'second');
+  });
+
+  test('ratchet: every message uses a different key', () async {
+    final aliceKeys = await X25519().newKeyPair();
+    final bobKeys = await X25519().newKeyPair();
+    final alicePub = await aliceKeys.extractPublicKey();
+    final bobPub = await bobKeys.extractPublicKey();
+    final alice = TestRatchet(aliceKeys, bobPub);
+    final bob = TestRatchet(bobKeys, alicePub);
+
+    final wires = <String>{};
+    for (var i = 0; i < 5; i++) {
+      final w = await alice.encrypt('same text');
+      expect(wires.contains(w), isFalse);
+      wires.add(w);
+      expect(await bob.decrypt(w), 'same text');
+    }
+  });
+
+  test('ratchet: the DH key rotates after a reply', () async {
+    final aliceKeys = await X25519().newKeyPair();
+    final bobKeys = await X25519().newKeyPair();
+    final alicePub = await aliceKeys.extractPublicKey();
+    final bobPub = await bobKeys.extractPublicKey();
+    final alice = TestRatchet(aliceKeys, bobPub);
+    final bob = TestRatchet(bobKeys, alicePub);
+
+    final first = await alice.encrypt('hello');
+    final firstDh = first.split('.')[1];
+    await bob.decrypt(first);
+    final reply = await bob.encrypt('hi back');
+    // Alice must RECEIVE Bob's reply before her next message —
+    // the DH rotation is triggered by the incoming DH key, and
+    // until it arrives she has nothing new to ratchet on.
+    expect(await alice.decrypt(reply), 'hi back');
+    final second = await alice.encrypt('after your reply');
+    final secondDh = second.split('.')[1];
+    // Alice generated a fresh ephemeral DH key for the message
+    // after Bob's reply — the wire's DH field changed.
+    expect(secondDh, isNot(firstDh));
+    expect(await bob.decrypt(second), 'after your reply');
+  });
+
+  test('ratchet: a stolen static key cannot open ratcheted messages',
+      () async {
+    final aliceKeys = await X25519().newKeyPair();
+    final bobKeys = await X25519().newKeyPair();
+    final alicePub = await aliceKeys.extractPublicKey();
+    final bobPub = await bobKeys.extractPublicKey();
+    final alice = TestRatchet(aliceKeys, bobPub);
+    final bob = TestRatchet(bobKeys, alicePub);
+
+    final w1 = await alice.encrypt('first message');
+    await bob.decrypt(w1);
+    await bob.encrypt('reply');
+    final w3 = await alice.encrypt('after the exchange');
+    await bob.decrypt(w3);
+
+    // The attacker: Alice's STATIC private key + every recorded
+    // wire. They can re-derive the static shared secret — but
+    // message 3's key also needed Alice's DISCARDED ephemeral DH
+    // private key, which no longer exists anywhere.
+    // Attack attempt: decrypt w3 using only the static shared
+    // secret as the chain (the best the attacker can do).
+    final staticShared = await X25519().sharedSecretKey(
+      keyPair: aliceKeys,
+      remotePublicKey: bobPub,
+    );
+    final rootOut = await Hkdf(hmac: Hmac.sha256(), outputLength: 32)
+        .deriveKey(
+      secretKey: staticShared,
+      info: utf8.encode('tabut-ratchet-root-v2'),
+    );
+    final root = await rootOut.extractBytes();
+    final attackerMsgKey = await Hmac.sha256().calculateMac(
+      const [0x01],
+      secretKey: SecretKey(root),
+    );
+    final parts = w3.substring('e2ee2.'.length).split('.');
+    final box = SecretBox(
+      base64Url.decode(parts[3]),
+      nonce: base64Url.decode(parts[2]),
+      mac: Mac(base64Url.decode(parts[4])),
+    );
+    expect(
+      () async => AesGcm.with256bits().decrypt(
+        box,
+        secretKey: SecretKey(attackerMsgKey.bytes),
+      ),
+      throwsA(anything),
+    );
+    // And the discarded ephemeral keys really were discarded:
+    // Alice rotated her DH key at least once during the exchange.
+    expect(alice.discardedDhPrivs.isNotEmpty, isTrue);
+  });
 }

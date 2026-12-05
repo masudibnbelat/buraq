@@ -14,6 +14,8 @@ import 'auth_service.dart';
 /// 1-1 message E2EE (v2.0.9) — X25519 ECDH + AES-256-GCM, client-side only.
 /// Group E2EE (v2.1.0) + media E2EE (v2.1.0) live here too — see the
 /// section comments below for how each one works and its limits.
+/// Ratchet (v2.2.0): every message gets a fresh key, and the keys
+/// rotate like Signal's Double Ratchet — see the ratchet section.
 ///
 /// HOW IT WORKS
 /// * Every phone generates one X25519 identity keypair. The private
@@ -34,16 +36,18 @@ import 'auth_service.dart';
 ///   history (same as before) — the phone's own storage is trusted,
 ///   the server is not.
 ///
-/// HONEST LIMITS (v1) — read before extending:
-/// * 1-1 text only (kinds 'message' and 'edit', incl. captions and
-///   reply quotes). Group messages are NOT encrypted (group key
-///   distribution needs sender keys — a later phase). Media bytes
-///   are NOT encrypted (the file still sits on the server); only
-///   the caption text is.
-/// * NO forward secrecy / no ratchet: one static keypair per phone,
-///   one shared secret per peer. If a private key ever leaks, past
-///   messages to that peer can be decrypted. Signal-grade per-message
-///   ratcheting is a later phase.
+/// HONEST LIMITS — read before extending:
+/// * 1-1 text (kinds 'message' and 'edit', incl. captions and
+///   reply quotes), group text (per-member map, v2.1.0) and media
+///   files (per-file key in the envelope, v2.1.0) are encrypted.
+///   Stories and group events (rename/add/remove) are NOT.
+/// * Ratchet (v2.2.0): every message gets a fresh key and the DH
+///   key rotates like Signal's Double Ratchet — but no X3DH
+///   prekeys, so the FIRST message each way is rooted in the
+///   static shared secret (recoverable if the static key is
+///   stolen AND that first message was recorded); from the first
+///   DH exchange onward, old keys cannot be re-derived. Not
+///   byte-compatible with Signal, not audited.
 /// * If the peer reinstalls (new keypair), messages encrypted to
 ///   the OLD key cannot be decrypted — the receiver shows
 ///   "couldn't decrypt" and the sender re-sends. The peer key is
@@ -58,7 +62,11 @@ class E2eeService {
   /// Wire prefix for an encrypted text field:
   /// `e2ee1.<base64url nonce>.<base64url ciphertext>.<base64url mac>`
   static const String wirePrefix = 'e2ee1.';
-  static bool isEncrypted(String text) => text.startsWith(wirePrefix);
+  /// An E2EE envelope — v1 (`e2ee1.`, static key) or v2 (`e2ee2.`,
+  /// ratcheted key). v1 is only still read, never written.
+  static bool isEncrypted(String text) =>
+      text.startsWith(wirePrefix) || text.startsWith(wirePrefixV2);
+  static bool isRatcheted(String text) => text.startsWith(wirePrefixV2);
 
   static const _privKeyStorageKey = 'e2ee_privkey_v1';
   static const _uploadedFlagKey = 'e2ee_pubkey_uploaded_v1';
@@ -70,6 +78,17 @@ class E2eeService {
   static final _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
   static final _hkdfInfo = utf8.encode('tabut-e2ee-v1');
   static final _secureRandom = math.Random.secure();
+
+  // Ratchet (v2.2.0) — Signal-style Double Ratchet, simplified:
+  // no X3DH prekeys (the first chain comes from the static shared
+  // secret); everything else follows Signal's construction.
+  static const String wirePrefixV2 = 'e2ee2.';
+  static const _ratchetRootInfo = 'tabut-ratchet-root-v2';
+  static const _ratchetPairInfo = 'tabut-ratchet-v2';
+  static const _ratchetStorePrefix = 'e2ee_ratchet_v2_';
+  static const _maxSkippedKeys = 100;
+  static final _hkdf64 = Hkdf(hmac: Hmac.sha256(), outputLength: 64);
+  static final _hmac = Hmac.sha256();
 
   final _secureStorage = const FlutterSecureStorage();
 
@@ -299,8 +318,10 @@ class E2eeService {
   }
 
   /// Shared core: encrypt one string for [peerUsername] with the
-  /// per-peer AES key. Null when E2EE is unavailable for the peer.
-  /// Used for message text, reply quotes and media keys alike.
+  /// per-peer RATCHET (v2.2.0) — a fresh message key every time.
+  /// Null when E2EE is unavailable for the peer. Used for message
+  /// text, reply quotes and media keys alike (group map entries
+  /// and media keys flow through here, so they ratchet too).
   Future<String?> _encryptString(String peer, String plaintext) async {
     if (plaintext.isEmpty) return null;
     if (!await ensureOwnKey()) return null;
@@ -310,14 +331,25 @@ class E2eeService {
     if (!_pubkeyUploaded) return null;
     final peerKey = await peerPublicKey(peer);
     if (peerKey == null) return null;
-    final aesKey = await _sharedKey(peer, peerKey);
-    if (aesKey == null) return null;
+    final staticKey = await _sharedKey(peer, peerKey);
+    if (staticKey == null) return null;
     try {
-      final box = await _aesGcm.encrypt(
-        utf8.encode(plaintext),
-        secretKey: aesKey,
-      );
-      return _pack(box);
+      return await _withPeerLock(peer, () async {
+        final state = await _ratchetState(peer, staticKey);
+        final step = await _ratchetSendStep(
+          state,
+          SimplePublicKey(
+            base64Decode(peerKey),
+            type: KeyPairType.x25519,
+          ),
+        );
+        final box = await _aesGcm.encrypt(
+          utf8.encode(plaintext),
+          secretKey: step.$1,
+        );
+        await _saveRatchetState(peer, state);
+        return _packV2(box, state.myDhPubB64, step.$2);
+      });
     } catch (e) {
       debugPrint('Tabut E2EE: encrypt failed for $peer: $e');
       return null;
@@ -332,22 +364,350 @@ class E2eeService {
     if (!isEncrypted(wire)) return null;
     final peer = senderUsername.toLowerCase();
     if (peer.isEmpty) throw const FormatException('e2ee: no sender');
+    // v1 (static key) is still read — messages sent by 2.0.9/2.1.0
+    // before the upgrade, and in-flight ones during it.
+    if (!isRatcheted(wire)) {
+      try {
+        return await _decryptWithCurrentKey(peer, wire);
+      } catch (_) {
+        // The sender may have a new keypair (reinstall) — refresh
+        // the peer key once and retry. If it still fails, the
+        // message was encrypted to a key we no longer share.
+        final fresh = await _fetchPeerKey(peer);
+        if (fresh == null) rethrow;
+        return await _decryptWithCurrentKey(peer, wire);
+      }
+    }
     try {
-      return await _decryptWithCurrentKey(peer, wire);
+      return await _ratchetDecrypt(peer, wire);
     } catch (_) {
-      // The sender may have a new keypair (reinstall) — refresh
-      // the peer key once and retry. If it still fails, the
-      // message was encrypted to a key we no longer share.
+      // Same one-retry rule as v1: the sender may have
+      // reinstalled, so their static key changed — refresh once
+      // and retry (the ratchet re-inits from the new static key).
       final fresh = await _fetchPeerKey(peer);
       if (fresh == null) rethrow;
-      return await _decryptWithCurrentKey(peer, wire);
+      _sharedAesKeys.remove(peer);
+      return await _ratchetDecrypt(peer, wire);
     }
   }
 
-  String _pack(SecretBox box) =>
-      '$wirePrefix${base64Url.encode(box.nonce)}.'
+  /// v2 wire: `e2ee2.<myDhPub>.<counter>.<nonce>.<ct>.<mac>` — the
+  /// sender's current DH public key + the message's chain counter
+  /// ride along so the receiver can ratchet and find the key.
+  String _packV2(SecretBox box, String dhPubB64, int counter) =>
+      '$wirePrefixV2$dhPubB64.$counter.'
+      '${base64Url.encode(box.nonce)}.'
       '${base64Url.encode(box.cipherText)}.'
       '${base64Url.encode(box.mac.bytes)}';
+
+  // ---------------------------------------------------------------
+  // Ratchet (v2.2.0) — Signal-style Double Ratchet, simplified.
+  //
+  // Every message gets a FRESH key: a symmetric chain step
+  // (HMAC) derives the message key and the next chain key, and
+  // the message key is deleted after use — a leaked chain key
+  // exposes future messages, never past ones. A DH ratchet step
+  // (new ephemeral X25519 keypair, exchanged in the wire's DH
+  // field) re-roots the chain whenever the peer's DH key changes
+  // — so even a stolen static private key cannot re-derive old
+  // message keys: they also needed ephemeral private keys that
+  // were deleted after the step. Out-of-order messages are
+  // covered by skipped keys (up to 100 per chain), and the
+  // previous receiving chain is kept for late messages from the
+  // old DH step.
+  //
+  // Honest limits (not Signal-identical): no X3DH prekeys — the
+  // FIRST message each way is rooted in the static shared secret
+  // (its key is recoverable if the static key is stolen AND the
+  // first message was recorded); from the first DH exchange
+  // onward the ratchet protects everything. No signed prekeys,
+  // no audit — this is our own protocol, same primitives as
+  // Signal, not byte-compatible with it.
+  // ---------------------------------------------------------------
+
+  /// One peer's ratchet state. Persisted per peer in secure
+  /// storage (the chain keys are as sensitive as the private
+  /// key) and cached in memory; the state is written back
+  /// (awaited) on every send/receive, BEFORE the message is
+  /// considered sent/delivered — a crash between the send and
+  /// the write would otherwise reuse a counter and desync.
+  final Map<String, _RatchetState> _ratchetStates = {};
+
+  /// In-flight ratchet operation per peer — encrypt/decrypt for
+  /// one peer never run concurrently (two interleaved decrypts
+  /// could both advance the same chain and one would overwrite
+  /// the other's persisted state).
+  final Map<String, Future<void>> _ratchetLocks = {};
+
+  Future<T> _withPeerLock<T>(String peer, Future<T> Function() fn) async {
+    final prev = _ratchetLocks[peer] ?? Future.value();
+    final gate = Completer<void>();
+    _ratchetLocks[peer] = gate.future;
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      gate.complete();
+      if (_ratchetLocks[peer] == gate.future) _ratchetLocks.remove(peer);
+    }
+  }
+
+  Future<_RatchetState> _ratchetState(
+    String peer,
+    SecretKey staticKey,
+  ) async {
+    final cached = _ratchetStates[peer];
+    if (cached != null) return cached;
+    _RatchetState? loaded;
+    try {
+      final raw = await _secureStorage.read(
+        key: '$_ratchetStorePrefix$peer',
+      );
+      if (raw != null) loaded = _RatchetState.fromJson(raw);
+    } catch (_) {
+      loaded = null;
+    }
+    if (loaded != null) {
+      _ratchetStates[peer] = loaded;
+      return loaded;
+    }
+    // Fresh state: root key from the static shared secret, a new
+    // ephemeral DH keypair. A corrupt stored state re-inits the
+    // same way — self-healing, because the new DH public key
+    // triggers a fresh chain on the peer.
+    final rootBytes = await _hkdf.deriveKey(
+      secretKey: staticKey,
+      info: utf8.encode(_ratchetRootInfo),
+    ).then((k) => k.extractBytes());
+    final dh = await _x25519.newKeyPair();
+    final state = _RatchetState(
+      rootKey: rootBytes,
+      myDhPriv: await dh.extractPrivateKeyBytes(),
+      myDhPub: (await dh.extractPublicKey()).bytes,
+    );
+    _ratchetStates[peer] = state;
+    await _saveRatchetState(peer, state);
+    return state;
+  }
+
+  Future<void> _saveRatchetState(String peer, _RatchetState state) async {
+    _ratchetStates[peer] = state;
+    try {
+      await _secureStorage.write(
+        key: '$_ratchetStorePrefix$peer',
+        value: state.toJson(),
+      );
+    } catch (e) {
+      debugPrint('Tabut E2EE: ratchet state save failed for $peer: $e');
+    }
+  }
+
+  /// Root-chain KDF (Signal's construction): HKDF-64 with the old
+  /// root key as salt and the DH output as input — the first 32
+  /// bytes are the new root key, the last 32 the new chain key.
+  Future<(List<int>, List<int>)> _kdfRoot(
+    List<int> oldRoot,
+    SecretKey dhShared,
+  ) async {
+    final out = await _hkdf64.deriveKey(
+      secretKey: dhShared,
+      nonce: oldRoot,
+      info: utf8.encode(_ratchetPairInfo),
+    );
+    final bytes = await out.extractBytes();
+    return (bytes.sublist(0, 32), bytes.sublist(32, 64));
+  }
+
+  /// Chain step (Signal's construction): HMAC with 0x01 gives
+  /// the message key, HMAC with 0x02 the next chain key.
+  Future<(List<int>, List<int>)> _chainStep(List<int> chainKey) async {
+    final key = SecretKey(chainKey);
+    final msg = await _hmac.calculateMac(
+      const [0x01],
+      secretKey: key,
+    );
+    final next = await _hmac.calculateMac(
+      const [0x02],
+      secretKey: key,
+    );
+    return (msg.bytes, next.bytes);
+  }
+
+  /// One sending step: ratchet the DH key when the peer sent a
+  /// new DH public key (or on the very first message, when the
+  /// peer's STATIC public key is the DH partner), then derive
+  /// this message's key from the sending chain. Returns the
+  /// message key + the counter the wire must carry.
+  Future<(SecretKey, int)> _ratchetSendStep(
+    _RatchetState state,
+    SimplePublicKey peerStaticPub,
+  ) async {
+    if (state.needsRatchet || state.sendChain == null) {
+      final partner = state.peerDhPub != null
+          ? SimplePublicKey(state.peerDhPub!, type: KeyPairType.x25519)
+          : peerStaticPub;
+      final fresh = await _x25519.newKeyPair();
+      final freshPriv = await fresh.extractPrivateKeyBytes();
+      final shared = await _x25519.sharedSecretKey(
+        keyPair: SimpleKeyPairData(
+          freshPriv,
+          publicKey: await fresh.extractPublicKey(),
+          type: KeyPairType.x25519,
+        ),
+        remotePublicKey: partner,
+      );
+      final pair = await _kdfRoot(state.rootKey, shared);
+      state.rootKey = pair.$1;
+      state.sendChain = pair.$2;
+      state.sendCounter = 0;
+      state.needsRatchet = false;
+      state.myDhPriv = freshPriv;
+      state.myDhPub = (await fresh.extractPublicKey()).bytes;
+    }
+    final step = await _chainStep(state.sendChain!);
+    state.sendChain = step.$2;
+    final counter = state.sendCounter;
+    state.sendCounter++;
+    return (SecretKey(step.$1), counter);
+  }
+
+  /// One receiving step: parse the v2 wire, ratchet when the
+  /// sender's DH key is new (previous chain kept for late
+  /// messages), find this message's key (skipped keys cover
+  /// out-of-order delivery), decrypt, persist the state.
+  Future<String> _ratchetDecrypt(String peer, String wire) async {
+    final parts = wire.substring(wirePrefixV2.length).split('.');
+    if (parts.length != 5) {
+      throw const FormatException('e2ee2: bad envelope');
+    }
+    final senderDhPub = base64Url.decode(parts[0]);
+    final counter = int.tryParse(parts[1]);
+    if (counter == null || counter < 0) {
+      throw const FormatException('e2ee2: bad counter');
+    }
+    if (!await ensureOwnKey()) {
+      throw const FormatException('e2ee2: no own key');
+    }
+    final peerKey = await peerPublicKey(peer);
+    if (peerKey == null) {
+      throw const FormatException('e2ee2: no sender key');
+    }
+    final staticKey = await _sharedKey(peer, peerKey);
+    if (staticKey == null) {
+      throw const FormatException('e2ee2: no shared key');
+    }
+    return _withPeerLock(peer, () async {
+      final state = await _ratchetState(peer, staticKey);
+      // Which receiving chain? Current DH key, previous DH key
+      // (late message from the old step), or a brand-new one.
+      var chain = state.recvChain;
+      var chainCounter = state.recvCounter;
+      var skipped = state.skipped;
+      var isPrev = false;
+      if (state.peerDhPub != null &&
+          _bytesEqual(senderDhPub, state.peerDhPub!)) {
+        // Current chain — nothing to ratchet.
+      } else if (state.prevRecvDhPub != null &&
+          _bytesEqual(senderDhPub, state.prevRecvDhPub!)) {
+        chain = state.prevRecvChain;
+        chainCounter = state.prevRecvCounter;
+        skipped = state.prevSkipped;
+        isPrev = true;
+      } else {
+        // New DH key from the sender — ratchet. The DH partner
+        // is my last-sent ephemeral key when I have sent before,
+        // else my STATIC private key (the sender used my static
+        // public key for their very first message).
+        if (state.recvChain != null) {
+          state.prevRecvChain = state.recvChain;
+          state.prevRecvCounter = state.recvCounter;
+          state.prevRecvDhPub = state.peerDhPub;
+          state.prevSkipped = state.skipped;
+        }
+        final partnerPriv = state.sendChain == null
+            ? _ownKeyPair!
+            : SimpleKeyPairData(
+                state.myDhPriv,
+                publicKey: SimplePublicKey(
+                  state.myDhPub,
+                  type: KeyPairType.x25519,
+                ),
+                type: KeyPairType.x25519,
+              );
+        final shared = await _x25519.sharedSecretKey(
+          keyPair: partnerPriv,
+          remotePublicKey: SimplePublicKey(
+            senderDhPub,
+            type: KeyPairType.x25519,
+          ),
+        );
+        final pair = await _kdfRoot(state.rootKey, shared);
+        state.rootKey = pair.$1;
+        state.recvChain = pair.$2;
+        state.recvCounter = 0;
+        state.skipped = {};
+        state.peerDhPub = senderDhPub;
+        state.needsRatchet = true;
+        chain = state.recvChain;
+        chainCounter = 0;
+        skipped = state.skipped;
+      }
+      if (chain == null) {
+        throw const FormatException('e2ee2: no receiving chain');
+      }
+      // Find this message's key: a skipped key (already seen
+      // out of order), the current counter, or derive-and-store
+      // skipped keys up to it.
+      List<int> msgKey;
+      if (counter < chainCounter) {
+        final saved = skipped.remove(counter);
+        if (saved == null) {
+          throw const FormatException('e2ee2: key already used or too old');
+        }
+        msgKey = saved;
+      } else {
+        var working = chain;
+        var workingCounter = chainCounter;
+        while (workingCounter < counter) {
+          if (skipped.length >= _maxSkippedKeys) {
+            throw const FormatException('e2ee2: too many skipped messages');
+          }
+          final step = await _chainStep(working);
+          skipped[workingCounter] = step.$1;
+          working = step.$2;
+          workingCounter++;
+        }
+        final step = await _chainStep(working);
+        msgKey = step.$1;
+        if (isPrev) {
+          state.prevRecvChain = step.$2;
+          state.prevRecvCounter = counter + 1;
+        } else {
+          state.recvChain = step.$2;
+          state.recvCounter = counter + 1;
+        }
+      }
+      final box = SecretBox(
+        base64Url.decode(parts[3]),
+        nonce: base64Url.decode(parts[2]),
+        mac: Mac(base64Url.decode(parts[4])),
+      );
+      final clear = await _aesGcm.decrypt(
+        box,
+        secretKey: SecretKey(msgKey),
+      );
+      await _saveRatchetState(peer, state);
+      return utf8.decode(clear);
+    });
+  }
+
+  static bool _bytesEqual(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
 
   /// Decrypt a wire string from [senderUsername]. Returns the
   /// plaintext, or null when the string is not an E2EE envelope.
@@ -627,4 +987,103 @@ class _PeerKey {
   const _PeerKey(this.key, this.fetchedAtMs);
   final String key;
   final int fetchedAtMs;
+}
+
+/// One peer's Double Ratchet state (v2.2.0). All byte fields are
+/// 32-byte keys; the JSON form stores them base64. The DH private
+/// key is the ephemeral seed — deleting it (on the next ratchet
+/// step) is what makes old message keys unrecoverable.
+class _RatchetState {
+  _RatchetState({
+    required this.rootKey,
+    required this.myDhPriv,
+    required this.myDhPub,
+    this.sendChain,
+    this.recvChain,
+    this.sendCounter = 0,
+    this.recvCounter = 0,
+    this.peerDhPub,
+    this.needsRatchet = false,
+    Map<int, List<int>>? skipped,
+    this.prevRecvChain,
+    this.prevRecvCounter = 0,
+    this.prevRecvDhPub,
+    Map<int, List<int>>? prevSkipped,
+  })  : skipped = skipped ?? {},
+        prevSkipped = prevSkipped ?? {};
+
+  List<int> rootKey;
+  List<int>? sendChain;
+  List<int>? recvChain;
+  int sendCounter;
+  int recvCounter;
+  List<int> myDhPriv;
+  List<int> myDhPub;
+  List<int>? peerDhPub;
+  bool needsRatchet;
+  Map<int, List<int>> skipped;
+  List<int>? prevRecvChain;
+  int prevRecvCounter;
+  List<int>? prevRecvDhPub;
+  Map<int, List<int>> prevSkipped;
+
+  String get myDhPubB64 => base64Url.encode(myDhPub);
+
+  String toJson() => jsonEncode({
+        'root': base64Encode(rootKey),
+        'sendChain': sendChain == null ? null : base64Encode(sendChain!),
+        'recvChain': recvChain == null ? null : base64Encode(recvChain!),
+        'sendCounter': sendCounter,
+        'recvCounter': recvCounter,
+        'myDhPriv': base64Encode(myDhPriv),
+        'myDhPub': base64Encode(myDhPub),
+        'peerDhPub': peerDhPub == null ? null : base64Encode(peerDhPub!),
+        'needsRatchet': needsRatchet,
+        'skipped': {
+          for (final e in skipped.entries) '${e.key}': base64Encode(e.value),
+        },
+        'prevRecvChain':
+            prevRecvChain == null ? null : base64Encode(prevRecvChain!),
+        'prevRecvCounter': prevRecvCounter,
+        'prevRecvDhPub':
+            prevRecvDhPub == null ? null : base64Encode(prevRecvDhPub!),
+        'prevSkipped': {
+          for (final e in prevSkipped.entries)
+            '${e.key}': base64Encode(e.value),
+        },
+      });
+
+  factory _RatchetState.fromJson(String raw) {
+    final j = jsonDecode(raw) as Map<String, dynamic>;
+    Map<int, List<int>> readSkipped(dynamic v) {
+      final out = <int, List<int>>{};
+      if (v is Map) {
+        for (final e in v.entries) {
+          final k = int.tryParse(e.key.toString());
+          if (k != null && e.value is String) {
+            out[k] = base64Decode(e.value as String);
+          }
+        }
+      }
+      return out;
+    }
+
+    List<int>? readB64(dynamic v) => v is String ? base64Decode(v) : null;
+    return _RatchetState(
+      rootKey: base64Decode(j['root'] as String),
+      myDhPriv: base64Decode(j['myDhPriv'] as String),
+      myDhPub: base64Decode(j['myDhPub'] as String),
+      sendChain: readB64(j['sendChain']),
+      recvChain: readB64(j['recvChain']),
+      sendCounter: (j['sendCounter'] as num?)?.toInt() ?? 0,
+      recvCounter: (j['recvCounter'] as num?)?.toInt() ?? 0,
+      peerDhPub: readB64(j['peerDhPub']),
+      needsRatchet: j['needsRatchet'] as bool? ?? false,
+      skipped: readSkipped(j['skipped']),
+      prevRecvChain: readB64(j['prevRecvChain']),
+      prevRecvCounter: (j['prevRecvCounter'] as num?)?.toInt() ?? 0,
+      prevRecvDhPub: readB64(j['prevRecvDhPub']),
+      prevSkipped: readSkipped(j['prevSkipped']),
+    );
+  }
 }
