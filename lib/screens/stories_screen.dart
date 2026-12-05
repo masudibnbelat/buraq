@@ -1484,12 +1484,22 @@ class _ServerPhotoCardThumbState extends State<_ServerPhotoCardThumb> {
     super.initState();
     final token = AuthService.instance.token;
     if (token != null) {
+      // v2.0.8: thumb first (server 1.1.3, ~20-40 KB) — the grid
+      // used to download the whole photo per card. No thumb yet
+      // (old server / old story) falls back to the full bytes.
       StoryService()
-          .storyMediaBytes(token, widget.story)
+          .storyThumbBytes(token, widget.story)
           .then((b) {
             if (mounted) setState(() => _bytes = b);
           })
-          .catchError((_) {});
+          .catchError((_) {
+            StoryService()
+                .storyMediaBytes(token, widget.story)
+                .then((b) {
+                  if (mounted) setState(() => _bytes = b);
+                })
+                .catchError((_) {});
+          });
     }
   }
 
@@ -2575,12 +2585,21 @@ class _ServerPhotoThumbState extends State<_ServerPhotoThumb> {
     super.initState();
     final token = AuthService.instance.token;
     if (token != null) {
+      // v2.0.8: thumb first (server 1.1.3) — same fallback as the
+      // grid card: no thumb yet means the full bytes.
       StoryService()
-          .storyMediaBytes(token, widget.story)
+          .storyThumbBytes(token, widget.story)
           .then((b) {
             if (mounted) setState(() => _bytes = b);
           })
-          .catchError((_) {});
+          .catchError((_) {
+            StoryService()
+                .storyMediaBytes(token, widget.story)
+                .then((b) {
+                  if (mounted) setState(() => _bytes = b);
+                })
+                .catchError((_) {});
+          });
     }
   }
 

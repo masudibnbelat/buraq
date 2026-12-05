@@ -395,6 +395,57 @@ class StoryService {
     return bytes;
   }
 
+  /// Thumbnail bytes for a photo story (v2.0.8, server 1.1.3):
+  /// GET /stories/:id/thumb — the 360px JPEG the server makes at
+  /// post time (~20-40 KB). The grid used to download the WHOLE
+  /// photo per card, so on the user's ~3 KB/s mobile data every
+  /// thumb spun forever. Memory-only cache (last 32) — a thumb is
+  /// cheap to re-fetch. Throws ApiException on any failure
+  /// (404 = no thumb yet) — callers fall back to the full media.
+  static final LinkedHashMap<String, Uint8List> _thumbMem =
+      LinkedHashMap<String, Uint8List>();
+  static const _thumbMemMax = 32;
+
+  Future<Uint8List> storyThumbBytes(String token, ServerStory story) async {
+    final mem = _thumbMem[story.id];
+    if (mem != null && mem.isNotEmpty) return mem;
+    if (mem != null) _thumbMem.remove(story.id);
+    final uri = Uri.parse('${ApiConfig.baseUrl}/stories/${story.id}/thumb');
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', uri);
+      req.headers['Authorization'] = 'Bearer $token';
+      final res = await client.send(req).timeout(const Duration(seconds: 60));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw ApiException(
+          'No story thumbnail (${res.statusCode}).',
+          kind: ApiErrorKind.serverError,
+        );
+      }
+      final bytes = <int>[];
+      await for (final chunk in res.stream.timeout(
+        const Duration(seconds: 60),
+      )) {
+        bytes.addAll(chunk);
+      }
+      if (bytes.isEmpty) {
+        throw ApiException(
+          'Story thumbnail is empty on the server.',
+          kind: ApiErrorKind.serverError,
+        );
+      }
+      final out = Uint8List.fromList(bytes);
+      _thumbMem.remove(story.id);
+      _thumbMem[story.id] = out;
+      while (_thumbMem.length > _thumbMemMax) {
+        _thumbMem.remove(_thumbMem.keys.first);
+      }
+      return out;
+    } finally {
+      client.close();
+    }
+  }
+
   /// Cached video file for a story (temp `story_media/<id>.mp4`).
   /// The file is the cache: it is NOT deleted when the viewer
   /// closes, so reopening the story plays at once, no download.
@@ -424,6 +475,7 @@ class StoryService {
   /// story is deleted; a no-op when nothing is cached.
   static Future<void> clearCachedMedia(String storyId) async {
     _photoMem.remove(storyId);
+    _thumbMem.remove(storyId);
     try {
       final dir = await getTemporaryDirectory();
       for (final ext in ['.bin', '.mp4']) {
