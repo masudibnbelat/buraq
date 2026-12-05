@@ -53,6 +53,19 @@ class FriendRequestStore {
   static const _incomingKey = 'fr_incoming_v1';
   static const _ownerKey = 'fr_owner_v1';
 
+  /// Second copy of the accepted list, written on every save
+  /// (v2.0.5): if the primary key is ever lost (owner-switch bug,
+  /// a bad clear, a prefs glitch on update), load() falls back to
+  /// this copy, and then to the SQLite contacts mirror below.
+  static const _acceptedBackupKey = 'fr_accepted_backup_v1';
+
+  /// Usernames are case-insensitive on the server (login lowercases
+  /// them), so every comparison / stored name here is lowercased.
+  /// A re-login typed as "Asif" must never look like a different
+  /// account from "asif" — that case difference is what used to
+  /// wipe the whole friend list via ensureOwner (v2.0.5).
+  static String _norm(String u) => u.trim().toLowerCase();
+
   final Set<String> accepted = <String>{};
   final Set<String> outgoingPending = <String>{};
   final Map<String, IncomingRequest> incoming = <String, IncomingRequest>{};
@@ -71,8 +84,13 @@ class FriendRequestStore {
   Future<void> ensureOwner(String username) async {
     final prefs = await SharedPreferences.getInstance();
     final stored = prefs.getString(_ownerKey);
-    if (stored == username) {
-      _owner = username;
+    // Same account, only the capitalisation differs (v2.0.5):
+    // keep everything. A different account is a genuinely
+    // different lowercased name — only then wipe.
+    if (stored != null &&
+        stored.isNotEmpty &&
+        _norm(stored) == _norm(username)) {
+      _owner = stored;
       return;
     }
     if (stored != null && stored.isNotEmpty) {
@@ -80,6 +98,7 @@ class FriendRequestStore {
       outgoingPending.clear();
       incoming.clear();
       await prefs.remove(_acceptedKey);
+      await prefs.remove(_acceptedBackupKey);
       await prefs.remove(_outgoingKey);
       await prefs.remove(_incomingKey);
     }
@@ -131,20 +150,69 @@ class FriendRequestStore {
   }
 
   Future<void> _loadInner() async {
-    _loaded = true;
-    final prefs = await SharedPreferences.getInstance();
-    _owner = prefs.getString(_ownerKey) ?? _owner;
-    accepted.addAll(prefs.getStringList(_acceptedKey) ?? <String>[]);
-    outgoingPending.addAll(prefs.getStringList(_outgoingKey) ?? <String>[]);
-    final raw = prefs.getString(_incomingKey);
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final list = jsonDecode(raw) as List;
-        for (final e in list) {
-          final r = IncomingRequest.fromJson(e as Map<String, dynamic>);
-          if (r.username.isNotEmpty) incoming[r.username] = r;
-        }
-      } catch (_) {}
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _owner = prefs.getString(_ownerKey) ?? _owner;
+      // Primary list, else the backup copy (v2.0.5) — a lost
+      // primary key must not look like "no friends".
+      var savedAccepted = prefs.getStringList(_acceptedKey) ?? <String>[];
+      if (savedAccepted.isEmpty) {
+        savedAccepted = prefs.getStringList(_acceptedBackupKey) ?? <String>[];
+      }
+      accepted.addAll(savedAccepted.map(_norm).where((u) => u.isNotEmpty));
+      outgoingPending.addAll(
+        (prefs.getStringList(_outgoingKey) ?? <String>[])
+            .map(_norm)
+            .where((u) => u.isNotEmpty),
+      );
+      final raw = prefs.getString(_incomingKey);
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final list = jsonDecode(raw) as List;
+          for (final e in list) {
+            final r = IncomingRequest.fromJson(e as Map<String, dynamic>);
+            if (r.username.isNotEmpty) {
+              incoming[_norm(r.username)] = IncomingRequest(
+                username: _norm(r.username),
+                text: r.text,
+                time: r.time,
+              );
+            }
+          }
+        } catch (_) {}
+      }
+      // Rebuild from SQLite (v2.0.5): every accepted friend is
+      // mirrored there as a kind='chat' contact by markAccepted
+      // (and a removed / declined contact is un-mirrored, so a
+      // 'chat' row still means "friend"). If prefs lost the list
+      // on an update, the inbox mirror restores it — friends stay
+      // friends until the user unfriends them, across any number
+      // of app updates. Merging (not replacing) is safe: the
+      // prefs list and the mirror can only disagree when one of
+      // them was lost.
+      if (_owner.isNotEmpty) {
+        try {
+          final contacts = await LocalDb.instance.getContacts(_owner);
+          var restored = 0;
+          for (final c in contacts) {
+            if (c.kind == 'chat' &&
+                c.chatId.startsWith('live-') &&
+                c.username.isNotEmpty) {
+              final u = _norm(c.username);
+              if (accepted.add(u)) restored++;
+            }
+          }
+          if (restored > 0) await _save();
+        } catch (_) {}
+      }
+      // Only now is the store actually loaded (v2.0.5): the old
+      // code set _loaded=true BEFORE the first await, so a
+      // concurrent load() could return with empty sets. A failed
+      // load leaves _loaded false, so the next load() retries
+      // instead of serving the empty sets forever.
+      _loaded = true;
+    } finally {
+      _loadFuture = null;
     }
     // One-time migration (v1.1.26): the old prefs lists are the
     // only record of contacts on phones that never had the
@@ -173,6 +241,7 @@ class FriendRequestStore {
   Future<void> _save() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(_acceptedKey, accepted.toList());
+    await prefs.setStringList(_acceptedBackupKey, accepted.toList());
     await prefs.setStringList(_outgoingKey, outgoingPending.toList());
     await prefs.setString(
       _incomingKey,
@@ -180,15 +249,18 @@ class FriendRequestStore {
     );
   }
 
-  bool isAccepted(String username) => accepted.contains(username);
-  bool isOutgoingPending(String username) => outgoingPending.contains(username);
+  bool isAccepted(String username) => accepted.contains(_norm(username));
+  bool isOutgoingPending(String username) =>
+      outgoingPending.contains(_norm(username));
   // Map has no .contains() — it is .containsKey().
-  bool hasIncoming(String username) => incoming.containsKey(username);
+  bool hasIncoming(String username) => incoming.containsKey(_norm(username));
 
   /// True when normal chat is allowed with this user.
-  bool canChat(String username) => isAccepted(username);
+  bool canChat(String username) => isAccepted(_norm(username));
 
   Future<void> markOutgoing(String username) async {
+    username = _norm(username);
+    if (username.isEmpty) return;
     if (!isAccepted(username)) {
       outgoingPending.add(username);
       await _save();
@@ -197,6 +269,8 @@ class FriendRequestStore {
   }
 
   Future<void> markAccepted(String username) async {
+    username = _norm(username);
+    if (username.isEmpty) return;
     outgoingPending.remove(username);
     incoming.remove(username);
     accepted.add(username);
@@ -212,6 +286,7 @@ class FriendRequestStore {
   /// cleared — otherwise opening the decliner's profile still
   /// showed the full pre-decline history.
   Future<void> decline(String username) async {
+    username = _norm(username);
     incoming.remove(username);
     await _save();
     _unmirror(username);
@@ -224,11 +299,12 @@ class FriendRequestStore {
   /// peer declined my request, so I am no longer waiting — but
   /// the contact itself is NOT forgotten (accepted untouched).
   Future<void> clearOutgoing(String username) async {
-    if (!outgoingPending.remove(username)) return;
+    if (!outgoingPending.remove(_norm(username))) return;
     await _save();
   }
 
   Future<void> addIncoming(String username, String text, DateTime time) async {
+    username = _norm(username);
     if (isAccepted(username) || username.isEmpty) return;
     incoming[username] = IncomingRequest(
       username: username,
@@ -243,6 +319,7 @@ class FriendRequestStore {
   /// outgoing / incoming). A later message from them arrives as a
   /// fresh friend request, not a chat.
   Future<void> removeContact(String username) async {
+    username = _norm(username);
     accepted.remove(username);
     outgoingPending.remove(username);
     incoming.remove(username);
@@ -258,6 +335,7 @@ class FriendRequestStore {
     incoming.clear();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_acceptedKey);
+    await prefs.remove(_acceptedBackupKey);
     await prefs.remove(_outgoingKey);
     await prefs.remove(_incomingKey);
   }

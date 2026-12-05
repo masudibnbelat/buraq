@@ -284,7 +284,18 @@ class StoryService {
     final res = await http
         .get(Uri.parse(url), headers: {'Authorization': 'Bearer $token'})
         .timeout(ApiConfig.longTimeout);
-    if (res.statusCode >= 200 && res.statusCode < 300) return res.bodyBytes;
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      // v2.0.5: an empty 200 must never be cached — the old code
+      // stored 0-byte media, and every later open read that empty
+      // file back as if the story had loaded.
+      if (res.bodyBytes.isEmpty) {
+        throw ApiException(
+          'Story media is empty on the server.',
+          kind: ApiErrorKind.serverError,
+        );
+      }
+      return res.bodyBytes;
+    }
     throw ApiException(
       'Could not load story media (${res.statusCode}).',
       kind: ApiErrorKind.serverError,
@@ -296,16 +307,24 @@ class StoryService {
   /// Cached: memory + disk, so a story opened twice (or whose thumb
   /// already fetched it in the feed) loads at once, no download.
   Future<Uint8List> storyMediaBytes(String token, ServerStory story) async {
-    // Memory hit.
+    // Memory hit — only if it actually holds bytes (v2.0.5: an
+    // empty entry poisons every open, see _fetchBytes).
     final mem = _photoMem[story.id];
-    if (mem != null) return mem;
-    // Disk hit.
+    if (mem != null && mem.isNotEmpty) return mem;
+    if (mem != null) _photoMem.remove(story.id);
+    // Disk hit — same rule: a 0-byte file is a failed download
+    // left behind, not a story. Delete it and re-download, so
+    // Retry can actually help instead of re-reading the same
+    // empty file forever.
     final file = await _cacheFile(story, '.bin');
     if (await file.exists()) {
       try {
         final bytes = await file.readAsBytes();
-        _rememberPhoto(story.id, bytes);
-        return bytes;
+        if (bytes.isNotEmpty) {
+          _rememberPhoto(story.id, bytes);
+          return bytes;
+        }
+        await file.delete();
       } catch (_) {
         // Corrupt cache file — fall through to the network.
       }
@@ -325,7 +344,14 @@ class StoryService {
   /// closes, so reopening the story plays at once, no download.
   Future<File> storyMediaFile(String token, ServerStory story) async {
     final file = await _cacheFile(story, '.mp4');
-    if (await file.exists()) return file;
+    if (await file.exists()) {
+      // v2.0.5: a 0-byte .mp4 is a failed download, not a video —
+      // VideoPlayer would spin on it forever. Delete + re-download.
+      try {
+        if (await file.length() > 0) return file;
+        await file.delete();
+      } catch (_) {}
+    }
     final bytes = await _download(token, story);
     try {
       await file.parent.create(recursive: true);

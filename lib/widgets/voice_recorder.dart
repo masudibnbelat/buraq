@@ -617,17 +617,23 @@ class _VoiceBubbleState extends State<VoiceBubble> {
         // profile picture — the play button comes first, then the
         // waveform, which expands (Expanded below) into the freed
         // space.
-        IconButton(
-          icon: Icon(
-            _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-            color: fg,
-            size: 28,
+        // v2.0.5: shifted 8px left (into the bubble's padding)
+        // — the play button sat too far in from the bubble edge,
+        // leaving dead space before it.
+        Transform.translate(
+          offset: const Offset(-8, 0),
+          child: IconButton(
+            icon: Icon(
+              _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+              color: fg,
+              size: 28,
+            ),
+            onPressed: _toggle,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
           ),
-          onPressed: _toggle,
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
         ),
-        const SizedBox(width: 4),
+        const SizedBox(width: 2),
         Expanded(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -708,6 +714,11 @@ class _BubbleWaveform extends StatelessWidget {
             : 160.0;
         final count = (width / 5).floor().clamp(8, 48);
         final played = (progress * count).floor();
+        // v2.0.5: bar width is derived from the real width, so the
+        // bars fill the row exactly — no empty strip at the right.
+        // (3px bar + 2px gap) * count used to stop ~20px short on
+        // a full-width bubble.
+        final barWidth = ((width - (count - 1) * 2) / count).clamp(2.0, 4.0);
         return SizedBox(
           width: width,
           height: maxH,
@@ -727,7 +738,7 @@ class _BubbleWaveform extends StatelessWidget {
                   final h = 4.0 + level * (maxH - 4.0);
                   return Container(
                     margin: EdgeInsets.only(right: i < count - 1 ? 2 : 0),
-                    width: 3,
+                    width: barWidth,
                     height: h,
                     decoration: BoxDecoration(
                       color: i < played ? playedColor : unplayedColor,

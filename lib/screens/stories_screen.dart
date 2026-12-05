@@ -10,6 +10,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 
+import '../config/api_config.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/chat_service.dart';
@@ -34,6 +35,59 @@ enum StoryKind { photo, video, text }
 // local entries stored as 'public' before the change read back
 // as Friends (see StoryEntry.fromJson).
 enum StoryVisibility { friends, specific }
+
+/// Default audience per story kind (v2.0.5, user request):
+/// Text / Photo / Video each remember their own Friends-or-
+/// Specific-contacts setting, saved in SharedPreferences, so
+/// posting a story never asks "Who can see it?" again — Add to
+/// story uses the saved default for that kind straight away.
+/// The settings gear on the Story page edits these three.
+/// Nothing here is per-post: changing a default only affects
+/// stories posted after the change, never old ones.
+class StoryDefaults {
+  StoryDefaults._();
+
+  static String _visKey(StoryKind k) => 'story_default_visibility_${k.name}';
+  static String _specKey(StoryKind k) => 'story_default_specific_${k.name}';
+
+  static Future<({StoryVisibility visibility, List<String> visibleTo})> load(
+    StoryKind kind,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final vis = prefs.getString(_visKey(kind));
+    final visibility = vis == 'specific'
+        ? StoryVisibility.specific
+        : StoryVisibility.friends;
+    final specific = prefs.getStringList(_specKey(kind)) ?? <String>[];
+    // A saved Specific with nobody in it is not a usable
+    // default — treat it as Friends, so posting never silently
+    // goes to nobody.
+    if (visibility == StoryVisibility.specific && specific.isEmpty) {
+      return (visibility: StoryVisibility.friends, visibleTo: <String>[]);
+    }
+    return (visibility: visibility, visibleTo: specific);
+  }
+
+  static Future<void> save(
+    StoryKind kind,
+    StoryVisibility visibility,
+    List<String> visibleTo,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_visKey(kind), visibility.name);
+    await prefs.setStringList(
+      _specKey(kind),
+      visibility == StoryVisibility.specific ? visibleTo : <String>[],
+    );
+  }
+
+  /// Short audience line for the settings sheet, e.g. "Friends"
+  /// or "Specific contacts (3)".
+  static String label(StoryVisibility v, List<String> visibleTo) =>
+      v == StoryVisibility.specific
+      ? 'Specific contacts (${visibleTo.length})'
+      : 'Friends';
+}
 
 /// Stories: server-backed first, local-only fallback.
 ///
@@ -274,17 +328,34 @@ class StoryComposer {
       ),
     );
     if (choice == null || !context.mounted) return;
-    final visibility = await _pickVisibility(context);
-    if (visibility == null || !context.mounted) return;
-    List<String> visibleTo = [];
-    if (visibility == StoryVisibility.specific) {
-      final picked = await _pickSpecificContacts(context);
-      if (picked == null || !context.mounted) return;
-      if (picked.isEmpty) {
-        showInfoSnack(context, 'No contacts chosen — story not added.');
-        return;
+    // v2.0.5: the saved default for this kind is the audience —
+    // no "Who can see it?" sheet on every post any more. Only
+    // when there is no usable default (Specific saved with nobody
+    // in it — load() already normalises that to Friends, so this
+    // is just the belt-and-braces path) ask the old way.
+    final kind = switch (choice) {
+      _AddChoice.text => StoryKind.text,
+      _AddChoice.photo => StoryKind.photo,
+      _AddChoice.video => StoryKind.video,
+    };
+    final def = await StoryDefaults.load(kind);
+    if (!context.mounted) return;
+    var visibility = def.visibility;
+    var visibleTo = def.visibleTo;
+    if (visibility == StoryVisibility.specific && visibleTo.isEmpty) {
+      final pickedVisibility = await _pickVisibility(context);
+      if (pickedVisibility == null || !context.mounted) return;
+      visibility = pickedVisibility;
+      visibleTo = [];
+      if (visibility == StoryVisibility.specific) {
+        final picked = await _pickSpecificContacts(context);
+        if (picked == null || !context.mounted) return;
+        if (picked.isEmpty) {
+          showInfoSnack(context, 'No contacts chosen — story not added.');
+          return;
+        }
+        visibleTo = picked;
       }
-      visibleTo = picked;
     }
     switch (choice) {
       case _AddChoice.text:
@@ -385,7 +456,10 @@ class StoryComposer {
     );
   }
 
-  static Future<StoryVisibility?> _pickVisibility(BuildContext context) {
+  static Future<StoryVisibility?> _pickVisibility(
+    BuildContext context, {
+    StoryVisibility initial = StoryVisibility.friends,
+  }) {
     // (v1.6.17) Bottom sheet in the New chat sheet's language —
     // was a centred SimpleDialog with bare text rows (the plain
     // grey box in the user's screenshot). Same return contract
@@ -397,7 +471,7 @@ class StoryComposer {
     // is pre-selected (the default) — the user can still switch
     // to Specific before the sheet closes, so `choose` guards
     // the delayed pop with `popping`, not with `selected`.
-    StoryVisibility selected = StoryVisibility.friends;
+    StoryVisibility selected = initial;
     bool popping = false;
     return showModalBottomSheet<StoryVisibility>(
       context: context,
@@ -578,10 +652,11 @@ class StoryComposer {
 
   /// Pick specific contacts by username (checked live, like groups).
   static Future<List<String>?> _pickSpecificContacts(
-    BuildContext context,
-  ) async {
+    BuildContext context, {
+    List<String> initial = const [],
+  }) async {
     final ctrl = TextEditingController();
-    final chosen = <String>[];
+    final chosen = List<String>.of(initial);
     // (v1.6.17) Bottom sheet in the New chat sheet's language —
     // was a centred AlertDialog. Same return contract (the chosen
     // usernames, null = Cancel) and same live existence check;
@@ -711,6 +786,127 @@ class StoryComposer {
     );
     ctrl.dispose();
     return result;
+  }
+
+  /// Story settings (v2.0.5): the gear on the Story page.
+  /// One row per kind — Text / Photo / Video — each showing its
+  /// saved audience. Tap a row to change that kind's default:
+  /// Friends, or Specific contacts (pick the people once, here).
+  /// Add to story then posts with that default and never asks
+  /// again. The sheet stays open after an edit, showing the new
+  /// audience, so all three kinds can be set in one visit.
+  static Future<void> showSettingsSheet(BuildContext context) async {
+    final defaults =
+        <StoryKind, ({StoryVisibility visibility, List<String> visibleTo})>{};
+    for (final k in StoryKind.values) {
+      defaults[k] = await StoryDefaults.load(k);
+    }
+    if (!context.mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final scheme = Theme.of(ctx).colorScheme;
+          Widget row(StoryKind kind, IconData icon, String title) {
+            final d = defaults[kind]!;
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: _addSheetTile(
+                ctx,
+                icon: icon,
+                title: title,
+                subtitle:
+                    'Who can see it: ${StoryDefaults.label(d.visibility, d.visibleTo)}',
+                onTap: () async {
+                  final changed = await _editDefault(ctx, kind, d);
+                  if (!changed || !ctx.mounted) return;
+                  final fresh = await StoryDefaults.load(kind);
+                  setSheetState(() => defaults[kind] = fresh);
+                },
+              ),
+            );
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: scheme.outlineVariant,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Text(
+                    'Story settings',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Set who can see each kind of story once — Add to story will use this and stop asking every time.',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  row(StoryKind.text, Icons.text_fields_rounded, 'Text story'),
+                  row(StoryKind.photo, Icons.photo_rounded, 'Photo story'),
+                  row(StoryKind.video, Icons.videocam_rounded, 'Video story'),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// Edit one kind's default audience. Returns true when it was
+  /// saved. Specific with nobody chosen is not saved (the old
+  /// default stays) — a story must never silently go to nobody.
+  static Future<bool> _editDefault(
+    BuildContext context,
+    StoryKind kind,
+    ({StoryVisibility visibility, List<String> visibleTo}) current,
+  ) async {
+    final visibility = await _pickVisibility(
+      context,
+      initial: current.visibility,
+    );
+    if (visibility == null || !context.mounted) return false;
+    var visibleTo = <String>[];
+    if (visibility == StoryVisibility.specific) {
+      final picked = await _pickSpecificContacts(
+        context,
+        initial: current.visibility == StoryVisibility.specific
+            ? current.visibleTo
+            : const [],
+      );
+      if (picked == null || !context.mounted) return false;
+      if (picked.isEmpty) {
+        showInfoSnack(context, 'No contacts chosen — not saved.');
+        return false;
+      }
+      visibleTo = picked;
+    }
+    await StoryDefaults.save(kind, visibility, visibleTo);
+    return true;
   }
 
   static Future<void> _addTextStory(
@@ -1450,6 +1646,17 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Story'),
+          // v2.0.5: settings gear at the right of the title —
+          // per-kind default audience (Text / Photo / Video:
+          // Friends or Specific contacts), set once here instead
+          // of choosing it on every Add to story.
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.settings_rounded),
+              tooltip: 'Story settings',
+              onPressed: () => StoryComposer.showSettingsSheet(context),
+            ),
+          ],
           bottom: const TabBar(
             tabs: [
               Tab(text: 'Story'),
@@ -2492,6 +2699,12 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   /// connection vs. anything else.
   String _errorFor(Object e, ServerStory story) {
     if (story.isExpired) return 'This story has expired.';
+    // v2.0.5: a load that never returns (slow data, a hung video
+    // init) is now timed out instead of spinning forever — say
+    // so, and offer Retry.
+    if (e is TimeoutException) {
+      return 'Taking too long — check your connection and tap Retry.';
+    }
     final msg = e is ApiException ? e.message : e.toString();
     if (msg.contains('(404)') || msg.contains('is gone')) {
       return "This story's media is no longer available on the server.";
@@ -2523,21 +2736,40 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
           if (story.kind == 'photo') {
             // Cached (memory/disk) — instant when the feed thumb
             // already fetched this story, or it was opened before.
-            final b = await StoryService().storyMediaBytes(token, story);
+            // v2.0.5: hard 60 s cap — on the user's slow data the
+            // download used to hang past the spinner with no
+            // error at all, so the viewer sat on "Loading…"
+            // forever. A timeout now becomes an error + Retry.
+            final b = await StoryService()
+                .storyMediaBytes(token, story)
+                .timeout(ApiConfig.longTimeout);
             if (!mounted) return;
             setState(() => _bytes = b);
           } else {
             // Cached video file — no download when already seen.
-            final file = await StoryService().storyMediaFile(token, story);
+            final file = await StoryService()
+                .storyMediaFile(token, story)
+                .timeout(ApiConfig.longTimeout);
             if (!mounted) return;
             final c = VideoPlayerController.file(file);
             _videoCtrl = c;
-            await c.initialize();
+            // v2.0.5: initialise() on a bad file can hang with
+            // no timeout of its own — cap it too, or a video
+            // story spins forever even after loading finished.
+            await c.initialize().timeout(ApiConfig.longTimeout);
             if (!mounted) return;
             setState(() => _videoReady = true);
-            await c.play();
+            // Play failing must never put the spinner back: the
+            // video is loaded, the user can tap to play.
+            try {
+              await c.play().timeout(const Duration(seconds: 10));
+            } catch (_) {}
           }
         } catch (e) {
+          // v2.0.5: drop this story's cached media on failure,
+          // so Retry re-downloads instead of re-reading the same
+          // bad / empty cache file and failing the same way.
+          await StoryService.clearCachedMedia(story.id);
           // Was `catch (_) {}` — the failure was swallowed, so a
           // photo showed the bare error text and a video spun
           // forever. Keep the story entry; say why, offer Retry.
@@ -2597,9 +2829,14 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
           ),
           const SizedBox(height: 16),
           // v1.7.0: shared pill — neutral (was tonal).
+          // v2.0.5: Retry clears the cached media first — without
+          // this it would just re-read the same bad cache file.
           BuraqPillButton(
             label: 'Retry',
-            onPressed: _openCurrent,
+            onPressed: () async {
+              await StoryService.clearCachedMedia(_story.id);
+              _openCurrent();
+            },
             variant: BuraqPillVariant.neutral,
           ),
         ],

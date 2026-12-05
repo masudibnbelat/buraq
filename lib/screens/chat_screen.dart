@@ -5780,25 +5780,41 @@ class _ChatScreenState extends State<ChatScreen>
                             if (m.kind == MessageKind.voice)
                               hasLocalFile ||
                                       m.filePath == null && m.mediaId == null
-                                  ? VoiceBubble(
-                                      durationSec: m.durationSec,
-                                      isMine: m.isMine,
-                                      filePath: m.filePath,
-                                      viewOnce: m.viewOnce,
-                                      viewOnceOpened: m.viewOnceOpened,
-                                      waveform: m.waveform,
-                                      sizeBytes: m.fileSizeBytes,
-                                      // Received view-once voices: one full
-                                      // play uses them up (file deleted).
-                                      onViewOnceOpened: !m.isMine && m.viewOnce
-                                          ? () => _markViewOnceOpened(m)
-                                          : null,
-                                      // Probed length (v1.4.41): a received
-                                      // voice that arrived without a
-                                      // duration gets its real length from
-                                      // the file — persist it on the message.
-                                      onDurationProbed: (secs) =>
-                                          _onVoiceDurationProbed(m, secs),
+                                  // v2.0.5: a voice bubble is ALWAYS the
+                                  // full bubble width (bubbleMaxWidth
+                                  // minus the bubble's 12px padding
+                                  // each side), however short the voice
+                                  // is. The old IntrinsicWidth parent
+                                  // sized the bubble to the waveform's
+                                  // intrinsic width (~160px), so short
+                                  // voices came out narrow with empty
+                                  // space at the right, and the wave
+                                  // never filled the row.
+                                  ? SizedBox(
+                                      width:
+                                          Responsive.bubbleMaxWidth(context) -
+                                          24,
+                                      child: VoiceBubble(
+                                        durationSec: m.durationSec,
+                                        isMine: m.isMine,
+                                        filePath: m.filePath,
+                                        viewOnce: m.viewOnce,
+                                        viewOnceOpened: m.viewOnceOpened,
+                                        waveform: m.waveform,
+                                        sizeBytes: m.fileSizeBytes,
+                                        // Received view-once voices: one full
+                                        // play uses them up (file deleted).
+                                        onViewOnceOpened:
+                                            !m.isMine && m.viewOnce
+                                            ? () => _markViewOnceOpened(m)
+                                            : null,
+                                        // Probed length (v1.4.41): a received
+                                        // voice that arrived without a
+                                        // duration gets its real length from
+                                        // the file — persist it on the message.
+                                        onDurationProbed: (secs) =>
+                                            _onVoiceDurationProbed(m, secs),
+                                      ),
                                     )
                                   : _downloadButton(m, fg),
                             if (m.kind == MessageKind.document)
