@@ -1,4 +1,5 @@
 // Location: lib/screens/group_info_screen.dart
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -16,10 +17,12 @@ import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/builtin_avatar.dart';
 import '../services/chat_pins.dart';
+import '../services/e2ee_service.dart';
 import '../services/friend_requests.dart';
 import '../services/group_meta.dart';
 import '../services/local_db.dart';
 import '../services/media_convert.dart';
+import '../services/photo_key_service.dart';
 import '../widgets/chat_sheets.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
@@ -196,6 +199,13 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             ? ApiClient().groupPhotoUrl(_groupId, version)
             : null;
       });
+      // Photo E2EE (v2.3.0): make sure the group photo key is
+      // held — if not, members are asked for it.
+      if (hasPhoto) {
+        unawaited(
+          PhotoKeyService.instance.ensureGroupPhotoKey(_groupId, members),
+        );
+      }
     } catch (_) {
       // Offline: the ChatItem values stay as the fallback.
     }
@@ -301,6 +311,16 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       try {
         await ApiClient().addGroupMember(token, _groupId, u);
         added++;
+        // Photo E2EE (v2.3.0): a new member cannot see the group
+        // photo until they hold its key — push it to them now (if
+        // I have it). Otherwise they request it when the group
+        // loads, which also works.
+        final key = await E2eeService.instance.groupPhotoKeyFor(_groupId);
+        if (key != null) {
+          unawaited(
+            PhotoKeyService.instance.pushGroupPhotoKeyTo(_groupId, u, key),
+          );
+        }
       } on ApiException catch (e) {
         failed = e.message;
       } catch (_) {
@@ -586,37 +606,73 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       return;
     }
     try {
-      // WebP first (server 1.0.4). An old server 400s WebP — retry
-      // once as JPEG instead of showing a failure (same pattern as
-      // the profile photo).
+      // Photo E2EE (v2.3.0): every group photo gets a FRESH key —
+      // whoever changes the photo generates it, encrypts the bytes,
+      // and pushes the key 1-1 to every current member after the
+      // upload succeeds (an ex-member keeps the old key, which
+      // only opens the old photo). A pre-1.1.6 server rejects the
+      // opaque bytes — the plaintext upload below runs instead.
+      String? freshKey;
+      var uploadedEncrypted = false;
       try {
-        await ApiClient().uploadGroupPhoto(
-          token,
-          _groupId,
+        freshKey = E2eeService.newPhotoKey();
+        final encrypted = await E2eeService.encryptPhotoBytes(
           converted.bytes,
-          converted.contentType,
+          freshKey,
         );
-      } on ApiException catch (e) {
-        if (!e.isAvatarFormatRejected) rethrow;
-        final jpeg = await MediaConvert.convertAvatarForUpload(
-          bytes,
-          webp: false,
-        );
-        if (jpeg == null) {
-          if (mounted) {
-            showInfoSnack(
-              context,
-              'Could not read that photo. Try another one.',
-            );
-          }
-          return;
-        }
         await ApiClient().uploadGroupPhoto(
           token,
           _groupId,
-          jpeg.bytes,
-          jpeg.contentType,
+          encrypted,
+          'application/octet-stream',
         );
+        uploadedEncrypted = true;
+      } on ApiException catch (e) {
+        if (!e.isEncryptedPhotoRejected) rethrow;
+        freshKey = null;
+      }
+      if (uploadedEncrypted && freshKey != null) {
+        await E2eeService.instance.storeGroupPhotoKey(_groupId, freshKey);
+        unawaited(
+          PhotoKeyService.instance.pushGroupPhotoKey(
+            _groupId,
+            _members,
+            freshKey,
+          ),
+        );
+      } else {
+        // WebP first (server 1.0.4). An old server 400s WebP —
+        // retry once as JPEG instead of showing a failure (same
+        // pattern as the profile photo).
+        try {
+          await ApiClient().uploadGroupPhoto(
+            token,
+            _groupId,
+            converted.bytes,
+            converted.contentType,
+          );
+        } on ApiException catch (e) {
+          if (!e.isAvatarFormatRejected) rethrow;
+          final jpeg = await MediaConvert.convertAvatarForUpload(
+            bytes,
+            webp: false,
+          );
+          if (jpeg == null) {
+            if (mounted) {
+              showInfoSnack(
+                context,
+                'Could not read that photo. Try another one.',
+              );
+            }
+            return;
+          }
+          await ApiClient().uploadGroupPhoto(
+            token,
+            _groupId,
+            jpeg.bytes,
+            jpeg.contentType,
+          );
+        }
       }
       await _refreshFromServer();
       if (mounted) showInfoSnack(context, 'Group photo updated.');

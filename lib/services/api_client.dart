@@ -51,6 +51,18 @@ class ApiException implements Exception {
         message.contains('avatar must be image/jpeg or image/png');
   }
 
+  /// True when the server rejected an ENCRYPTED photo upload for
+  /// its format (v2.3.0): a pre-1.1.6 server 400s the opaque
+  /// `application/octet-stream` bytes ("avatar/photo must be
+  /// image/jpeg, image/png or image/webp"). The caller uses this
+  /// to fall back to a PLAINTEXT upload, so the photo still goes
+  /// up (just not encrypted) instead of failing outright.
+  bool get isEncryptedPhotoRejected {
+    return kind == ApiErrorKind.serverError &&
+        (message.contains('avatar must be image/jpeg, image/png') ||
+            message.contains('photo must be image/jpeg, image/png'));
+  }
+
   @override
   String toString() => message;
 }
@@ -66,6 +78,42 @@ class RegisterResult {
   final String username;
   final String token;
   final int expiresAt;
+}
+
+/// One X3DH prekey bundle fetched from the server (v2.4.0). The
+/// one-time prekey was already CONSUMED by the fetch — the server
+/// will never hand it to anyone else. [oneTimePrekey] is null
+/// when the peer ran out (X3DH then uses DH1..DH3 only).
+class PrekeyBundle {
+  final int signedPrekeyId;
+  final String signedPrekey;
+  final int? oneTimePrekeyId;
+  final String? oneTimePrekey;
+  final int onetimeRemaining;
+  const PrekeyBundle({
+    required this.signedPrekeyId,
+    required this.signedPrekey,
+    this.oneTimePrekeyId,
+    this.oneTimePrekey,
+    required this.onetimeRemaining,
+  });
+
+  factory PrekeyBundle.fromJson(Map<String, dynamic> j) {
+    final spk = j['signed_prekey'] as Map<String, dynamic>?;
+    final opk = j['one_time_prekey'] as Map<String, dynamic>?;
+    final spkKey = spk?['public_key'] as String?;
+    if (spkKey == null || spkKey.isEmpty) {
+      throw const FormatException('prekey bundle: no signed prekey');
+    }
+    final opkKey = opk?['public_key'] as String?;
+    return PrekeyBundle(
+      signedPrekeyId: (spk?['id'] as num?)?.toInt() ?? 0,
+      signedPrekey: spkKey,
+      oneTimePrekeyId: (opk?['id'] as num?)?.toInt(),
+      oneTimePrekey: (opkKey == null || opkKey.isEmpty) ? null : opkKey,
+      onetimeRemaining: (j['onetime_remaining'] as num?)?.toInt() ?? 0,
+    );
+  }
 }
 
 class LoginResult {
@@ -629,6 +677,64 @@ class ApiClient {
       );
       final key = data['public_key'] as String?;
       return (key == null || key.isEmpty) ? null : key;
+    } on ApiException catch (e) {
+      if (e.kind == ApiErrorKind.notFound) return null;
+      rethrow;
+    }
+  }
+
+  /// X3DH one-time prekeys (v2.4.0, server 1.1.7): the server is
+  /// only a directory — it stores public keys, never private
+  /// ones. A signed prekey in the body REPLACES the user's whole
+  /// prekey set (new identity session); a batch without one only
+  /// adds keys. Returns the remaining one-time key count.
+  Future<int> uploadPrekeys(
+    String token, {
+    Map<String, dynamic>? signedPrekey,
+    required List<Map<String, dynamic>> oneTimePrekeys,
+  }) async {
+    final data = await _post(
+      '/prekeys',
+      {
+        ?'signed_prekey': signedPrekey,
+        'one_time_prekeys': oneTimePrekeys,
+      },
+      token: token,
+    );
+    return (data['onetime_count'] as num?)?.toInt() ?? 0;
+  }
+
+  /// My own signed prekey + how many one-time prekeys I have
+  /// left (for the top-up check). Null on any failure.
+  Future<({int? signedPrekeyId, int onetimeCount})?> myPrekeys(
+    String token,
+  ) async {
+    try {
+      final data = await _get('/prekeys/me', token: token);
+      final spk = data['signed_prekey'] as Map<String, dynamic>?;
+      return (
+        signedPrekeyId: (spk?['id'] as num?)?.toInt(),
+        onetimeCount: (data['onetime_count'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Fetch a user's X3DH prekey bundle — and CONSUME one one-time
+  /// prekey on the server. Null when the user has no prekeys (old
+  /// app / old server): the caller then falls back to the static
+  /// root (v2 behaviour). 404 is not an error here.
+  Future<PrekeyBundle?> fetchPrekeyBundle(
+    String token,
+    String username,
+  ) async {
+    try {
+      final data = await _get(
+        '/prekeys/${Uri.encodeComponent(username.toLowerCase())}',
+        token: token,
+      );
+      return PrekeyBundle.fromJson(data);
     } on ApiException catch (e) {
       if (e.kind == ApiErrorKind.notFound) return null;
       rethrow;

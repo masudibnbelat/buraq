@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -8,6 +9,8 @@ import 'package:http/http.dart' as http;
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/builtin_avatar.dart';
+import '../services/e2ee_service.dart';
+import '../services/photo_image.dart';
 import '../theme/app_theme.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
@@ -96,7 +99,18 @@ class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
         if (res.statusCode != 200) {
           throw 'Could not download photo (${res.statusCode}).';
         }
-        await Gal.putImageBytes(res.bodyBytes, name: 'tabut-avatar');
+        var bytes = res.bodyBytes;
+        // Photo E2EE (v2.3.0): never save ciphertext to the
+        // gallery — decrypt first; without the key, saving fails
+        // honestly instead of storing an unreadable file.
+        if (E2eeService.isEncryptedPhoto(bytes)) {
+          final key = await PhotoNetworkImage.keyForUrl(widget.imageUrl!);
+          if (key == null) throw 'Photo key not available yet.';
+          bytes = Uint8List.fromList(
+            await E2eeService.decryptPhotoBytes(bytes, key),
+          );
+        }
+        await Gal.putImageBytes(bytes, name: 'tabut-avatar');
       } else {
         final png = await renderBuiltinAvatarPng(
           builtinAvatarAssetFor(widget.avatarKey ?? widget.displayName),
@@ -213,8 +227,10 @@ class _AvatarViewerScreenState extends State<AvatarViewerScreen> {
     }
     final url = widget.imageUrl;
     if (url != null) {
-      return Image.network(
-        url,
+      // Photo E2EE (v2.3.0): the provider decrypts an encrypted
+      // photo before decoding it; plaintext photos load as before.
+      return Image(
+        image: PhotoNetworkImage(url),
         fit: BoxFit.contain,
         errorBuilder: (_, _, _) => const Text(
           'Photo is gone.',

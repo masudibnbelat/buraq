@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../models/models.dart';
 import '../services/builtin_avatar.dart';
+import '../services/photo_image.dart';
+import '../services/photo_key_service.dart';
 import '../theme/app_theme.dart';
 import 'responsive.dart';
 
@@ -58,6 +60,29 @@ class UserAvatar extends StatefulWidget {
 class _UserAvatarState extends State<UserAvatar> {
   bool _imageFailed = false;
   bool _fileFailed = false;
+  VoidCallback? _keysListener;
+
+  @override
+  void initState() {
+    super.initState();
+    // Photo E2EE (v2.3.0): a photo key just arrived — a network
+    // load that failed for lack of it deserves a fresh attempt.
+    // No evict: a failed load is never cached, and a loaded one
+    // is reused from the cache, so this never re-downloads.
+    _keysListener = () {
+      if (!mounted) return;
+      if (_imageFailed) setState(() => _imageFailed = false);
+    };
+    PhotoKeyService.instance.keysVersion.addListener(_keysListener!);
+  }
+
+  @override
+  void dispose() {
+    if (_keysListener != null) {
+      PhotoKeyService.instance.keysVersion.removeListener(_keysListener!);
+    }
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(UserAvatar old) {
@@ -70,7 +95,7 @@ class _UserAvatarState extends State<UserAvatar> {
       _imageFailed = false;
       if (old.imageUrl != null) {
         try {
-          NetworkImage(old.imageUrl!).evict();
+          PhotoNetworkImage(old.imageUrl!).evict();
         } catch (_) {}
       }
     }
@@ -103,9 +128,12 @@ class _UserAvatarState extends State<UserAvatar> {
         ? CircleAvatar(
             radius: widget.radius,
             backgroundColor: widget.color,
+            // Photo E2EE (v2.3.0): the provider decrypts an
+            // encrypted photo URL before decoding it; plaintext
+            // URLs load exactly as before.
             backgroundImage: showFile
                 ? FileImage(widget.imageFile!)
-                : NetworkImage(widget.imageUrl!),
+                : PhotoNetworkImage(widget.imageUrl!),
             onBackgroundImageError: (_, __) {
               if (mounted) {
                 setState(() {
@@ -405,6 +433,27 @@ class GroupAvatar extends StatefulWidget {
 
 class _GroupAvatarState extends State<GroupAvatar> {
   bool _imageFailed = false;
+  VoidCallback? _keysListener;
+
+  @override
+  void initState() {
+    super.initState();
+    // Photo E2EE (v2.3.0): a group photo key just arrived — a
+    // load that failed for lack of it deserves a fresh attempt.
+    _keysListener = () {
+      if (!mounted) return;
+      if (_imageFailed) setState(() => _imageFailed = false);
+    };
+    PhotoKeyService.instance.keysVersion.addListener(_keysListener!);
+  }
+
+  @override
+  void dispose() {
+    if (_keysListener != null) {
+      PhotoKeyService.instance.keysVersion.removeListener(_keysListener!);
+    }
+    super.dispose();
+  }
 
   @override
   void didUpdateWidget(GroupAvatar old) {
@@ -418,7 +467,7 @@ class _GroupAvatarState extends State<GroupAvatar> {
       _imageFailed = false;
       if (old.imageUrl != null) {
         try {
-          NetworkImage(old.imageUrl!).evict();
+          PhotoNetworkImage(old.imageUrl!).evict();
         } catch (_) {}
       }
     }
@@ -442,8 +491,11 @@ class _GroupAvatarState extends State<GroupAvatar> {
       );
     }
     return ClipOval(
-      child: Image.network(
-        widget.imageUrl!,
+      child: Image(
+        // Photo E2EE (v2.3.0): the provider decrypts an encrypted
+        // group photo before decoding it; plaintext photos load
+        // exactly as before.
+        image: PhotoNetworkImage(widget.imageUrl!),
         width: widget.radius * 2,
         height: widget.radius * 2,
         fit: BoxFit.cover,

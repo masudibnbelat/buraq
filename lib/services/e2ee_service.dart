@@ -16,6 +16,9 @@ import 'auth_service.dart';
 /// section comments below for how each one works and its limits.
 /// Ratchet (v2.2.0): every message gets a fresh key, and the keys
 /// rotate like Signal's Double Ratchet — see the ratchet section.
+/// X3DH prekeys (v2.4.0): the FIRST message is rooted in the
+/// receiver's prekey bundle, not just the static key — see the
+/// prekey section below.
 ///
 /// HOW IT WORKS
 /// * Every phone generates one X25519 identity keypair. The private
@@ -48,6 +51,14 @@ import 'auth_service.dart';
 ///   stolen AND that first message was recorded); from the first
 ///   DH exchange onward, old keys cannot be re-derived. Not
 ///   byte-compatible with Signal, not audited.
+/// * X3DH (v2.4.0): the first message IS rooted in the receiver's
+///   prekey bundle (signed prekey + one one-time prekey) — a
+///   stolen static key can no longer open a recorded first
+///   message, because the one-time prekey's private half is
+///   deleted after one use. No SPK signature in v1 (X25519 cannot
+///   sign; an Ed25519 signing identity is the future step), so
+///   the bundle is trusted via the same server trust as the
+///   /keys directory.
 /// * If the peer reinstalls (new keypair), messages encrypted to
 ///   the OLD key cannot be decrypted — the receiver shows
 ///   "couldn't decrypt" and the sender re-sends. The peer key is
@@ -62,11 +73,16 @@ class E2eeService {
   /// Wire prefix for an encrypted text field:
   /// `e2ee1.<base64url nonce>.<base64url ciphertext>.<base64url mac>`
   static const String wirePrefix = 'e2ee1.';
-  /// An E2EE envelope — v1 (`e2ee1.`, static key) or v2 (`e2ee2.`,
-  /// ratcheted key). v1 is only still read, never written.
+  /// An E2EE envelope — v1 (`e2ee1.`, static key), v2 (`e2ee2.`,
+  /// ratcheted key) or v3 (`e2ee3.`, ratcheted + X3DH first
+  /// message). v1 is only still read, never written.
   static bool isEncrypted(String text) =>
-      text.startsWith(wirePrefix) || text.startsWith(wirePrefixV2);
-  static bool isRatcheted(String text) => text.startsWith(wirePrefixV2);
+      text.startsWith(wirePrefix) ||
+      text.startsWith(wirePrefixV2) ||
+      text.startsWith(wirePrefixV3);
+  static bool isRatcheted(String text) =>
+      text.startsWith(wirePrefixV2) || text.startsWith(wirePrefixV3);
+  static bool isX3dh(String text) => text.startsWith(wirePrefixV3);
 
   static const _privKeyStorageKey = 'e2ee_privkey_v1';
   static const _uploadedFlagKey = 'e2ee_pubkey_uploaded_v1';
@@ -90,6 +106,18 @@ class E2eeService {
   static final _hkdf64 = Hkdf(hmac: Hmac.sha256(), outputLength: 64);
   static final _hmac = Hmac.sha256();
 
+  // X3DH prekeys (v2.4.0) — Signal's first-message handshake.
+  // Wire v3: `e2ee3.<spkId>.<opkId>.<dhPub>.<counter>.<nonce>.
+  // <ct>.<mac>` — the first message of a session carries the
+  // prekey ids the receiver needs to re-derive the session root.
+  static const String wirePrefixV3 = 'e2ee3.';
+  static const _x3dhInfo = 'tabut-x3dh-v1';
+  static const _prekeyStoreKey = 'e2ee_prekeys_v1';
+  static const _prekeyCheckPrefsKey = 'e2ee_prekey_check_at_v1';
+  static const _prekeyTopupPrefsKey = 'e2ee_prekey_topup_at_v1';
+  static const _prekeyTargetCount = 50;
+  static const _prekeyLowWatermark = 10;
+
   final _secureStorage = const FlutterSecureStorage();
 
   SimpleKeyPair? _ownKeyPair;
@@ -103,6 +131,76 @@ class E2eeService {
   final Map<String, Future<String?>> _peerFetches = {};
   final Map<String, SecretKey> _sharedAesKeys = {};
 
+  /// My X3DH prekeys (v2.4.0): one long-lived signed prekey +
+  /// one-time prekeys, stored as 32-byte SEEDS in secure storage
+  /// (the public key is derived from the seed on demand). The
+  /// private halves never leave this phone.
+  int? _spkId;
+  List<int>? _spkSeed;
+  final Map<int, List<int>> _opkSeeds = {};
+  int _nextOpkId = 1;
+  bool _prekeysLoaded = false;
+  Future<void>? _prekeyEnsureInFlight;
+
+  Future<void> _loadPrekeys() async {
+    if (_prekeysLoaded) return;
+    _prekeysLoaded = true;
+    try {
+      final raw = await _secureStorage.read(key: _prekeyStoreKey);
+      if (raw == null || raw.isEmpty) return;
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      _spkId = (j['spkId'] as num?)?.toInt();
+      final spkSeed = j['spkSeed'] as String?;
+      if (spkSeed != null && spkSeed.isNotEmpty) {
+        _spkSeed = base64Decode(spkSeed);
+      }
+      _nextOpkId = (j['nextOpkId'] as num?)?.toInt() ?? 1;
+      final opks = j['opks'] as Map<String, dynamic>?;
+      if (opks != null) {
+        for (final e in opks.entries) {
+          final id = int.tryParse(e.key);
+          if (id != null && e.value is String) {
+            _opkSeeds[id] = base64Decode(e.value as String);
+          }
+        }
+      }
+    } catch (_) {
+      // Corrupt store: drop it — ensurePrekeys() regenerates.
+      _spkId = null;
+      _spkSeed = null;
+      _opkSeeds.clear();
+      _nextOpkId = 1;
+    }
+  }
+
+  Future<void> _savePrekeys() async {
+    try {
+      await _secureStorage.write(
+        key: _prekeyStoreKey,
+        value: jsonEncode({
+          'spkId': _spkId,
+          'spkSeed':
+              _spkSeed == null ? null : base64Encode(_spkSeed!),
+          'nextOpkId': _nextOpkId,
+          'opks': {
+            for (final e in _opkSeeds.entries)
+              '${e.key}': base64Encode(e.value),
+          },
+        }),
+      );
+    } catch (e) {
+      debugPrint('Tabut E2EE: prekey store save failed: $e');
+    }
+  }
+
+  List<int> _randomSeed() =>
+      List<int>.generate(32, (_) => _secureRandom.nextInt(256));
+
+  Future<SimplePublicKey> _pubFromSeed(List<int> seed) async {
+    final pair = await _x25519.newKeyPairFromSeed(seed);
+    return pair.extractPublicKey();
+  }
+
   /// Load or generate my identity keypair; upload the public key
   /// when it has not been uploaded yet. Never throws — returns
   /// false when there is no usable keypair. Safe to call often:
@@ -111,6 +209,10 @@ class E2eeService {
   Future<bool> ensureOwnKey() async {
     if (_ownKeyReady && _ownKeyPair != null) {
       if (!_pubkeyUploaded) await _uploadOwnKey();
+      // Prekeys ride along (fire-and-forget): a first message TO
+      // me needs my bundle on the server, but the sender falls
+      // back to the static root when it is not there yet.
+      unawaited(ensurePrekeys());
       return true;
     }
     try {
@@ -146,6 +248,10 @@ class E2eeService {
           ? false
           : (prefs.getBool(_uploadedFlagKey) ?? false);
       if (!_pubkeyUploaded) await _uploadOwnKey();
+      // Prekeys ride along (fire-and-forget): a first message TO
+      // me needs my bundle on the server, but the sender falls
+      // back to the static root when it is not there yet.
+      unawaited(ensurePrekeys());
       return true;
     } catch (e) {
       debugPrint('Tabut E2EE: own key failed: $e');
@@ -165,6 +271,288 @@ class E2eeService {
     } catch (e) {
       debugPrint('Tabut E2EE: public key upload failed: $e');
     }
+  }
+
+  // ---------------------------------------------------------------
+  // X3DH prekeys (v2.4.0) — the first message, Signal-style.
+  //
+  // The ratchet's root key used to come from the static shared
+  // secret alone — a stolen static key + a recorded first message
+  // opened that message. X3DH mixes four DH outputs into the
+  // session secret SK:
+  //   DH1 = DH(my identity, peer's signed prekey)
+  //   DH2 = DH(my ephemeral, peer's identity)
+  //   DH3 = DH(my ephemeral, peer's signed prekey)
+  //   DH4 = DH(my ephemeral, peer's one-time prekey) — when one
+  //         is left; without it the bundle still works (DH1..3).
+  //   SK  = HKDF(DH1||DH2||DH3||DH4, info 'tabut-x3dh-v1')
+  //   root = HKDF(SK, info 'tabut-ratchet-root-v2') — the SAME
+  //   root derivation as v2, only the input secret changed.
+  // The receiver re-derives SK from ITS private halves + the
+  // sender's ephemeral public key (the wire's DH field) + the
+  // prekey ids (the wire's v3 fields), then DELETES the one-time
+  // prekey — so even a later static-key theft cannot re-derive
+  // the first message's key: DH2 needed the ephemeral (deleted
+  // on the sender's ratchet step) and DH4 needed the one-time
+  // key (deleted on receipt).
+  //
+  // Honest limits: no SPK signature in v1 — X25519 cannot sign,
+  // and Tabut has no Ed25519 signing identity yet, so the bundle
+  // is trusted via the same server trust as the /keys directory.
+  // The signed prekey is long-lived (id 1, never rotated in v1);
+  // its theft alone does not open a first message (DH2/DH4 still
+  // need deleted keys). A peer with no prekeys (old app / old
+  // server) falls back to the v2 static root — the message still
+  // sends, just without the prekey protection.
+  // ---------------------------------------------------------------
+
+  /// Make sure my prekeys exist on the server: generate the signed
+  /// prekey + a batch of one-time prekeys on first setup, and top
+  /// the pool back up to [_prekeyTargetCount] whenever it runs low.
+  /// Never throws. Concurrent callers share one run; the network
+  /// check is at most once an hour unless [force] (after an OPK
+  /// was consumed). Safe to call often.
+  Future<void> ensurePrekeys({bool force = false}) async {
+    if (_prekeyEnsureInFlight != null) {
+      await _prekeyEnsureInFlight;
+      return;
+    }
+    final fut = _ensurePrekeysInner(force: force);
+    _prekeyEnsureInFlight = fut;
+    try {
+      await fut;
+    } finally {
+      if (_prekeyEnsureInFlight == fut) _prekeyEnsureInFlight = null;
+    }
+  }
+
+  Future<void> _ensurePrekeysInner({required bool force}) async {
+    if (!await ensureOwnKey()) return;
+    final token = AuthService.instance.token;
+    if (token == null || token.isEmpty) return;
+    await _loadPrekeys();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final lastCheck = prefs.getInt(_prekeyCheckPrefsKey) ?? 0;
+      final hasSpk = _spkId != null && _spkSeed != null;
+      if (!force &&
+          hasSpk &&
+          now - lastCheck < const Duration(hours: 1).inMilliseconds) {
+        return;
+      }
+      await prefs.setInt(_prekeyCheckPrefsKey, now);
+      if (!hasSpk) {
+        // First setup (or a wiped store): new signed prekey + a
+        // full batch. The signed prekey in the body makes the
+        // server REPLACE the old set — the old one-time keys are
+        // dead anyway (their private halves are gone).
+        _spkId = 1;
+        _spkSeed = _randomSeed();
+        _opkSeeds.clear();
+        _nextOpkId = 1;
+        final uploads = <Map<String, dynamic>>[];
+        for (var i = 0; i < _prekeyTargetCount; i++) {
+          final id = _nextOpkId++;
+          final seed = _randomSeed();
+          _opkSeeds[id] = seed;
+          final pub = await _pubFromSeed(seed);
+          uploads.add({
+            'id': id,
+            'public_key': base64Encode(pub.bytes),
+          });
+        }
+        await _savePrekeys();
+        final spkPub = await _pubFromSeed(_spkSeed!);
+        await ApiClient().uploadPrekeys(
+          token,
+          signedPrekey: {
+            'id': _spkId,
+            'public_key': base64Encode(spkPub.bytes),
+          },
+          oneTimePrekeys: uploads,
+        );
+        return;
+      }
+      // Top-up: ask the server how many I have left, and only
+      // fill back to the target when the pool ran low.
+      final mine = await ApiClient().myPrekeys(token);
+      if (mine == null) return;
+      if (mine.onetimeCount >= _prekeyLowWatermark) return;
+      final shortfall = _prekeyTargetCount - mine.onetimeCount;
+      if (shortfall <= 0) return;
+      final uploads = <Map<String, dynamic>>[];
+      for (var i = 0; i < shortfall; i++) {
+        final id = _nextOpkId++;
+        final seed = _randomSeed();
+        _opkSeeds[id] = seed;
+        final pub = await _pubFromSeed(seed);
+        uploads.add({'id': id, 'public_key': base64Encode(pub.bytes)});
+      }
+      await _savePrekeys();
+      await ApiClient().uploadPrekeys(token, oneTimePrekeys: uploads);
+    } catch (e) {
+      debugPrint('Tabut E2EE: prekey ensure failed: $e');
+    }
+  }
+
+  /// Delete one of MY one-time prekeys after it was used to open a
+  /// first message, then top the pool back up (fire-and-forget,
+  /// rate-limited to once per 10 minutes).
+  Future<void> _consumeOwnOneTimePrekey(int opkId) async {
+    await _loadPrekeys();
+    if (!_opkSeeds.containsKey(opkId)) return;
+    _opkSeeds.remove(opkId);
+    await _savePrekeys();
+    final prefs = await SharedPreferences.getInstance();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final lastTopup = prefs.getInt(_prekeyTopupPrefsKey) ?? 0;
+    if (now - lastTopup < const Duration(minutes: 10).inMilliseconds) {
+      return;
+    }
+    await prefs.setInt(_prekeyTopupPrefsKey, now);
+    unawaited(ensurePrekeys(force: true));
+  }
+
+  /// X3DH for a first message to [peer]: fetch the peer's prekey
+  /// bundle, mix the four DH outputs into SK, derive the session
+  /// root from it. Returns the root + the ephemeral keypair (which
+  /// BECOMES the ratchet's DH key for the first step) + the
+  /// signed prekey (the first step's DH partner) + the ids the
+  /// wire must carry. Null when the peer has no prekeys — the
+  /// caller then falls back to the v2 static root.
+  Future<
+      ({
+        List<int> root,
+        List<int> ekPriv,
+        List<int> ekPub,
+        List<int> spkPub,
+        int spkId,
+        int opkId,
+      })?> _tryX3dhInit(String peer, String peerKeyB64) async {
+    final token = AuthService.instance.token;
+    if (token == null || token.isEmpty) return null;
+    if (_ownKeyPair == null) return null;
+    PrekeyBundle? bundle;
+    try {
+      bundle = await ApiClient().fetchPrekeyBundle(token, peer);
+    } catch (e) {
+      debugPrint('Tabut E2EE: prekey bundle fetch failed for $peer: $e');
+      return null;
+    }
+    if (bundle == null) return null;
+    try {
+      final peerIdentity = SimplePublicKey(
+        base64Decode(peerKeyB64),
+        type: KeyPairType.x25519,
+      );
+      final spkPub = SimplePublicKey(
+        base64Decode(bundle.signedPrekey),
+        type: KeyPairType.x25519,
+      );
+      final ekPair = await _x25519.newKeyPair();
+      final ekPriv = await ekPair.extractPrivateKeyBytes();
+      final ekPub = (await ekPair.extractPublicKey()).bytes;
+      final dh = <List<int>>[];
+      // DH1 = DH(my identity, peer's signed prekey).
+      dh.add(await _ecdh(_ownKeyPair!, spkPub));
+      // DH2 = DH(my ephemeral, peer's identity).
+      dh.add(await _ecdh(ekPair, peerIdentity));
+      // DH3 = DH(my ephemeral, peer's signed prekey).
+      dh.add(await _ecdh(ekPair, spkPub));
+      // DH4 = DH(my ephemeral, peer's one-time prekey).
+      if (bundle.oneTimePrekey != null) {
+        dh.add(await _ecdh(
+          ekPair,
+          SimplePublicKey(
+            base64Decode(bundle.oneTimePrekey!),
+            type: KeyPairType.x25519,
+          ),
+        ));
+      }
+      final ikm = dh.expand((b) => b).toList();
+      final sk = await _hkdf.deriveKey(
+        secretKey: SecretKey(ikm),
+        info: utf8.encode(_x3dhInfo),
+      );
+      final root = await _hkdf
+          .deriveKey(secretKey: sk, info: utf8.encode(_ratchetRootInfo))
+          .then((k) => k.extractBytes());
+      return (
+        root: root,
+        ekPriv: ekPriv,
+        ekPub: ekPub,
+        spkPub: spkPub.bytes,
+        spkId: bundle.signedPrekeyId,
+        opkId: bundle.oneTimePrekeyId ?? 0,
+      );
+    } catch (e) {
+      debugPrint('Tabut E2EE: X3DH init failed for $peer: $e');
+      return null;
+    }
+  }
+
+  /// The receiver's half of X3DH: re-derive SK from MY private
+  /// halves (identity + signed prekey + one-time prekey) and the
+  /// sender's identity + ephemeral public keys. Returns (SK bytes,
+  /// the DH3 shared secret) — DH3 is also the first chain's DH
+  /// input, so it is returned to avoid recomputing it. Throws when
+  /// a needed private key is missing (e.g. the one-time key was
+  /// already used) — the caller then shows "couldn't decrypt".
+  Future<(List<int>, List<int>)> _x3dhReceiverSecret({
+    required String senderIdentityB64,
+    required List<int> senderDhPub,
+    required int spkId,
+    required int opkId,
+  }) async {
+    await _loadPrekeys();
+    if (_ownKeyPair == null) {
+      throw const FormatException('x3dh: no own key');
+    }
+    if (_spkId != spkId || _spkSeed == null) {
+      throw const FormatException('x3dh: unknown signed prekey');
+    }
+    final spkPair = await _x25519.newKeyPairFromSeed(_spkSeed!);
+    final senderIdentity = SimplePublicKey(
+      base64Decode(senderIdentityB64),
+      type: KeyPairType.x25519,
+    );
+    final senderDh = SimplePublicKey(senderDhPub, type: KeyPairType.x25519);
+    final dh = <List<int>>[];
+    // DH1 = DH(my signed prekey, sender's identity).
+    dh.add(await _ecdh(spkPair, senderIdentity));
+    // DH2 = DH(my identity, sender's ephemeral).
+    dh.add(await _ecdh(_ownKeyPair!, senderDh));
+    // DH3 = DH(my signed prekey, sender's ephemeral).
+    final dh3 = await _ecdh(spkPair, senderDh);
+    dh.add(dh3);
+    // DH4 = DH(my one-time prekey, sender's ephemeral).
+    if (opkId != 0) {
+      final seed = _opkSeeds[opkId];
+      if (seed == null) {
+        throw const FormatException('x3dh: one-time prekey already used');
+      }
+      final opkPair = await _x25519.newKeyPairFromSeed(seed);
+      dh.add(await _ecdh(opkPair, senderDh));
+    }
+    final ikm = dh.expand((b) => b).toList();
+    final sk = await _hkdf.deriveKey(
+      secretKey: SecretKey(ikm),
+      info: utf8.encode(_x3dhInfo),
+    );
+    return (await sk.extractBytes(), dh3);
+  }
+
+  /// One X25519 ECDH, returning the raw 32-byte shared secret.
+  Future<List<int>> _ecdh(
+    SimpleKeyPair keyPair,
+    SimplePublicKey remote,
+  ) async {
+    final shared = await _x25519.sharedSecretKey(
+      keyPair: keyPair,
+      remotePublicKey: remote,
+    );
+    return shared.extractBytes();
   }
 
   /// Synchronous readiness check for the send-time lock icon: my
@@ -335,7 +723,12 @@ class E2eeService {
     if (staticKey == null) return null;
     try {
       return await _withPeerLock(peer, () async {
-        final state = await _ratchetState(peer, staticKey);
+        final state = await _ratchetState(
+          peer,
+          staticKey,
+          peerKeyB64: peerKey,
+          forSend: true,
+        );
         final step = await _ratchetSendStep(
           state,
           SimplePublicKey(
@@ -348,6 +741,12 @@ class E2eeService {
           secretKey: step.$1,
         );
         await _saveRatchetState(peer, state);
+        // The session's first message rides v3 when it was rooted
+        // in X3DH — the wire carries the prekey ids the receiver
+        // needs to re-derive the root.
+        if (step.$3 != 0) {
+          return _packV3(box, state.myDhPubB64, step.$2, step.$3, step.$4);
+        }
         return _packV2(box, state.myDhPubB64, step.$2);
       });
     } catch (e) {
@@ -400,6 +799,23 @@ class E2eeService {
       '${base64Url.encode(box.cipherText)}.'
       '${base64Url.encode(box.mac.bytes)}';
 
+  /// v3 wire: `e2ee3.<spkId>.<opkId>.<myDhPub>.<counter>.<nonce>.<ct>.<mac>`
+  /// — the session's FIRST message, rooted in X3DH (v2.4.0). The
+  /// prekey ids ride along so the receiver can re-derive the
+  /// session root; `opkId` is 0 when the peer had no one-time
+  /// prekey left.
+  String _packV3(
+    SecretBox box,
+    String dhPubB64,
+    int counter,
+    int spkId,
+    int opkId,
+  ) =>
+      '$wirePrefixV3$spkId.$opkId.$dhPubB64.$counter.'
+      '${base64Url.encode(box.nonce)}.'
+      '${base64Url.encode(box.cipherText)}.'
+      '${base64Url.encode(box.mac.bytes)}';
+
   // ---------------------------------------------------------------
   // Ratchet (v2.2.0) — Signal-style Double Ratchet, simplified.
   //
@@ -416,13 +832,11 @@ class E2eeService {
   // previous receiving chain is kept for late messages from the
   // old DH step.
   //
-  // Honest limits (not Signal-identical): no X3DH prekeys — the
-  // FIRST message each way is rooted in the static shared secret
-  // (its key is recoverable if the static key is stolen AND the
-  // first message was recorded); from the first DH exchange
-  // onward the ratchet protects everything. No signed prekeys,
-  // no audit — this is our own protocol, same primitives as
-  // Signal, not byte-compatible with it.
+  // Honest limits (not Signal-identical): X3DH prekeys (v2.4.0)
+  // root the FIRST message in the receiver's prekey bundle, but
+  // there is no SPK signature (X25519 cannot sign) and no
+  // prekey-bundle authentication beyond the /keys directory's
+  // server trust. Not byte-compatible with Signal, not audited.
   // ---------------------------------------------------------------
 
   /// One peer's ratchet state. Persisted per peer in secure
@@ -454,8 +868,10 @@ class E2eeService {
 
   Future<_RatchetState> _ratchetState(
     String peer,
-    SecretKey staticKey,
-  ) async {
+    SecretKey staticKey, {
+    required String peerKeyB64,
+    bool forSend = false,
+  }) async {
     final cached = _ratchetStates[peer];
     if (cached != null) return cached;
     _RatchetState? loaded;
@@ -471,19 +887,49 @@ class E2eeService {
       _ratchetStates[peer] = loaded;
       return loaded;
     }
-    // Fresh state: root key from the static shared secret, a new
-    // ephemeral DH keypair. A corrupt stored state re-inits the
-    // same way — self-healing, because the new DH public key
-    // triggers a fresh chain on the peer.
-    final rootBytes = await _hkdf.deriveKey(
-      secretKey: staticKey,
-      info: utf8.encode(_ratchetRootInfo),
-    ).then((k) => k.extractBytes());
-    final dh = await _x25519.newKeyPair();
+    // Fresh state: X3DH first (v2.4.0) when SENDING — root the
+    // session in the peer's prekey bundle, so a stolen static key
+    // cannot open the first message. Without prekeys (old app /
+    // old server) the root comes from the static shared secret,
+    // as in v2.2.0. A RECEIVING fresh state never does X3DH here:
+    // its root comes from the incoming v3 message itself (see
+    // _ratchetDecrypt), and fetching the sender's bundle would
+    // wrongly consume one of the SENDER's one-time keys.
+    // A corrupt stored state re-inits the same way — self-healing,
+    // because the new DH public key triggers a fresh chain on the
+    // peer.
+    List<int> rootBytes;
+    List<int> dhPriv;
+    List<int> dhPub;
+    List<int>? x3dhSpkPub;
+    var x3dhSpkId = 0;
+    var x3dhOpkId = 0;
+    final x3dh = forSend ? await _tryX3dhInit(peer, peerKeyB64) : null;
+    if (x3dh != null) {
+      rootBytes = x3dh.root;
+      // The DH keypair IS the X3DH ephemeral — the receiver needs
+      // its public key in the wire to compute DH2..DH4.
+      dhPriv = x3dh.ekPriv;
+      dhPub = x3dh.ekPub;
+      x3dhSpkPub = x3dh.spkPub;
+      x3dhSpkId = x3dh.spkId;
+      x3dhOpkId = x3dh.opkId;
+    } else {
+      rootBytes = await _hkdf.deriveKey(
+        secretKey: staticKey,
+        info: utf8.encode(_ratchetRootInfo),
+      ).then((k) => k.extractBytes());
+      final dh = await _x25519.newKeyPair();
+      dhPriv = await dh.extractPrivateKeyBytes();
+      dhPub = (await dh.extractPublicKey()).bytes;
+    }
     final state = _RatchetState(
       rootKey: rootBytes,
-      myDhPriv: await dh.extractPrivateKeyBytes(),
-      myDhPub: (await dh.extractPublicKey()).bytes,
+      myDhPriv: dhPriv,
+      myDhPub: dhPub,
+      x3dhSpkPub: x3dhSpkPub,
+      x3dhSpkId: x3dhSpkId,
+      x3dhOpkId: x3dhOpkId,
     );
     _ratchetStates[peer] = state;
     await _saveRatchetState(peer, state);
@@ -537,67 +983,140 @@ class E2eeService {
   /// new DH public key (or on the very first message, when the
   /// peer's STATIC public key is the DH partner), then derive
   /// this message's key from the sending chain. Returns the
-  /// message key + the counter the wire must carry.
-  Future<(SecretKey, int)> _ratchetSendStep(
+  /// message key, the counter, and the X3DH prekey ids (0, 0
+  /// unless this message is the session's first one, rooted in
+  /// X3DH — the wire must then be v3 so the receiver can
+  /// re-derive the root).
+  Future<(SecretKey, int, int, int)> _ratchetSendStep(
     _RatchetState state,
     SimplePublicKey peerStaticPub,
   ) async {
+    var x3dhSpkId = 0;
+    var x3dhOpkId = 0;
     if (state.needsRatchet || state.sendChain == null) {
-      final partner = state.peerDhPub != null
-          ? SimplePublicKey(state.peerDhPub!, type: KeyPairType.x25519)
-          : peerStaticPub;
-      final fresh = await _x25519.newKeyPair();
-      final freshPriv = await fresh.extractPrivateKeyBytes();
-      final shared = await _x25519.sharedSecretKey(
-        keyPair: SimpleKeyPairData(
-          freshPriv,
-          publicKey: await fresh.extractPublicKey(),
-          type: KeyPairType.x25519,
-        ),
-        remotePublicKey: partner,
-      );
-      final pair = await _kdfRoot(state.rootKey, shared);
-      state.rootKey = pair.$1;
-      state.sendChain = pair.$2;
-      state.sendCounter = 0;
-      state.needsRatchet = false;
-      state.myDhPriv = freshPriv;
-      state.myDhPub = (await fresh.extractPublicKey()).bytes;
+      if (state.x3dhSpkPub != null) {
+        // X3DH first step (v2.4.0): the DH key is the X3DH
+        // ephemeral (already the state's DH key — the receiver
+        // needs ITS public key in the wire to compute DH2..DH4),
+        // and the partner is the peer's SIGNED prekey (the
+        // receiver's DH3 partner). After this step the session is
+        // an ordinary ratchet.
+        final shared = await _x25519.sharedSecretKey(
+          keyPair: SimpleKeyPairData(
+            state.myDhPriv,
+            publicKey: SimplePublicKey(
+              state.myDhPub,
+              type: KeyPairType.x25519,
+            ),
+            type: KeyPairType.x25519,
+          ),
+          remotePublicKey: SimplePublicKey(
+            state.x3dhSpkPub!,
+            type: KeyPairType.x25519,
+          ),
+        );
+        final pair = await _kdfRoot(state.rootKey, shared);
+        state.rootKey = pair.$1;
+        state.sendChain = pair.$2;
+        state.sendCounter = 0;
+        state.needsRatchet = false;
+        x3dhSpkId = state.x3dhSpkId;
+        x3dhOpkId = state.x3dhOpkId;
+        state.x3dhSpkPub = null;
+        state.x3dhSpkId = 0;
+        state.x3dhOpkId = 0;
+      } else {
+        final partner = state.peerDhPub != null
+            ? SimplePublicKey(state.peerDhPub!, type: KeyPairType.x25519)
+            : peerStaticPub;
+        final fresh = await _x25519.newKeyPair();
+        final freshPriv = await fresh.extractPrivateKeyBytes();
+        final shared = await _x25519.sharedSecretKey(
+          keyPair: SimpleKeyPairData(
+            freshPriv,
+            publicKey: await fresh.extractPublicKey(),
+            type: KeyPairType.x25519,
+          ),
+          remotePublicKey: partner,
+        );
+        final pair = await _kdfRoot(state.rootKey, shared);
+        state.rootKey = pair.$1;
+        state.sendChain = pair.$2;
+        state.sendCounter = 0;
+        state.needsRatchet = false;
+        state.myDhPriv = freshPriv;
+        state.myDhPub = (await fresh.extractPublicKey()).bytes;
+      }
     }
     final step = await _chainStep(state.sendChain!);
     state.sendChain = step.$2;
     final counter = state.sendCounter;
     state.sendCounter++;
-    return (SecretKey(step.$1), counter);
+    return (SecretKey(step.$1), counter, x3dhSpkId, x3dhOpkId);
   }
 
-  /// One receiving step: parse the v2 wire, ratchet when the
+  /// One receiving step: parse the v2/v3 wire, ratchet when the
   /// sender's DH key is new (previous chain kept for late
   /// messages), find this message's key (skipped keys cover
   /// out-of-order delivery), decrypt, persist the state.
   Future<String> _ratchetDecrypt(String peer, String wire) async {
-    final parts = wire.substring(wirePrefixV2.length).split('.');
-    if (parts.length != 5) {
-      throw const FormatException('e2ee2: bad envelope');
+    final isV3 = wire.startsWith(wirePrefixV3);
+    final prefix = isV3 ? wirePrefixV3 : wirePrefixV2;
+    final parts = wire.substring(prefix.length).split('.');
+    if (parts.length != (isV3 ? 7 : 5)) {
+      throw FormatException(
+        isV3 ? 'e2ee3: bad envelope' : 'e2ee2: bad envelope',
+      );
     }
-    final senderDhPub = base64Url.decode(parts[0]);
-    final counter = int.tryParse(parts[1]);
+    final spkId = isV3 ? int.tryParse(parts[0]) : null;
+    final opkId = isV3 ? int.tryParse(parts[1]) : null;
+    if (isV3 &&
+        (spkId == null || spkId <= 0 || opkId == null || opkId < 0)) {
+      throw const FormatException('e2ee3: bad prekey ids');
+    }
+    final senderDhPub = base64Url.decode(isV3 ? parts[2] : parts[0]);
+    final counter = int.tryParse(isV3 ? parts[3] : parts[1]);
     if (counter == null || counter < 0) {
-      throw const FormatException('e2ee2: bad counter');
+      throw FormatException(
+        isV3 ? 'e2ee3: bad counter' : 'e2ee2: bad counter',
+      );
     }
     if (!await ensureOwnKey()) {
-      throw const FormatException('e2ee2: no own key');
+      throw const FormatException('e2ee: no own key');
     }
     final peerKey = await peerPublicKey(peer);
     if (peerKey == null) {
-      throw const FormatException('e2ee2: no sender key');
+      throw const FormatException('e2ee: no sender key');
     }
     final staticKey = await _sharedKey(peer, peerKey);
     if (staticKey == null) {
-      throw const FormatException('e2ee2: no shared key');
+      throw const FormatException('e2ee: no shared key');
+    }
+    // X3DH first message (v2.4.0): re-derive the session root from
+    // MY private halves + the sender's keys, BEFORE the lock — the
+    // DH step inside the lock then uses this root (not the stored
+    // one). The one-time key is deleted only after a successful
+    // decrypt below, so a failed message does not burn it.
+    List<int>? x3dhRoot;
+    List<int>? x3dhDh3;
+    if (isV3) {
+      final (sk, dh3) = await _x3dhReceiverSecret(
+        senderIdentityB64: peerKey,
+        senderDhPub: senderDhPub,
+        spkId: spkId!,
+        opkId: opkId!,
+      );
+      x3dhRoot = await _hkdf
+          .deriveKey(secretKey: SecretKey(sk), info: utf8.encode(_ratchetRootInfo))
+          .then((k) => k.extractBytes());
+      x3dhDh3 = dh3;
     }
     return _withPeerLock(peer, () async {
-      final state = await _ratchetState(peer, staticKey);
+      final state = await _ratchetState(
+        peer,
+        staticKey,
+        peerKeyB64: peerKey,
+      );
       // Which receiving chain? Current DH key, previous DH key
       // (late message from the old step), or a brand-new one.
       var chain = state.recvChain;
@@ -624,26 +1143,45 @@ class E2eeService {
           state.prevRecvDhPub = state.peerDhPub;
           state.prevSkipped = state.skipped;
         }
-        final partnerPriv = state.sendChain == null
-            ? _ownKeyPair!
-            : SimpleKeyPairData(
-                state.myDhPriv,
-                publicKey: SimplePublicKey(
-                  state.myDhPub,
+        List<int> newRoot;
+        List<int> newChain;
+        if (isV3 && x3dhRoot != null && x3dhDh3 != null) {
+          // X3DH first message (v2.4.0): the session RE-ROOTS in
+          // the prekey secret, and the first chain's DH input is
+          // DH3 (my signed prekey x sender's ephemeral) — the
+          // same value the sender used for their first sending
+          // chain. The old session's chains are kept as the
+          // previous chain above, so late messages from it still
+          // decrypt — this also heals a sender reinstall (a v3
+          // message starts a fresh session even when a state
+          // already exists).
+          final pair = await _kdfRoot(x3dhRoot, SecretKey(x3dhDh3));
+          newRoot = pair.$1;
+          newChain = pair.$2;
+        } else {
+          final partnerPriv = state.sendChain == null
+              ? _ownKeyPair!
+              : SimpleKeyPairData(
+                  state.myDhPriv,
+                  publicKey: SimplePublicKey(
+                    state.myDhPub,
+                    type: KeyPairType.x25519,
+                  ),
                   type: KeyPairType.x25519,
-                ),
-                type: KeyPairType.x25519,
-              );
-        final shared = await _x25519.sharedSecretKey(
-          keyPair: partnerPriv,
-          remotePublicKey: SimplePublicKey(
-            senderDhPub,
-            type: KeyPairType.x25519,
-          ),
-        );
-        final pair = await _kdfRoot(state.rootKey, shared);
-        state.rootKey = pair.$1;
-        state.recvChain = pair.$2;
+                );
+          final shared = await _x25519.sharedSecretKey(
+            keyPair: partnerPriv,
+            remotePublicKey: SimplePublicKey(
+              senderDhPub,
+              type: KeyPairType.x25519,
+            ),
+          );
+          final pair = await _kdfRoot(state.rootKey, shared);
+          newRoot = pair.$1;
+          newChain = pair.$2;
+        }
+        state.rootKey = newRoot;
+        state.recvChain = newChain;
         state.recvCounter = 0;
         state.skipped = {};
         state.peerDhPub = senderDhPub;
@@ -687,16 +1225,24 @@ class E2eeService {
           state.recvCounter = counter + 1;
         }
       }
+      final (nonceB64, ctB64, macB64) = isV3
+          ? (parts[4], parts[5], parts[6])
+          : (parts[2], parts[3], parts[4]);
       final box = SecretBox(
-        base64Url.decode(parts[3]),
-        nonce: base64Url.decode(parts[2]),
-        mac: Mac(base64Url.decode(parts[4])),
+        base64Url.decode(ctB64),
+        nonce: base64Url.decode(nonceB64),
+        mac: Mac(base64Url.decode(macB64)),
       );
       final clear = await _aesGcm.decrypt(
         box,
         secretKey: SecretKey(msgKey),
       );
       await _saveRatchetState(peer, state);
+      if (isV3 && opkId != null && opkId != 0) {
+        // The one-time prekey is spent — delete it so it can never
+        // be reused, and top the pool back up.
+        unawaited(_consumeOwnOneTimePrekey(opkId));
+      }
       return utf8.decode(clear);
     });
   }
@@ -966,6 +1512,225 @@ class E2eeService {
     return clear;
   }
 
+  // ---------------------------------------------------------------
+  // Photo E2EE (v2.3.0) — profile + group photos.
+  //
+  // The photo BYTES are encrypted with a photo key and the server
+  // stores ciphertext only (server 1.1.6 accepts the opaque
+  // `application/octet-stream` upload with the "TPE1" magic — the
+  // old JPEG/PNG/WebP validation would 400 it). The phone's own
+  // storage keeps the PLAINTEXT photo (like chat media) — the
+  // server is not trusted, the phone is.
+  //
+  // * PROFILE photo: ONE long-lived key per owner (secure storage).
+  //   The photo is public to Tabut users (as before — anyone could
+  //   fetch the URL), so the key goes to ANYONE who asks, through
+  //   an E2EE 1-1 frame (PhotoKeyService) — the server never sees
+  //   it. A photo change re-uses the same key, so viewers never
+  //   have to re-fetch.
+  // * GROUP photo: a FRESH key per photo change (whoever changes
+  //   the photo generates it). The changer pushes it 1-1 to every
+  //   current member (PhotoKeyService); a member who joins later
+  //   gets it from the adder, or requests it from members. An
+  //   ex-member keeps the OLD key — it only opens the OLD photo.
+  //
+  // Honest limits: the server still sees THAT a photo exists, its
+  // size, and when it changes. Anyone who ever held a key keeps
+  // it (a profile key is long-lived by design). Photos uploaded
+  // before 2.3.0 stay plaintext on the server until re-uploaded.
+  // ---------------------------------------------------------------
+
+  /// Magic header of an encrypted photo file: "TPE1" + nonce(12)
+  /// + ciphertext + mac(16). Same layout as media files, plus the
+  /// magic so a downloader can tell ciphertext from a JPEG.
+  static const List<int> photoMagic = [0x54, 0x50, 0x45, 0x31]; // "TPE1"
+
+  static const _ownProfileKeyStorageKey = 'e2ee_profile_key_v1';
+  static const _peerProfileKeyPrefix = 'e2ee_profile_key_v1_';
+  static const _groupPhotoKeyPrefix = 'e2ee_group_photo_key_v1_';
+
+  static bool isEncryptedPhoto(List<int> bytes) {
+    if (bytes.length < photoMagic.length) return false;
+    for (var i = 0; i < photoMagic.length; i++) {
+      if (bytes[i] != photoMagic[i]) return false;
+    }
+    return true;
+  }
+
+  /// Image extension from the magic bytes of a PLAINTEXT photo
+  /// (after decryption), for saving the local file with the right
+  /// name. Null when the bytes are not a JPEG/PNG/WebP.
+  static String? imageExtForBytes(List<int> bytes) {
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return 'jpg';
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return 'png';
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return 'webp';
+    }
+    return null;
+  }
+
+  /// Encrypt photo bytes with a 32-byte [keyB64] (base64url).
+  /// Returns `TPE1 || nonce || ciphertext || mac`.
+  static Future<List<int>> encryptPhotoBytes(
+    List<int> bytes,
+    String keyB64,
+  ) async {
+    final key = base64Url.decode(keyB64);
+    if (key.length != 32) {
+      throw const FormatException('e2ee photo: bad key length');
+    }
+    final box = await _aesGcm.encrypt(bytes, secretKey: SecretKey(key));
+    return [...photoMagic, ...box.nonce, ...box.cipherText, ...box.mac.bytes];
+  }
+
+  /// Decrypt photo bytes with a 32-byte [keyB64] (base64url).
+  /// Throws when the bytes are not an encrypted photo, the key is
+  /// wrong, or the bytes were tampered with.
+  static Future<List<int>> decryptPhotoBytes(
+    List<int> bytes,
+    String keyB64,
+  ) async {
+    if (!isEncryptedPhoto(bytes) || bytes.length < 4 + 12 + 16) {
+      throw const FormatException('e2ee photo: not an encrypted photo');
+    }
+    final key = base64Url.decode(keyB64);
+    if (key.length != 32) {
+      throw const FormatException('e2ee photo: bad key length');
+    }
+    final body = bytes.sublist(4);
+    final box = SecretBox(
+      body.sublist(12, body.length - 16),
+      nonce: body.sublist(0, 12),
+      mac: Mac(body.sublist(body.length - 16)),
+    );
+    return _aesGcm.decrypt(box, secretKey: SecretKey(key));
+  }
+
+  /// My long-lived profile photo key — generated once and kept in
+  /// secure storage (like the identity key). A photo change never
+  /// rotates it (viewers keep working); it only changes if I
+  /// delete it (a future "rotate" action, not in v1).
+  Future<String> ownProfileKey() async {
+    final stored = await _secureStorage.read(key: _ownProfileKeyStorageKey);
+    if (stored != null) {
+      try {
+        if (base64Url.decode(stored).length == 32) return stored;
+      } catch (_) {}
+    }
+    final key = base64Url.encode(
+      List<int>.generate(32, (_) => _secureRandom.nextInt(256)),
+    );
+    await _secureStorage.write(key: _ownProfileKeyStorageKey, value: key);
+    return key;
+  }
+
+  /// The profile key for [username] — my own key when it is me,
+  /// else the key a peer sent me (null when never received).
+  Future<String?> profileKeyFor(String username) async {
+    final peer = username.toLowerCase();
+    if (peer.isEmpty) return null;
+    if (peer == (AuthService.instance.username ?? '').toLowerCase()) {
+      return ownProfileKey();
+    }
+    try {
+      final stored = await _secureStorage.read(
+        key: '$_peerProfileKeyPrefix$peer',
+      );
+      if (stored != null && base64Url.decode(stored).length == 32) {
+        return stored;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> storeProfileKey(String username, String keyB64) async {
+    final peer = username.toLowerCase();
+    if (peer.isEmpty) return;
+    try {
+      if (base64Url.decode(keyB64).length != 32) return;
+    } catch (_) {
+      return;
+    }
+    await _secureStorage.write(
+      key: '$_peerProfileKeyPrefix$peer',
+      value: keyB64,
+    );
+  }
+
+  /// The group photo key for [groupId] (null when never received
+  /// or not a member). Fresh per photo change — see the section
+  /// header.
+  Future<String?> groupPhotoKeyFor(String groupId) async {
+    if (groupId.isEmpty) return null;
+    try {
+      final stored = await _secureStorage.read(
+        key: '$_groupPhotoKeyPrefix$groupId',
+      );
+      if (stored != null && base64Url.decode(stored).length == 32) {
+        return stored;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> storeGroupPhotoKey(String groupId, String keyB64) async {
+    if (groupId.isEmpty) return;
+    try {
+      if (base64Url.decode(keyB64).length != 32) return;
+    } catch (_) {
+      return;
+    }
+    await _secureStorage.write(
+      key: '$_groupPhotoKeyPrefix$groupId',
+      value: keyB64,
+    );
+  }
+
+  /// A fresh random 32-byte photo key (base64url) — for a group
+  /// photo change, where every photo gets its own key.
+  static String newPhotoKey() => base64Url.encode(
+        List<int>.generate(32, (_) => _secureRandom.nextInt(256)),
+      );
+
+  /// Wrap a photo key for one 1-1 peer with the ratchet — the
+  /// signal channel is PLAINTEXT, so the raw key must never ride
+  /// it directly. Returns the e2ee2 wire string, or null when
+  /// E2EE is unavailable for the peer.
+  Future<String?> wrapPhotoKey(String peerUsername, String keyB64) async {
+    final peer = peerUsername.toLowerCase();
+    if (peer.isEmpty || keyB64.isEmpty) return null;
+    return _encryptString(peer, keyB64);
+  }
+
+  /// Unwrap a photo key from [senderUsername]. Throws when it
+  /// cannot be decrypted.
+  Future<String> unwrapPhotoKey(String senderUsername, String wire) async {
+    final clear = await _decryptString(senderUsername, wire);
+    if (clear == null || clear.isEmpty) {
+      throw const FormatException('e2ee photo: bad key');
+    }
+    return clear;
+  }
+
   Future<String> _decryptWithCurrentKey(String peer, String wire) async {
     final parts = wire.substring(wirePrefix.length).split('.');
     if (parts.length != 3) throw const FormatException('e2ee: bad envelope');
@@ -1009,6 +1774,9 @@ class _RatchetState {
     this.prevRecvCounter = 0,
     this.prevRecvDhPub,
     Map<int, List<int>>? prevSkipped,
+    this.x3dhSpkPub,
+    this.x3dhSpkId = 0,
+    this.x3dhOpkId = 0,
   })  : skipped = skipped ?? {},
         prevSkipped = prevSkipped ?? {};
 
@@ -1026,6 +1794,14 @@ class _RatchetState {
   int prevRecvCounter;
   List<int>? prevRecvDhPub;
   Map<int, List<int>> prevSkipped;
+
+  /// Pending X3DH first step (v2.4.0): the signed prekey public
+  /// key (the first step's DH partner) + the ids the first
+  /// message's wire must carry. Set only on a fresh state that
+  /// was rooted in X3DH; cleared by the first send step.
+  List<int>? x3dhSpkPub;
+  int x3dhSpkId;
+  int x3dhOpkId;
 
   String get myDhPubB64 => base64Url.encode(myDhPub);
 
@@ -1051,6 +1827,10 @@ class _RatchetState {
           for (final e in prevSkipped.entries)
             '${e.key}': base64Encode(e.value),
         },
+        'x3dhSpkPub':
+            x3dhSpkPub == null ? null : base64Encode(x3dhSpkPub!),
+        'x3dhSpkId': x3dhSpkId,
+        'x3dhOpkId': x3dhOpkId,
       });
 
   factory _RatchetState.fromJson(String raw) {
@@ -1084,6 +1864,9 @@ class _RatchetState {
       prevRecvCounter: (j['prevRecvCounter'] as num?)?.toInt() ?? 0,
       prevRecvDhPub: readB64(j['prevRecvDhPub']),
       prevSkipped: readSkipped(j['prevSkipped']),
+      x3dhSpkPub: readB64(j['x3dhSpkPub']),
+      x3dhSpkId: (j['x3dhSpkId'] as num?)?.toInt() ?? 0,
+      x3dhOpkId: (j['x3dhOpkId'] as num?)?.toInt() ?? 0,
     );
   }
 }

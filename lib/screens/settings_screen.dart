@@ -16,6 +16,7 @@ import '../services/app_updater.dart';
 import '../services/auth_service.dart';
 import '../services/builtin_avatar.dart';
 import '../services/chat_service.dart';
+import '../services/e2ee_service.dart';
 import '../services/media_convert.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
@@ -716,32 +717,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     setState(() => _uploadingAvatar = true);
     try {
-      // WebP first (server 0.6.15). An old server (0.6.14) 400s
-      // "avatar must be image/jpeg or image/png" — retry once
-      // as JPEG instead of showing the user a failure. Any other
-      // error (401 account-gone, network, too large) is NOT a
-      // format rejection and goes to the outer catch as before.
-      var formatUsed = 'WebP';
+      // Photo E2EE (v2.3.0): encrypt with my long-lived profile
+      // key first — the server stores ciphertext only. A pre-1.1.6
+      // server rejects the opaque bytes (isEncryptedPhotoRejected)
+      // and the plaintext upload below runs instead, so the photo
+      // still goes up (just not encrypted).
+      var uploadedEncrypted = false;
       try {
+        final key = await E2eeService.instance.ownProfileKey();
+        final encrypted = await E2eeService.encryptPhotoBytes(
+          converted.bytes,
+          key,
+        );
         await ApiClient().uploadAvatar(
           token,
-          converted.bytes,
-          converted.contentType,
+          encrypted,
+          'application/octet-stream',
         );
+        uploadedEncrypted = true;
       } on ApiException catch (e) {
-        if (!e.isAvatarFormatRejected) rethrow;
-        debugPrint('Buraq: avatar WebP rejected by server, retrying as JPEG');
-        final jpeg = await MediaConvert.convertAvatarForUpload(
-          bytes,
-          webp: false,
-        );
-        if (jpeg == null) {
-          if (!mounted) return;
-          showInfoSnack(context, 'Could not read that photo. Try another one.');
-          return;
+        if (!e.isEncryptedPhotoRejected) rethrow;
+      }
+      var formatUsed = 'WebP';
+      if (uploadedEncrypted) {
+        formatUsed = 'WebP (encrypted)';
+      } else {
+        // WebP first (server 0.6.15). An old server (0.6.14) 400s
+        // "avatar must be image/jpeg or image/png" — retry once
+        // as JPEG instead of showing the user a failure. Any other
+        // error (401 account-gone, network, too large) is NOT a
+        // format rejection and goes to the outer catch as before.
+        try {
+          await ApiClient().uploadAvatar(
+            token,
+            converted.bytes,
+            converted.contentType,
+          );
+        } on ApiException catch (e) {
+          if (!e.isAvatarFormatRejected) rethrow;
+          debugPrint(
+            'Buraq: avatar WebP rejected by server, retrying as JPEG',
+          );
+          final jpeg = await MediaConvert.convertAvatarForUpload(
+            bytes,
+            webp: false,
+          );
+          if (jpeg == null) {
+            if (!mounted) return;
+            showInfoSnack(
+              context,
+              'Could not read that photo. Try another one.',
+            );
+            return;
+          }
+          formatUsed = 'JPEG';
+          await ApiClient().uploadAvatar(token, jpeg.bytes, jpeg.contentType);
         }
-        formatUsed = 'JPEG';
-        await ApiClient().uploadAvatar(token, jpeg.bytes, jpeg.contentType);
       }
       debugPrint('Buraq: avatar uploaded as $formatUsed');
       if (!mounted) return;

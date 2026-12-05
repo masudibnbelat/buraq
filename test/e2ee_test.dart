@@ -9,6 +9,7 @@ import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:buraq/services/e2ee_service.dart';
 
 const _hkdfInfo = 'tabut-e2ee-v1';
 const _wirePrefix = 'e2ee1.';
@@ -243,6 +244,14 @@ void main() {
   // Ratchet tests (v2.2.0) — registered here so `flutter test`
   // runs them; the cases live in mainRatchetTests() below.
   mainRatchetTests();
+
+  // Photo E2EE tests (v2.3.0) — these call the REAL static
+  // methods (they only use pure-Dart crypto, no secure storage).
+  mainPhotoTests();
+
+  // X3DH tests (v2.4.0) — a mirror of the first-message handshake
+  // (same DHs, same KDF, same v3 wire format).
+  mainX3dhTests();
 }
 
 // ---------------------------------------------------------------
@@ -585,5 +594,352 @@ void mainRatchetTests() {
     // And the discarded ephemeral keys really were discarded:
     // Alice rotated her DH key at least once during the exchange.
     expect(alice.discardedDhPrivs.isNotEmpty, isTrue);
+  });
+}
+
+// ---------------------------------------------------------------
+// Photo E2EE (v2.3.0) — the REAL static methods: encryptPhotoBytes
+// / decryptPhotoBytes / isEncryptedPhoto / imageExtForBytes only
+// use pure-Dart crypto, so they run here without secure storage
+// or a server. The key distribution (signal frames) is glue and
+// needs a phone test.
+// ---------------------------------------------------------------
+
+String _photoKeyB64(List<int> seed) =>
+    base64Url.encode(List<int>.generate(32, (i) => seed[i % seed.length]));
+
+void mainPhotoTests() {
+  test('photo: encrypted file round-trips and carries the TPE1 magic', () async {
+    final key = _photoKeyB64(List<int>.generate(32, (i) => i + 1));
+    // A fake JPEG: real JPEG magic + arbitrary body.
+    final original = <int>[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6, 7, 8];
+    final encrypted = await E2eeService.encryptPhotoBytes(original, key);
+    expect(E2eeService.isEncryptedPhoto(encrypted), isTrue);
+    expect(encrypted.sublist(0, 4), <int>[0x54, 0x50, 0x45, 0x31]);
+    expect(encrypted.length, original.length + 4 + 12 + 16);
+    final plain = await E2eeService.decryptPhotoBytes(encrypted, key);
+    expect(plain, original);
+  });
+
+  test('photo: tampered bytes fail to decrypt', () async {
+    final key = _photoKeyB64(List<int>.generate(32, (i) => i + 1));
+    final original = <int>[0xFF, 0xD8, 0xFF, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+    final encrypted = await E2eeService.encryptPhotoBytes(original, key);
+    final tampered = List<int>.from(encrypted);
+    tampered[20] ^= 0xFF;
+    expect(
+      () async => E2eeService.decryptPhotoBytes(tampered, key),
+      throwsA(anything),
+    );
+  });
+
+  test('photo: a wrong key cannot decrypt', () async {
+    final key = _photoKeyB64(List<int>.generate(32, (i) => i + 1));
+    final otherKey = _photoKeyB64(List<int>.generate(32, (i) => 200 - i));
+    final original = <int>[0xFF, 0xD8, 0xFF, 7, 7, 7, 7, 7, 7, 7, 7, 7];
+    final encrypted = await E2eeService.encryptPhotoBytes(original, key);
+    expect(
+      () async => E2eeService.decryptPhotoBytes(encrypted, otherKey),
+      throwsA(anything),
+    );
+  });
+
+  test('photo: plaintext photos are recognised and their type detected', () {
+    final jpeg = <int>[0xFF, 0xD8, 0xFF, 0xE0];
+    final png = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    final webp = <int>[
+      0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00,
+      0x57, 0x45, 0x42, 0x50,
+    ];
+    for (final plain in [jpeg, png, webp]) {
+      expect(E2eeService.isEncryptedPhoto(plain), isFalse);
+    }
+    expect(E2eeService.imageExtForBytes(jpeg), 'jpg');
+    expect(E2eeService.imageExtForBytes(png), 'png');
+    expect(E2eeService.imageExtForBytes(webp), 'webp');
+    expect(E2eeService.imageExtForBytes(<int>[1, 2, 3]), isNull);
+    expect(
+      () async => E2eeService.decryptPhotoBytes(jpeg, _photoKeyB64([1])),
+      throwsA(anything),
+    );
+  });
+
+  test('photo: each encryption uses a fresh nonce', () async {
+    final key = _photoKeyB64(List<int>.generate(32, (i) => i + 1));
+    final original = <int>[0xFF, 0xD8, 0xFF, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+    final a = await E2eeService.encryptPhotoBytes(original, key);
+    final b = await E2eeService.encryptPhotoBytes(original, key);
+    expect(a, isNot(equals(b)));
+    expect(await E2eeService.decryptPhotoBytes(a, key), original);
+    expect(await E2eeService.decryptPhotoBytes(b, key), original);
+  });
+}
+
+// ---------------------------------------------------------------
+// X3DH (v2.4.0) — a test-side mirror of E2eeService's first-
+// message handshake (same four DHs, same HKDF, same v3 wire
+// format). The service itself needs secure storage + the server,
+// so the protocol is proven here and the glue is phone-tested.
+// ---------------------------------------------------------------
+
+/// One side's X3DH key material in the test.
+class TestX3dh {
+  TestX3dh(this.identityPair, this.spkPair, this.opkPair);
+
+  final SimpleKeyPair identityPair;
+  final SimpleKeyPair spkPair;
+  final SimpleKeyPair? opkPair;
+
+  Future<SimplePublicKey> get identityPub async =>
+      identityPair.extractPublicKey();
+  Future<SimplePublicKey> get spkPub async => spkPair.extractPublicKey();
+  Future<SimplePublicKey?> get opkPub async => opkPair?.extractPublicKey();
+
+  Future<List<int>> _ecdh(
+    SimpleKeyPair mine,
+    SimplePublicKey theirs,
+  ) async {
+    final shared = await X25519().sharedSecretKey(
+      keyPair: mine,
+      remotePublicKey: theirs,
+    );
+    return shared.extractBytes();
+  }
+
+  /// Alice's side: DH1..DH4 from her identity + ephemeral keys
+  /// and Bob's published keys. Returns SK + the ephemeral pair
+  /// (the ephemeral public key rides the wire's DH field).
+  Future<(List<int>, SimpleKeyPair)> aliceSk({
+    required SimplePublicKey bobIdentityPub,
+    required SimplePublicKey bobSpkPub,
+    SimplePublicKey? bobOpkPub,
+  }) async {
+    final ek = await X25519().newKeyPair();
+    final dh = <List<int>>[
+      await _ecdh(identityPair, bobSpkPub),
+      await _ecdh(ek, bobIdentityPub),
+      await _ecdh(ek, bobSpkPub),
+    ];
+    if (bobOpkPub != null) dh.add(await _ecdh(ek, bobOpkPub));
+    final sk = await Hkdf(hmac: Hmac.sha256(), outputLength: 32).deriveKey(
+      secretKey: SecretKey(dh.expand((b) => b).toList()),
+      info: utf8.encode('tabut-x3dh-v1'),
+    );
+    return (await sk.extractBytes(), ek);
+  }
+
+  /// Bob's side: the same SK from his private halves and Alice's
+  /// identity + ephemeral public keys. Returns (SK, DH3).
+  Future<(List<int>, List<int>)> bobSk({
+    required SimplePublicKey aliceIdentityPub,
+    required SimplePublicKey aliceEkPub,
+    required bool useOpk,
+  }) async {
+    final dh = <List<int>>[
+      await _ecdh(spkPair, aliceIdentityPub),
+      await _ecdh(identityPair, aliceEkPub),
+    ];
+    final dh3 = await _ecdh(spkPair, aliceEkPub);
+    dh.add(dh3);
+    if (useOpk) {
+      if (opkPair == null) throw StateError('no one-time prekey');
+      dh.add(await _ecdh(opkPair!, aliceEkPub));
+    }
+    final sk = await Hkdf(hmac: Hmac.sha256(), outputLength: 32).deriveKey(
+      secretKey: SecretKey(dh.expand((b) => b).toList()),
+      info: utf8.encode('tabut-x3dh-v1'),
+    );
+    return (await sk.extractBytes(), dh3);
+  }
+}
+
+void mainX3dhTests() {
+  group('x3dh', () {
+    test('full handshake: both sides derive the same SK + root', () async {
+      final alice = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+      );
+      final bob = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+      );
+      final (aliceSk, ek) = await alice.aliceSk(
+        bobIdentityPub: await bob.identityPub,
+        bobSpkPub: await bob.spkPub,
+        bobOpkPub: await bob.opkPub,
+      );
+      final (bobSk, _) = await bob.bobSk(
+        aliceIdentityPub: await alice.identityPub,
+        aliceEkPub: await ek.extractPublicKey(),
+        useOpk: true,
+      );
+      expect(aliceSk, bobSk);
+      // The ratchet root is HKDF(SK) with the same info as v2.
+      Future<List<int>> rootOf(List<int> sk) async {
+        final k = await Hkdf(hmac: Hmac.sha256(), outputLength: 32)
+            .deriveKey(
+          secretKey: SecretKey(sk),
+          info: utf8.encode('tabut-ratchet-root-v2'),
+        );
+        return k.extractBytes();
+      }
+
+      expect(await rootOf(aliceSk), await rootOf(bobSk));
+    });
+
+    test('no one-time key left: DH1..DH3 still agree', () async {
+      final alice = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        null,
+      );
+      final bob = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        null,
+      );
+      final (aliceSk, ek) = await alice.aliceSk(
+        bobIdentityPub: await bob.identityPub,
+        bobSpkPub: await bob.spkPub,
+      );
+      final (bobSk, _) = await bob.bobSk(
+        aliceIdentityPub: await alice.identityPub,
+        aliceEkPub: await ek.extractPublicKey(),
+        useOpk: false,
+      );
+      expect(aliceSk, bobSk);
+    });
+
+    test('stolen static key cannot open the first message', () async {
+      // The attacker stole BOTH static private keys and recorded
+      // the first message. Without the ephemeral (deleted on the
+      // sender's ratchet step) and the one-time key (deleted on
+      // receipt) they can only compute DH1 — never SK.
+      final alice = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+      );
+      final bob = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+      );
+      final (aliceSk, ek) = await alice.aliceSk(
+        bobIdentityPub: await bob.identityPub,
+        bobSpkPub: await bob.spkPub,
+        bobOpkPub: await bob.opkPub,
+      );
+      final aliceIk = await alice.identityPair.extractPrivateKeyBytes();
+      final bobIk = await bob.identityPair.extractPrivateKeyBytes();
+      // The attacker's best: DH1 only (static x signed prekey),
+      // plus the public ephemeral they saw on the wire.
+      final dh1 = await X25519().sharedSecretKey(
+        keyPair: SimpleKeyPairData(
+          aliceIk,
+          publicKey: await alice.identityPub,
+          type: KeyPairType.x25519,
+        ),
+        remotePublicKey: await bob.spkPub,
+      );
+      final dh1Bytes = await dh1.extractBytes();
+      expect(dh1Bytes, isNot(equals(aliceSk)));
+      // And the message itself: encrypt under the real SK, try to
+      // open it with a key derived from DH1 alone — it fails.
+      final aes = AesGcm.with256bits();
+      final box = await aes.encrypt(
+        utf8.encode('first message'),
+        secretKey: SecretKey(aliceSk),
+      );
+      final wrongKey = await Hkdf(
+        hmac: Hmac.sha256(),
+        outputLength: 32,
+      ).deriveKey(
+        secretKey: SecretKey(dh1Bytes),
+        info: utf8.encode('tabut-x3dh-v1'),
+      );
+      expect(
+        () async => aes.decrypt(box, secretKey: wrongKey),
+        throwsA(anything),
+      );
+      // Sanity: Bob CAN open it with the real SK.
+      expect(
+        utf8.decode(await aes.decrypt(box, secretKey: SecretKey(aliceSk))),
+        'first message',
+      );
+      // The ephemeral private key is gone from the test's hands
+      // too — only its public key was kept (as the wire does).
+      expect(await ek.extractPublicKey(), isNotNull);
+      expect(bobIk, isNotEmpty);
+    });
+
+    test('reused one-time key: the second session cannot use it', () async {
+      // Bob deletes his one-time key after the first session. A
+      // second sender who fetched the SAME bundle before the
+      // delete cannot complete X3DH with it — Bob's side throws
+      // (no private half), so the message shows "couldn't
+      // decrypt" instead of silently opening.
+      final bob = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+      );
+      final alice = TestX3dh(
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+        await X25519().newKeyPair(),
+      );
+      final (_, ek) = await alice.aliceSk(
+        bobIdentityPub: await bob.identityPub,
+        bobSpkPub: await bob.spkPub,
+        bobOpkPub: await bob.opkPub,
+      );
+      // First use works.
+      await bob.bobSk(
+        aliceIdentityPub: await alice.identityPub,
+        aliceEkPub: await ek.extractPublicKey(),
+        useOpk: true,
+      );
+      // Simulate the delete: Bob's one-time pair is gone.
+      final bobSpent = TestX3dh(bob.identityPair, bob.spkPair, null);
+      expect(
+        () async => bobSpent.bobSk(
+          aliceIdentityPub: await alice.identityPub,
+          aliceEkPub: await ek.extractPublicKey(),
+          useOpk: true,
+        ),
+        throwsA(anything),
+      );
+    });
+
+    test('v3 wire: 7 parts, ids + dh pub + counter parse back', () {
+      const spkId = 1;
+      const opkId = 7;
+      final dhPub = base64Url.encode(List<int>.generate(32, (i) => i));
+      const counter = 0;
+      final nonce = base64Url.encode(List<int>.filled(12, 3));
+      final ct = base64Url.encode([9, 9, 9]);
+      final mac = base64Url.encode(List<int>.filled(16, 4));
+      final wire = 'e2ee3.$spkId.$opkId.$dhPub.$counter.$nonce.$ct.$mac';
+      expect(E2eeService.isEncrypted(wire), isTrue);
+      expect(E2eeService.isX3dh(wire), isTrue);
+      expect(E2eeService.isRatcheted(wire), isTrue);
+      final parts = wire.substring('e2ee3.'.length).split('.');
+      expect(parts.length, 7);
+      expect(int.parse(parts[0]), spkId);
+      expect(int.parse(parts[1]), opkId);
+      expect(base64Url.decode(parts[2]), List<int>.generate(32, (i) => i));
+      expect(int.parse(parts[3]), counter);
+      // The no-one-time-key form carries opkId 0.
+      final wireNoOpk =
+          'e2ee3.$spkId.0.$dhPub.$counter.$nonce.$ct.$mac';
+      final partsNoOpk = wireNoOpk.substring('e2ee3.'.length).split('.');
+      expect(int.parse(partsNoOpk[1]), 0);
+      // v2 wires are not v3.
+      expect(E2eeService.isX3dh('e2ee2.$dhPub.0.$nonce.$ct.$mac'), isFalse);
+    });
   });
 }

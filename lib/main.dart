@@ -26,6 +26,7 @@ import 'services/fcm_service.dart';
 import 'services/friend_requests.dart';
 import 'services/notification_service.dart';
 import 'services/pending_incoming_call.dart';
+import 'services/photo_key_service.dart';
 import 'services/screen_wake_service.dart';
 import 'services/share_service.dart';
 import 'theme/app_theme.dart';
@@ -296,6 +297,10 @@ Future<void> main() async {
       username: AuthService.instance.username ?? '',
     );
     CallService.instance.ensureListening();
+    // Photo E2EE (v2.3.0): listen for photo-key requests/replies
+    // from app start — a key can arrive while Home is not mounted
+    // yet, same reason as the call listener above.
+    PhotoKeyService.instance.init();
     // v1.6.0 (item 10) — REJOIN ON COLD START: Home only mounts
     // after the app lock is cleared, so a relaunch after a
     // swipe-away used to wait for Home to try the rejoin — and
@@ -1210,6 +1215,9 @@ class _SignalCloneAppState extends State<SignalCloneApp>
                         username: auth.username ?? '',
                       );
                       CallService.instance.ensureListening();
+                      // Photo E2EE (v2.3.0): same — listen for photo
+                      // key frames from the moment of sign-in.
+                      PhotoKeyService.instance.init();
                       // v1.1.29 — register this device's FCM token
                       // now that there is a session to attach it to.
                       unawaited(FcmService.instance.registerToken());

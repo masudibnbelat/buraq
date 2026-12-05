@@ -15,6 +15,7 @@ import '../services/chat_mute.dart';
 import '../services/chat_service.dart';
 import '../services/disappearing_timer.dart';
 import '../services/group_meta.dart';
+import '../services/photo_key_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/local_db.dart';
@@ -1087,6 +1088,17 @@ class _ChatListPageState extends State<ChatListPage>
           // until the background refresh landed.
           final hasPhoto = prefs.getBool('group_photo_${r.groupId}') ?? false;
           final photoVersion = prefs.getInt('group_photo_v_${r.groupId}') ?? 0;
+          // Photo E2EE (v2.3.0): make sure the group photo key is
+          // held — if not, members are asked for it (rate-limited,
+          // so calling this on every list rebuild is harmless).
+          if (hasPhoto && r.groupId != null) {
+            unawaited(
+              PhotoKeyService.instance.ensureGroupPhotoKey(
+                r.groupId!,
+                r.members,
+              ),
+            );
+          }
           chats.add(
             ChatItem(
               id: r.chatId,

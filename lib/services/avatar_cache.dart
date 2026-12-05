@@ -5,7 +5,9 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import 'api_client.dart';
+import 'e2ee_service.dart';
 import 'local_db.dart';
+import 'photo_key_service.dart';
 
 /// Offline inbox avatars (v1.1.27, fixed v1.4.12): a contact's photo,
 /// once downloaded from the server, is saved as a file on this phone
@@ -99,6 +101,18 @@ class AvatarCache {
   /// (any local file is deleted in that case). Set [force] on
   /// socket connect / resume so a photo changed while offline is
   /// picked up at once instead of waiting out the fresh window.
+  ///
+  /// Photo E2EE (v2.3.0): the server stores ciphertext for
+  /// encrypted photos ("TPE1" magic, `application/octet-stream`).
+  /// The bytes are decrypted here with the profile key and the
+  /// PLAINTEXT photo is saved (the phone's storage is trusted,
+  /// like chat media). When the key is missing, the ciphertext is
+  /// stashed as `<user>.pending` and the owner is asked for the
+  /// key — the photo appears when the key arrives (PhotoKeyService
+  /// bumps keysVersion, the widgets rebuild, and [refresh] runs
+  /// again and decrypts the pending file without re-downloading).
+  /// Plaintext photos (old uploads, old app versions) load
+  /// exactly as before.
   Future<String?> refresh(
     String username,
     bool hasAvatar, {
@@ -116,6 +130,7 @@ class AvatarCache {
               (name == '$safe.jpg' ||
                   name == '$safe.png' ||
                   name == '$safe.webp' ||
+                  name == '$safe.pending' ||
                   name.startsWith('${safe}_'))) {
             await f.delete();
           }
@@ -138,27 +153,85 @@ class AvatarCache {
         }
       } catch (_) {}
     }
+    final dir = await _dir();
+    final pending = File('${dir.path}/$safe.pending');
+    // A pending ciphertext from an earlier download (key was
+    // missing then) decrypts without re-downloading.
+    try {
+      if (await pending.exists()) {
+        final key = await E2eeService.instance.profileKeyFor(username);
+        if (key != null) {
+          try {
+            final plain = await E2eeService.decryptPhotoBytes(
+              await pending.readAsBytes(),
+              key,
+            );
+            final path = await _savePlaintext(username, safe, plain);
+            if (path != null) {
+              try {
+                await pending.delete();
+              } catch (_) {}
+              return path;
+            }
+          } catch (_) {
+            // Corrupt pending file — fall through to a download.
+          }
+        }
+      }
+    } catch (_) {}
     // Download the photo (public endpoint, no auth needed).
     try {
       final res = await http
           .get(Uri.parse(ApiClient().avatarUrl(username)))
           .timeout(const Duration(seconds: 15));
       if (res.statusCode != 200) return existing;
-      final contentType = res.headers['content-type'] ?? '';
-      if (!contentType.startsWith('image/')) return existing;
-      final ext = contentType.contains('png')
-          ? 'png'
-          : contentType.contains('webp')
-          ? 'webp'
-          : 'jpg';
+      List<int> bytes = res.bodyBytes;
+      if (E2eeService.isEncryptedPhoto(bytes)) {
+        final key = await E2eeService.instance.profileKeyFor(username);
+        if (key == null) {
+          // No key yet — stash the ciphertext and ask the owner.
+          try {
+            await pending.writeAsBytes(bytes);
+          } catch (_) {}
+          PhotoKeyService.instance.requestProfileKey(username);
+          return existing;
+        }
+        try {
+          bytes = await E2eeService.decryptPhotoBytes(bytes, key);
+        } catch (_) {
+          return existing;
+        }
+      }
+      final path = await _savePlaintext(username, safe, bytes);
+      if (path == null) return existing;
+      try {
+        await pending.delete();
+      } catch (_) {}
+      return path;
+    } catch (_) {
+      // Offline / server asleep / bad bytes: keep the old file.
+      return existing;
+    }
+  }
+
+  /// Save PLAINTEXT photo [bytes] as a new timestamped file and
+  /// record it in the profiles table. Returns the path, or null
+  /// when the bytes are not a JPEG/PNG/WebP image at all. A new
+  /// filename on every download (v1.4.12): Flutter's image cache
+  /// is keyed by file path, so reusing the same path kept showing
+  /// the old photo even after a fresh download.
+  Future<String?> _savePlaintext(
+    String username,
+    String safe,
+    List<int> bytes,
+  ) async {
+    final ext = E2eeService.imageExtForBytes(bytes);
+    if (ext == null) return null;
+    try {
       final dir = await _dir();
-      // NEW filename on every download (v1.4.12): Flutter's image
-      // cache is keyed by file path, so reusing the same path kept
-      // showing the old photo even after a fresh download. A new
-      // name is a new cache key — the new photo shows at once.
       final stamp = DateTime.now().millisecondsSinceEpoch;
       final file = File('${dir.path}/${safe}_$stamp.$ext');
-      await file.writeAsBytes(res.bodyBytes);
+      await file.writeAsBytes(bytes);
       // Drop every older file for this user (any extension, plus
       // the pre-v1.4.12 fixed `<username>.<ext>` name).
       for (final f in await dir.list().toList()) {
@@ -177,8 +250,7 @@ class AvatarCache {
       await LocalDb.instance.setProfileAvatar(username, file.path);
       return file.path;
     } catch (_) {
-      // Offline / server asleep / bad bytes: keep the old file.
-      return existing;
+      return null;
     }
   }
 }

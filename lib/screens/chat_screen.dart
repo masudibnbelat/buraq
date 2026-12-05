@@ -21,6 +21,7 @@ import '../services/avatar_cache.dart';
 import '../services/call_service.dart';
 import '../services/chat_pins.dart';
 import '../services/group_meta.dart';
+import '../services/photo_key_service.dart';
 import '../services/share_service.dart';
 import '../services/chat_service.dart';
 import '../services/disappearing_timer.dart';
@@ -506,6 +507,18 @@ class _ChatScreenState extends State<ChatScreen>
             ? ApiClient().groupPhotoUrl(widget.chat.groupId!, version)
             : null;
       });
+      // Photo E2EE (v2.3.0): make sure the group photo key is
+      // held — if not, members are asked for it, and the photo
+      // appears when it arrives (GroupAvatar rebuilds on the
+      // keysVersion bump).
+      if (hasPhoto) {
+        unawaited(
+          PhotoKeyService.instance.ensureGroupPhotoKey(
+            widget.chat.groupId!,
+            widget.chat.members,
+          ),
+        );
+      }
     } catch (_) {}
   }
 

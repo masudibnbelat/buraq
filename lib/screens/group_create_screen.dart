@@ -1,4 +1,5 @@
 // Location: lib/screens/group_create_screen.dart
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -7,9 +8,11 @@ import 'package:image_picker/image_picker.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/builtin_avatar.dart';
+import '../services/e2ee_service.dart';
 import '../services/friend_requests.dart';
 import '../services/group_meta.dart';
 import '../services/media_convert.dart';
+import '../services/photo_key_service.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
@@ -199,38 +202,72 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
           groupId.isNotEmpty &&
           _photoBytes != null &&
           _photoContentType != null) {
+        // Photo E2EE (v2.3.0): a fresh key for this first photo —
+        // encrypt, upload, then push the key to the members I
+        // just added. A pre-1.1.6 server rejects the opaque bytes
+        // and the plaintext upload below runs instead.
+        final freshKey = E2eeService.newPhotoKey();
+        var uploadedEncrypted = false;
         try {
+          final encrypted = await E2eeService.encryptPhotoBytes(
+            _photoBytes!,
+            freshKey,
+          );
           await ApiClient().uploadGroupPhoto(
             token,
             groupId,
-            _photoBytes!,
-            _photoContentType!,
+            encrypted,
+            'application/octet-stream',
           );
+          uploadedEncrypted = true;
         } on ApiException catch (e) {
-          if (e.isAvatarFormatRejected && _photoRawBytes != null) {
-            final jpeg = await MediaConvert.convertAvatarForUpload(
-              _photoRawBytes!,
-              webp: false,
+          if (!e.isEncryptedPhotoRejected) photoFailed = true;
+        } catch (_) {
+          photoFailed = true;
+        }
+        if (uploadedEncrypted) {
+          await E2eeService.instance.storeGroupPhotoKey(groupId, freshKey);
+          unawaited(
+            PhotoKeyService.instance.pushGroupPhotoKey(
+              groupId,
+              _members,
+              freshKey,
+            ),
+          );
+        } else if (!photoFailed) {
+          try {
+            await ApiClient().uploadGroupPhoto(
+              token,
+              groupId,
+              _photoBytes!,
+              _photoContentType!,
             );
-            if (jpeg != null) {
-              try {
-                await ApiClient().uploadGroupPhoto(
-                  token,
-                  groupId,
-                  jpeg.bytes,
-                  jpeg.contentType,
-                );
-              } catch (_) {
+          } on ApiException catch (e) {
+            if (e.isAvatarFormatRejected && _photoRawBytes != null) {
+              final jpeg = await MediaConvert.convertAvatarForUpload(
+                _photoRawBytes!,
+                webp: false,
+              );
+              if (jpeg != null) {
+                try {
+                  await ApiClient().uploadGroupPhoto(
+                    token,
+                    groupId,
+                    jpeg.bytes,
+                    jpeg.contentType,
+                  );
+                } catch (_) {
+                  photoFailed = true;
+                }
+              } else {
                 photoFailed = true;
               }
             } else {
               photoFailed = true;
             }
-          } else {
+          } catch (_) {
             photoFailed = true;
           }
-        } catch (_) {
-          photoFailed = true;
         }
       }
       if (!mounted) return;
