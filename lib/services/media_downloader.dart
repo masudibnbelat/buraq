@@ -8,6 +8,7 @@ import '../models/models.dart';
 import 'api_client.dart';
 import 'auth_service.dart';
 import 'chat_store.dart';
+import 'e2ee_service.dart';
 
 /// Offline-first media (v1.1.35): every received picture / video /
 /// voice / document is downloaded the moment it arrives and stored
@@ -105,6 +106,14 @@ class MediaDownloader {
       viewOnce: m.viewOnce,
       viewOnceOpened: m.viewOnceOpened,
       waveform: m.waveform,
+      // E2EE (v2.0.9/2.1.0): the lock must survive the download —
+      // dropping these used to strip the lock (and the media key)
+      // from a downloaded message, so a forward of it could never
+      // re-encrypt the file.
+      encrypted: m.encrypted,
+      decryptFailed: m.decryptFailed,
+      mediaKey: m.mediaKey,
+      mediaDecryptFailed: m.mediaDecryptFailed,
     );
   }
 
@@ -140,6 +149,11 @@ class MediaDownloader {
     void Function(int receivedBytes, int totalBytes)? onProgress,
   }) async {
     final mediaId = m.mediaId!;
+    // E2EE media (v2.1.0): the file is ciphertext but its key
+    // could not be decrypted — downloading would burn the server's
+    // download-once copy for nothing. Never download; the bubble
+    // shows "couldn't decrypt" instead.
+    if (m.mediaDecryptFailed) return (null, false);
     try {
       if (m.filePath != null && await File(m.filePath!).exists()) {
         return (m, false);
@@ -161,8 +175,18 @@ class MediaDownloader {
           mediaId,
           onProgress: onProgress,
         );
-        await file.writeAsBytes(bytes);
-        final attached = _withPath(m, path, bytes.length);
+        // E2EE media (v2.1.0): the bytes on the server are
+        // ciphertext — decrypt with this message's media key
+        // before saving, so the local file is plaintext like
+        // any other download. A failed decrypt means the bytes
+        // were tampered with: do NOT save them (a saved
+        // ciphertext file would render as a broken image and
+        // look like a download bug).
+        final clear = m.mediaKey == null
+            ? bytes
+            : await E2eeService.decryptMediaBytes(bytes, m.mediaKey!);
+        await file.writeAsBytes(clear);
+        final attached = _withPath(m, path, clear.length);
         await ChatStore.instance.upsert(m.chatId, attached);
         return (attached, false);
       } catch (e) {

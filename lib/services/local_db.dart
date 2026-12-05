@@ -44,10 +44,14 @@ class LocalDb {
   // outbox reply columns (v1.4.30) so a reply queued offline
   // still carries its quote when the outbox flushes. v7 adds
   // outbox.duration_sec (v1.4.41) so a voice recorded offline
-  // still carries its length when the outbox flushes.
+  // still carries its length when the outbox flushes. v8 adds
+  // outbox.media_key (v2.1.0) so an E2EE media message queued
+  // offline still carries its (already encrypted) media key when
+  // the outbox flushes — without it the receiver could never open
+  // the file.
   // onUpgrade below migrates phones that already have an older
   // database.
-  static const _dbVersion = 7;
+  static const _dbVersion = 8;
 
   /// Max messages loaded for one chat in a single call. ChatScreen
   /// pages older messages in on demand — this cap is the RAM guard.
@@ -92,6 +96,7 @@ class LocalDb {
           'reply_kind TEXT, '
           'reply_id TEXT, '
           'duration_sec INTEGER NOT NULL DEFAULT 0, '
+          'media_key TEXT, '
           'created_at INTEGER NOT NULL)',
         );
         await db.execute(
@@ -181,6 +186,11 @@ class LocalDb {
           await db.execute(
             'ALTER TABLE outbox ADD COLUMN duration_sec INTEGER NOT NULL DEFAULT 0',
           );
+        }
+        if (oldVersion < 8) {
+          // v8: E2EE media key on the outbox (v2.1.0). Rows queued
+          // before this version simply have null (plaintext media).
+          await db.execute('ALTER TABLE outbox ADD COLUMN media_key TEXT');
         }
       },
     );
@@ -373,6 +383,7 @@ class LocalDb {
       'reply_kind': message.replyKind,
       'reply_id': message.replyId,
       'duration_sec': message.durationSec,
+      'media_key': message.mediaKey,
       'created_at': message.createdAt.millisecondsSinceEpoch,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
@@ -401,6 +412,7 @@ class LocalDb {
             replyKind: r['reply_kind'] as String?,
             replyId: r['reply_id'] as String?,
             durationSec: (r['duration_sec'] as num?)?.toInt() ?? 0,
+            mediaKey: r['media_key'] as String?,
             createdAt: DateTime.fromMillisecondsSinceEpoch(
               (r['created_at'] as num).toInt(),
             ),
@@ -721,6 +733,11 @@ class OutboxMessage {
     // the outbox flush so an offline voice still shows its
     // length on the other phone.
     this.durationSec = 0,
+    // E2EE media key (v2.1.0) — the ALREADY ENCRYPTED wire string
+    // for the file's key (envelope `media_key` field). Carried
+    // through the flush so an offline E2EE media message still
+    // opens on the other phone.
+    this.mediaKey,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -740,5 +757,6 @@ class OutboxMessage {
   final String? replyKind;
   final String? replyId;
   final int durationSec;
+  final String? mediaKey;
   final DateTime createdAt;
 }

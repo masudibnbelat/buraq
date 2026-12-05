@@ -24,6 +24,7 @@ import '../services/group_meta.dart';
 import '../services/share_service.dart';
 import '../services/chat_service.dart';
 import '../services/disappearing_timer.dart';
+import '../services/e2ee_service.dart';
 import '../services/chat_store.dart';
 import '../services/friend_requests.dart';
 import '../services/local_db.dart';
@@ -135,6 +136,14 @@ class ChatScreen extends StatefulWidget {
       replySenderIsMine: msg.replySenderIsMine,
       replyKind: msg.replyKind,
       replyId: msg.replyId,
+      // E2EE (v2.0.9/2.1.0): the bubble shows a lock for encrypted
+      // messages, and the "couldn't decrypt" placeholder for
+      // decryptFailed ones. The media key rides along so the
+      // downloader can open an encrypted file.
+      encrypted: msg.encrypted,
+      decryptFailed: msg.decryptFailed,
+      mediaKey: msg.mediaKey,
+      mediaDecryptFailed: msg.mediaDecryptFailed,
     );
   }
 
@@ -165,6 +174,11 @@ class _ChatScreenState extends State<ChatScreen>
   void _autoDownload(ChatMessage m) {
     if (!_autoDownloadEnabled) return;
     if (m.mediaId == null || m.mediaUnavailable) return;
+    // E2EE media (v2.1.0): the file is ciphertext but its key
+    // could not be decrypted — downloading would burn the server's
+    // download-once copy for nothing, and retrying on every open
+    // would spam "Could not download this file". Never start it.
+    if (m.mediaDecryptFailed) return;
     // A stale filePath (file deleted since) still needs a
     // download — only a file that really exists skips it.
     if (m.filePath != null && File(m.filePath!).existsSync()) return;
@@ -1159,6 +1173,14 @@ class _ChatScreenState extends State<ChatScreen>
     _live = live;
     live.connect(auth.token!, username: auth.username ?? '');
     _liveConnected = live.isConnected;
+    // E2EE (v2.0.9/2.1.0): warm the peer's public key now, so the
+    // first message typed here can already be encrypted. Groups
+    // warm every member's key for the same reason.
+    if (!_isGroup) {
+      E2eeService.instance.warmPeerKey(widget.chat.username);
+    } else {
+      E2eeService.instance.warmGroupKeys(widget.chat.members);
+    }
     _incomingSub = live.incoming.listen((msg) {
       if (!mounted) return;
       // Group event (v1.9.0): a member changed this group — the
@@ -1544,8 +1566,12 @@ class _ChatScreenState extends State<ChatScreen>
         });
         // A failed download used to fail SILENTLY (no message at
         // all) — the user tapped "Tap to download" and nothing
-        // happened. Say so plainly (v1.4.8).
-        if (!wasGone) showInfoSnack(context, 'Could not download this file.');
+        // happened. Say so plainly (v1.4.8). No snackbar when the
+        // file is undecryptable (v2.1.0): the bubble itself says
+        // so, and a retry cannot help.
+        if (!wasGone && !m.mediaDecryptFailed) {
+          showInfoSnack(context, 'Could not download this file.');
+        }
         _persist();
       }
       return;
@@ -1953,13 +1979,28 @@ class _ChatScreenState extends State<ChatScreen>
     if (_isGroup) {
       final quote = _replying == null ? null : _replyFieldsOf(_replying!);
       final token = AuthService.instance.token;
+      // E2EE (v2.1.0): encrypt the text (+ quote) once per member
+      // — the server fans the map out opaquely and never sees
+      // plaintext. Plaintext fallback when nobody has a key yet
+      // (members on an old app version).
+      final me = (AuthService.instance.username ?? '').toLowerCase();
+      final members = widget.chat.members
+          .where((u) => u.toLowerCase() != me)
+          .toList();
+      final groupCipher = await E2eeService.instance.encryptGroupEnvelope(
+        members,
+        text,
+        replyTo: quote?.text,
+      );
       if (token != null && widget.chat.groupId != null) {
         try {
           await ApiClient().sendGroupMessage(
             token,
             widget.chat.groupId!,
-            text,
-            replyTo: quote?.text,
+            groupCipher?.map ?? text,
+            // The quote rides INSIDE the map when encrypted — the
+            // server must not also fan it out as plaintext.
+            replyTo: groupCipher == null ? quote?.text : null,
             replySenderName: quote?.senderName,
             replySenderIsMine: quote?.senderIsMine ?? false,
             replyKind: quote?.kind,
@@ -1987,6 +2028,7 @@ class _ChatScreenState extends State<ChatScreen>
             replySenderIsMine: quote?.senderIsMine ?? false,
             replyKind: quote?.kind,
             replyId: quote?.id,
+            encrypted: groupCipher != null,
           ),
         );
         _input.clear();
@@ -2043,6 +2085,12 @@ class _ChatScreenState extends State<ChatScreen>
           replySenderIsMine: quote?.senderIsMine ?? false,
           replyKind: quote?.kind,
           replyId: quote?.id,
+          // E2EE (v2.0.9): the lock shows exactly when the wire
+          // copy is encrypted — kind 'message' with a ready peer
+          // key. 'request' messages are never encrypted.
+          encrypted:
+              !isRequest &&
+              E2eeService.instance.isReadyFor(widget.chat.username),
           // Pending until the server's `sent` / `queued` ack arrives
           // (or the outbox flushes it) — the tick is real, not assumed.
           isSending: true,
@@ -2311,18 +2359,54 @@ class _ChatScreenState extends State<ChatScreen>
     // 2. Upload with real progress on the bubble's corner ring.
     String? mediaId;
     String? liveId;
+    // E2EE media (v2.1.0): the per-file key material + its
+    // encrypted wire string (filled below when the peer can
+    // decrypt). Requests are never encrypted.
+    String? mediaKeyMaterial;
+    String? mediaKeyWire;
     if (isLive && _liveConnected) {
       final token = AuthService.instance.token;
       if (token != null) {
         try {
           final bytes = await File(sendPath).readAsBytes();
+          // E2EE media (v2.1.0): when the peer can decrypt (key
+          // cached + my key uploaded), the file is encrypted
+          // BEFORE upload with a fresh per-file key — the server
+          // stores ciphertext only, and the key itself rides
+          // encrypted in the message envelope. A plaintext
+          // upload happens only when E2EE is unavailable.
+          List<int> uploadBytes = bytes;
+          if (!isRequest &&
+              E2eeService.instance.isReadyFor(widget.chat.username)) {
+            final material =
+                await E2eeService.generateMediaKeyMaterial();
+            mediaKeyMaterial = material;
+            mediaKeyWire = await E2eeService.instance.encryptMediaKeyFor(
+              widget.chat.username,
+              material,
+            );
+            if (mediaKeyWire != null) {
+              uploadBytes = await E2eeService.encryptMediaBytes(
+                bytes,
+                material,
+              );
+              placeholder.mediaKey = mediaKeyMaterial;
+              placeholder.encrypted = true;
+              if (mounted) setState(() {});
+            } else {
+              // The key could not be encrypted (key fetch failed
+              // between the check and now) — fall back to a
+              // plaintext upload, like a plaintext message.
+              mediaKeyMaterial = null;
+            }
+          }
           final uploadStartedAt = DateTime.now();
           placeholder.uploadProgress = 0;
           if (mounted) setState(() {});
           final uploaded = await ApiClient().uploadMedia(
             token: token,
             kind: mediaKind,
-            bytes: bytes,
+            bytes: uploadBytes,
             onProgress: (sent, total) {
               placeholder.uploadProgress = total > 0 ? sent / total : 0;
               placeholder.uploadSentBytes = sent;
@@ -2351,6 +2435,7 @@ class _ChatScreenState extends State<ChatScreen>
             replySenderIsMine: placeholder.replySenderIsMine,
             replyKind: placeholder.replyKind,
             replyId: placeholder.replyId,
+            mediaKeyWire: mediaKeyWire,
           );
           if (isRequest && liveId != null) {
             await store.markOutgoing(widget.chat.username);
@@ -2385,17 +2470,42 @@ class _ChatScreenState extends State<ChatScreen>
       if (token != null) {
         try {
           final bytes = await File(sendPath).readAsBytes();
+          // E2EE media (v2.1.0): one map for all members — the
+          // caption, the quote AND the file's key, each encrypted
+          // per member. Build it BEFORE upload: a non-null map
+          // means the file goes up as ciphertext.
+          final me = (AuthService.instance.username ?? '').toLowerCase();
+          final members = widget.chat.members
+              .where((u) => u.toLowerCase() != me)
+              .toList();
+          final material = await E2eeService.generateMediaKeyMaterial();
+          final groupCipher =
+              await E2eeService.instance.encryptGroupEnvelope(
+            members,
+            caption,
+            replyTo: placeholder.replyTo,
+            mediaKeyMaterial: material,
+          );
+          final uploadBytes = groupCipher == null
+              ? bytes
+              : await E2eeService.encryptMediaBytes(bytes, material);
+          if (groupCipher != null) {
+            placeholder.mediaKey = material;
+            placeholder.encrypted = true;
+            if (mounted) setState(() {});
+          }
           final uploaded = await ApiClient().uploadMedia(
             token: token,
             kind: mediaKind,
-            bytes: bytes,
+            bytes: uploadBytes,
           );
           mediaId = uploaded.$1;
           await ApiClient().sendGroupMessage(
             token,
             widget.chat.groupId!,
-            caption,
-            replyTo: placeholder.replyTo,
+            groupCipher?.map ?? caption,
+            // The quote rides INSIDE the map when encrypted.
+            replyTo: groupCipher == null ? placeholder.replyTo : null,
             replySenderName: placeholder.replySenderName,
             replySenderIsMine: placeholder.replySenderIsMine,
             replyKind: placeholder.replyKind,
@@ -3412,6 +3522,27 @@ class _ChatScreenState extends State<ChatScreen>
       // media id when there is one, else upload the local file
       // once and send the new id. No id and no file = text only.
       String? mediaId = isMedia ? m.mediaId : null;
+      // E2EE media (v2.1.0): a forwarded file keeps its key —
+      // re-encrypt the SAME material for the new peer. When the
+      // new peer cannot decrypt it, the ciphertext id is useless
+      // to them — drop it and re-upload the local plaintext file
+      // as a fresh plaintext id below instead.
+      String? fwdMediaKey;
+      String? fwdMediaKeyWire;
+      var fwdEncrypted = false;
+      if (isMedia && mediaId != null && m.mediaKey != null) {
+        fwdMediaKey = m.mediaKey;
+        fwdMediaKeyWire = await E2eeService.instance.encryptMediaKeyFor(
+          toUsername,
+          m.mediaKey!,
+        );
+        if (fwdMediaKeyWire != null) {
+          fwdEncrypted = true;
+        } else {
+          mediaId = null;
+          fwdMediaKey = null;
+        }
+      }
       if (isMedia &&
           mediaId == null &&
           m.filePath != null &&
@@ -3436,10 +3567,32 @@ class _ChatScreenState extends State<ChatScreen>
               fwd.fileSizeBytes = await converted.length();
             }
             final bytes = await sendFile.readAsBytes();
+            // E2EE media (v2.1.0): encrypt the file before
+            // upload when the new peer can decrypt it.
+            List<int> uploadBytes = bytes;
+            if (E2eeService.instance.isReadyFor(toUsername)) {
+              final material =
+                  await E2eeService.generateMediaKeyMaterial();
+              fwdMediaKey = material;
+              fwdMediaKeyWire =
+                  await E2eeService.instance.encryptMediaKeyFor(
+                toUsername,
+                material,
+              );
+              if (fwdMediaKeyWire != null) {
+                uploadBytes = await E2eeService.encryptMediaBytes(
+                  bytes,
+                  material,
+                );
+                fwdEncrypted = true;
+              } else {
+                fwdMediaKey = null;
+              }
+            }
             mediaId = (await ApiClient().uploadMedia(
               token: token,
               kind: mediaKind!,
-              bytes: bytes,
+              bytes: uploadBytes,
             )).$1;
           } catch (_) {
             mediaId = null;
@@ -3457,6 +3610,7 @@ class _ChatScreenState extends State<ChatScreen>
         viewOnce: m.viewOnce,
         waveform: m.waveform,
         durationSec: fwd.durationSec,
+        mediaKeyWire: fwdMediaKeyWire,
       );
       await ChatStore.instance.upsert(
         picked,
@@ -3478,6 +3632,8 @@ class _ChatScreenState extends State<ChatScreen>
           status: MessageStatus.pending,
           isSending: liveId != null,
           clientMsgId: liveId,
+          mediaKey: fwdMediaKey,
+          encrypted: fwdEncrypted,
         ),
       );
     }
@@ -3713,13 +3869,25 @@ class _ChatScreenState extends State<ChatScreen>
     }
     if (_isGroup) {
       final token = AuthService.instance.token;
+      // E2EE (v2.1.0): the sticker ref is a text message — it rides
+      // the group map like any other text (the sticker art itself
+      // is bundled in the app, not uploaded).
+      final me = (AuthService.instance.username ?? '').toLowerCase();
+      final members = widget.chat.members
+          .where((u) => u.toLowerCase() != me)
+          .toList();
+      final groupCipher = await E2eeService.instance.encryptGroupEnvelope(
+        members,
+        sticker,
+        replyTo: quote?.text,
+      );
       if (token != null && widget.chat.groupId != null) {
         try {
           await ApiClient().sendGroupMessage(
             token,
             widget.chat.groupId!,
-            sticker,
-            replyTo: quote?.text,
+            groupCipher?.map ?? sticker,
+            replyTo: groupCipher == null ? quote?.text : null,
             replySenderName: quote?.senderName,
             replySenderIsMine: quote?.senderIsMine ?? false,
             replyKind: quote?.kind,
@@ -3745,6 +3913,7 @@ class _ChatScreenState extends State<ChatScreen>
             replySenderIsMine: quote?.senderIsMine ?? false,
             replyKind: quote?.kind,
             replyId: quote?.id,
+            encrypted: groupCipher != null,
           ),
         );
         _replying = null;
@@ -4845,6 +5014,27 @@ class _ChatScreenState extends State<ChatScreen>
   /// button. When the Settings switch is OFF, the old explicit
   /// "Tap to download" button is the only state.
   Widget _downloadButton(ChatMessage m, Color fg) {
+    // E2EE media (v2.1.0): the file is ciphertext but its key
+    // could not be decrypted — never offer a download (it would
+    // burn the server's download-once copy for nothing). Say so
+    // plainly instead of a dead button.
+    if (m.mediaDecryptFailed) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.lock_rounded,
+            size: 16,
+            color: fg.withOpacity(0.6),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            'This media couldn\u2019t be decrypted.',
+            style: TextStyle(fontSize: 12, color: fg.withOpacity(0.7)),
+          ),
+        ],
+      );
+    }
     if (m.mediaUnavailable) {
       return Row(
         mainAxisSize: MainAxisSize.min,
@@ -6004,7 +6194,16 @@ class _ChatScreenState extends State<ChatScreen>
                                             ? _emojiOnlySource(m)
                                             : _groupDisplayText(m),
                                         TextStyle(
-                                          color: fg,
+                                          // E2EE (v2.0.9): a message
+                                          // that could not be
+                                          // decrypted shows its
+                                          // placeholder grey italic.
+                                          color: m.decryptFailed
+                                              ? fg.withValues(alpha: 0.6)
+                                              : fg,
+                                          fontStyle: m.decryptFailed
+                                              ? FontStyle.italic
+                                              : null,
                                           fontSize: isBigEmoji
                                               ? _bigEmojiFontSize(emojiCount)
                                               : 15,
@@ -6071,6 +6270,18 @@ class _ChatScreenState extends State<ChatScreen>
                                 mainAxisSize: MainAxisSize.max,
                                 mainAxisAlignment: MainAxisAlignment.end,
                                 children: [
+                                  // E2EE (v2.0.9/2.1.0): a small lock
+                                  // before the time proves this bubble
+                                  // travelled encrypted (text and/or
+                                  // voice file).
+                                  if (m.encrypted) ...[
+                                    Icon(
+                                      Icons.lock_rounded,
+                                      size: 11,
+                                      color: fg.withValues(alpha: 0.7),
+                                    ),
+                                    const SizedBox(width: 3),
+                                  ],
                                   Text(
                                     TimeFormat.clockLabel(m.time),
                                     style: TextStyle(
@@ -6117,6 +6328,19 @@ class _ChatScreenState extends State<ChatScreen>
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
+                                      // E2EE (v2.1.0): the lock was
+                                      // missing from this footer in
+                                      // 2.0.9 (only the voice footer
+                                      // had it) — an encrypted big
+                                      // emoji showed no lock at all.
+                                      if (m.encrypted) ...[
+                                        Icon(
+                                          Icons.lock_rounded,
+                                          size: 11,
+                                          color: fg.withValues(alpha: 0.7),
+                                        ),
+                                        const SizedBox(width: 3),
+                                      ],
                                       if (m.edited)
                                         Text(
                                           'Edited',
@@ -6163,6 +6387,20 @@ class _ChatScreenState extends State<ChatScreen>
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
+                                    // E2EE (v2.1.0): the lock was
+                                    // missing from this footer in
+                                    // 2.0.9 (only the voice footer
+                                    // had it) — encrypted text and
+                                    // uncaptioned media showed no
+                                    // lock at all.
+                                    if (m.encrypted) ...[
+                                      Icon(
+                                        Icons.lock_rounded,
+                                        size: 11,
+                                        color: fg.withValues(alpha: 0.7),
+                                      ),
+                                      const SizedBox(width: 3),
+                                    ],
                                     if (m.edited)
                                       Text(
                                         'Edited',

@@ -11,6 +11,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../config/api_config.dart';
 import '../models/models.dart';
 import 'disappearing_timer.dart';
+import 'e2ee_service.dart';
 import 'local_db.dart';
 
 /// One incoming live message (decoded from a `message` frame).
@@ -36,6 +37,17 @@ class LiveMessage {
     this.replyKind,
     this.replyId,
     this.durationSec = 0,
+    // E2EE (v2.0.9): set by ChatService on decrypt — the bubble
+    // shows a lock for [encrypted], and the "couldn't decrypt"
+    // placeholder when [decryptFailed].
+    this.encrypted = false,
+    this.decryptFailed = false,
+    // E2EE media (v2.1.0): the DECRYPTED media key material for
+    // this message's file (MediaDownloader uses it); [mediaDecryptFailed]
+    // means the file is ciphertext but its key could not be read —
+    // the bubble must not download it.
+    this.mediaKey,
+    this.mediaDecryptFailed = false,
   });
   final String fromUserId;
   final String fromUsername; // '' when the sender used the old format
@@ -90,6 +102,22 @@ class LiveMessage {
   /// receiver's bubble shows it. Before this the envelope never
   /// carried it, so every RECEIVED voice showed 0:00.
   final int durationSec;
+
+  /// E2EE (v2.0.9): the text travelled encrypted; [decryptFailed]
+  /// means the envelope could not be decrypted (text is the
+  /// placeholder, never raw ciphertext).
+  final bool encrypted;
+  final bool decryptFailed;
+
+  /// E2EE media (v2.1.0): the decrypted media key material
+  /// (base64url JSON {"k","n"}) for this message's file.
+  final String? mediaKey;
+
+  /// E2EE media (v2.1.0): the file is ciphertext but its key could
+  /// not be decrypted — the bubble shows "couldn't decrypt" and
+  /// must NOT download the file (it would burn the download-once
+  /// copy for nothing).
+  final bool mediaDecryptFailed;
 }
 
 /// A real delivery receipt from the server / recipient — never
@@ -172,6 +200,10 @@ class ChatService {
     _ackedController.stream.listen((id) {
       unawaited(LocalDb.instance.removeFromOutbox(id));
     });
+    // E2EE (v2.0.9): generate the identity keypair and upload the
+    // public key as soon as there is a token (no-op when there is
+    // none yet — _openSocket retries on every connect).
+    unawaited(E2eeService.instance.ensureOwnKey());
   }
   static final ChatService instance = ChatService._internal();
   factory ChatService() => instance;
@@ -384,6 +416,9 @@ class ChatService {
     final token = _token;
     if (token == null || token.isEmpty || _manualDisconnect) return;
     if (_connecting) return;
+    // E2EE (v2.0.9): a token exists now — retry the public-key
+    // upload when it has not happened yet (cheap no-op otherwise).
+    unawaited(E2eeService.instance.ensureOwnKey());
     _tearDownSocket();
     _connecting = true;
     _socketGeneration++;
@@ -544,9 +579,47 @@ class ChatService {
     String? replyKind,
     String? replyId,
     int durationSec = 0,
+    // E2EE media key (v2.1.0): the ALREADY ENCRYPTED wire string
+    // for the file's key (ChatScreen encrypted it before upload).
+    // Pass-through here — no crypto in send().
+    String? mediaKeyWire,
   }) {
     final id = clientMsgId ?? newClientMsgId();
     final fullChatId = chatId ?? 'live-$toUsername';
+    // E2EE (v2.0.9/2.1.0): 1-1 text/edit messages are encrypted
+    // BEFORE they reach the outbox or the socket — the server only
+    // ever sees ciphertext. Group messages and system frames go
+    // through the plaintext path below. When encryption is
+    // unavailable (peer has no key yet, offline) the message goes
+    // as plaintext, exactly as before. A media message with an
+    // empty caption still takes the encrypted path when it carries
+    // a media key — the file is ciphertext, so the key must ride
+    // encrypted too.
+    if ((kind == 'message' || kind == 'edit') &&
+        (text.isNotEmpty || mediaKeyWire != null)) {
+      unawaited(
+        _sendEncrypted(
+          id: id,
+          toUsername: toUsername,
+          text: text,
+          kind: kind,
+          mediaId: mediaId,
+          mediaKind: mediaKind,
+          fileName: fileName,
+          viewOnce: viewOnce,
+          waveform: waveform,
+          fullChatId: fullChatId,
+          replyTo: replyTo,
+          replySenderName: replySenderName,
+          replySenderIsMine: replySenderIsMine,
+          replyKind: replyKind,
+          replyId: replyId,
+          durationSec: durationSec,
+          mediaKeyWire: mediaKeyWire,
+        ),
+      );
+      return id;
+    }
     // Enqueue first, always — the outbox is the source of truth.
     unawaited(
       _enqueue(
@@ -595,6 +668,94 @@ class ChatService {
     return id;
   }
 
+  /// E2EE send path (v2.0.9): encrypt the text (+ reply quote)
+  /// for the peer, then enqueue + send the CIPHERTEXT — the
+  /// outbox row and the socket frame carry the wire string, never
+  /// plaintext. The local bubble is built by the caller from the
+  /// plaintext (see ChatScreen, which marks it encrypted when
+  /// [E2eeService.isReadyFor] is true). On encryption failure the
+  /// message goes as plaintext instead of being dropped.
+  Future<void> _sendEncrypted({
+    required String id,
+    required String toUsername,
+    required String text,
+    required String kind,
+    String? mediaId,
+    String? mediaKind,
+    String? fileName,
+    bool viewOnce = false,
+    List<double> waveform = const [],
+    required String fullChatId,
+    String? replyTo,
+    String? replySenderName,
+    bool replySenderIsMine = false,
+    String? replyKind,
+    String? replyId,
+    int durationSec = 0,
+    // E2EE media key (v2.1.0): the ALREADY ENCRYPTED wire string
+    // for the file's key — pass-through, never re-encrypted here.
+    // A null here with a non-null mediaId means plaintext media.
+    String? mediaKeyWire,
+  }) async {
+    var wireText = text;
+    String? wireReplyTo = replyTo;
+    final cipher = text.isEmpty
+        ? null
+        : await E2eeService.instance.encryptFor(
+            toUsername,
+            text,
+            replyTo: replyTo,
+          );
+    if (cipher != null) {
+      wireText = cipher.text;
+      wireReplyTo = cipher.replyTo;
+    }
+    await _enqueue(
+      id,
+      toUsername,
+      wireText,
+      kind,
+      mediaId,
+      mediaKind,
+      fileName,
+      viewOnce,
+      waveform,
+      fullChatId,
+      replyTo: wireReplyTo,
+      replySenderName: replySenderName,
+      replySenderIsMine: replySenderIsMine,
+      replyKind: replyKind,
+      replyId: replyId,
+      durationSec: durationSec,
+      mediaKey: mediaKeyWire,
+    );
+    if (_channel == null || !connected.value) return;
+    try {
+      _sendFrame(
+        id: id,
+        toUsername: toUsername,
+        text: wireText,
+        kind: kind,
+        mediaId: mediaId,
+        mediaKind: mediaKind,
+        fileName: fileName,
+        viewOnce: viewOnce,
+        waveform: waveform,
+        replyTo: wireReplyTo,
+        replySenderName: replySenderName,
+        replySenderIsMine: replySenderIsMine,
+        replyKind: replyKind,
+        replyId: replyId,
+        durationSec: durationSec,
+        mediaKey: mediaKeyWire,
+      );
+    } catch (_) {
+      // The socket died between the check and the write — the
+      // row is already in the outbox, so the reconnect flush
+      // sends it. Nothing is lost.
+    }
+  }
+
   Future<void> _enqueue(
     String id,
     String toUsername,
@@ -612,6 +773,7 @@ class ChatService {
     String? replyKind,
     String? replyId,
     int durationSec = 0,
+    String? mediaKey,
   }) {
     return LocalDb.instance.enqueue(
       OutboxMessage(
@@ -634,6 +796,7 @@ class ChatService {
         replyKind: replyKind,
         replyId: replyId,
         durationSec: durationSec,
+        mediaKey: mediaKey,
       ),
     );
   }
@@ -654,6 +817,10 @@ class ChatService {
     String? replyKind,
     String? replyId,
     int durationSec = 0,
+    // E2EE media key (v2.1.0): the already-encrypted wire string
+    // for the file's key — the receiver decrypts it with the
+    // shared key, then decrypts the downloaded file with it.
+    String? mediaKey,
   }) {
     final envelope = base64Encode(
       utf8.encode(
@@ -678,6 +845,9 @@ class ChatService {
           // Voice length (v1.4.41): the receiver's bubble shows
           // this; without it every received voice read 0:00.
           if (durationSec > 0) 'duration_sec': durationSec,
+          // E2EE media key (v2.1.0): the file on the server is
+          // ciphertext; only this (encrypted) key opens it.
+          if (mediaKey != null) 'media_key': mediaKey,
         }),
       ),
     );
@@ -720,6 +890,7 @@ class ChatService {
           replyKind: row.replyKind,
           replyId: row.replyId,
           durationSec: row.durationSec,
+          mediaKey: row.mediaKey,
         );
       } catch (_) {
         return; // stop here — retry the rest on the next reconnect.
@@ -1031,36 +1202,12 @@ class ChatService {
           }
           return;
         }
-        _incomingController.add(
-          LiveMessage(
-            fromUserId: data['from'] as String? ?? 'unknown',
-            fromUsername: decoded.$1,
-            kind: decoded.$2,
-            id: id,
-            text: decoded.$3,
-            time: DateTime.now(),
-            mediaId: decoded.$4,
-            mediaKind: decoded.$5,
-            fileName: decoded.$6,
-            groupId: decoded.$7,
-            viewOnce: decoded.$8,
-            waveform: decoded.$9,
-            replyTo: decoded.$10,
-            replySenderName: decoded.$11,
-            replySenderIsMine: decoded.$12,
-            replyKind: decoded.$13,
-            replyId: decoded.$14,
-            durationSec: decoded.$15,
-          ),
-        );
-        // Confirm receipt so the server deletes its stored copy,
-        // and tell the sender it reached this device (double tick).
-        if (id.isNotEmpty) {
-          try {
-            _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
-          } catch (_) {}
-          if (decoded.$1.isNotEmpty) sendDelivered(id, decoded.$1);
-        }
+        // E2EE (v2.0.9): decryption is async (it may fetch the
+        // sender's public key) — the emit + ack happen in
+        // [_emitIncoming] once the plaintext is ready. The ack is
+        // NOT sent here: the sender's tick must not claim delivery
+        // before this phone could actually read the message.
+        unawaited(_emitIncoming(data, id, envelope));
       case 'sent':
       case 'queued':
         final id = data['id'] as String?;
@@ -1172,6 +1319,118 @@ class ChatService {
   /// replyKind, replyId, durationSec). Old plain envelopes fall back to
   /// ('', 'message', plaintext, null, null, null, null, false, [],
   /// null, null, false, null, null, 0).
+  /// Emit an incoming 'message' frame as a [LiveMessage], after
+  /// E2EE decryption when the envelope is encrypted (v2.0.9/2.1.0).
+  /// The ack + delivered receipt are sent in every path — a
+  /// message that could not be decrypted was still delivered, so
+  /// the server must delete its stored copy and the sender must
+  /// still get its double tick. Raw ciphertext is NEVER emitted:
+  /// on decrypt failure the bubble shows a placeholder.
+  Future<void> _emitIncoming(
+    Map<String, dynamic> data,
+    String id,
+    String envelope,
+  ) async {
+    final decoded = _decodeEnvelope(envelope);
+    var text = decoded.$3;
+    var replyTo = decoded.$10;
+    String? mediaKey;
+    var encrypted = false;
+    var decryptFailed = false;
+    var mediaDecryptFailed = false;
+    final from = decoded.$1;
+    if (decoded.$2 == 'group' && E2eeService.isGroupEncrypted(text)) {
+      // Group E2EE (v2.1.0): one map for all members — take my
+      // entry and decrypt it with the 1-1 path.
+      encrypted = true;
+      try {
+        final clear = await E2eeService.instance.decryptGroupEnvelope(
+          myUsername: _myUsername,
+          senderUsername: from,
+          wire: text,
+        );
+        if (clear == null) throw const FormatException('e2ee group: empty');
+        text = clear.text;
+        replyTo = clear.replyTo;
+        mediaKey = clear.mediaKeyMaterial;
+      } catch (_) {
+        decryptFailed = true;
+        mediaDecryptFailed = true;
+        text = 'This message couldn\u2019t be decrypted.';
+        replyTo = null;
+      }
+    } else if ((decoded.$2 == 'message' || decoded.$2 == 'edit') &&
+        E2eeService.isEncrypted(text)) {
+      encrypted = true;
+      try {
+        final clear = await E2eeService.instance.decryptText(from, text);
+        if (clear != null) text = clear;
+        if (replyTo != null && E2eeService.isEncrypted(replyTo)) {
+          try {
+            replyTo = await E2eeService.instance.decryptText(from, replyTo);
+          } catch (_) {
+            replyTo = null;
+          }
+        }
+      } catch (_) {
+        decryptFailed = true;
+        text = 'This message couldn\u2019t be decrypted.';
+        replyTo = null;
+      }
+    }
+    // E2EE media key (v2.1.0, 1-1): the envelope's `media_key`
+    // field — decrypted independently of the text (an uncaptioned
+    // photo has empty text but still carries a key). A present-but-
+    // unreadable key means the file is ciphertext I cannot open:
+    // mark it so the bubble never downloads it.
+    final wireMediaKey = decoded.$16;
+    if (wireMediaKey != null && wireMediaKey.isNotEmpty) {
+      encrypted = true;
+      try {
+        mediaKey = await E2eeService.instance.decryptMediaKeyFrom(
+          from,
+          wireMediaKey,
+        );
+      } catch (_) {
+        mediaDecryptFailed = true;
+      }
+    }
+    _incomingController.add(
+      LiveMessage(
+        fromUserId: data['from'] as String? ?? 'unknown',
+        fromUsername: decoded.$1,
+        kind: decoded.$2,
+        id: id,
+        text: text,
+        time: DateTime.now(),
+        mediaId: decoded.$4,
+        mediaKind: decoded.$5,
+        fileName: decoded.$6,
+        groupId: decoded.$7,
+        viewOnce: decoded.$8,
+        waveform: decoded.$9,
+        replyTo: replyTo,
+        replySenderName: decoded.$11,
+        replySenderIsMine: decoded.$12,
+        replyKind: decoded.$13,
+        replyId: decoded.$14,
+        durationSec: decoded.$15,
+        encrypted: encrypted,
+        decryptFailed: decryptFailed,
+        mediaKey: mediaKey,
+        mediaDecryptFailed: mediaDecryptFailed,
+      ),
+    );
+    // Confirm receipt so the server deletes its stored copy,
+    // and tell the sender it reached this device (double tick).
+    if (id.isNotEmpty) {
+      try {
+        _channel?.sink.add(jsonEncode({'type': 'ack', 'id': id}));
+      } catch (_) {}
+      if (decoded.$1.isNotEmpty) sendDelivered(id, decoded.$1);
+    }
+  }
+
   (
     String,
     String,
@@ -1188,6 +1447,8 @@ class ChatService {
     String?,
     String?,
     int,
+    // E2EE media key wire string (v2.1.0) — element 16.
+    String?,
   )
   _decodeEnvelope(String envelope) {
     try {
@@ -1210,6 +1471,9 @@ class ChatService {
           j['reply_kind'] as String?,
           j['reply_id'] as String?,
           (j['duration_sec'] as num?)?.toInt() ?? 0,
+          // E2EE media key (v2.1.0): the encrypted wire string for
+          // the file's key — element 16 of the record.
+          j['media_key'] as String?,
         );
       }
       return (
@@ -1228,6 +1492,7 @@ class ChatService {
         null,
         null,
         0,
+        null,
       );
     } catch (_) {
       try {
@@ -1247,6 +1512,7 @@ class ChatService {
           null,
           null,
           0,
+          null,
         );
       } catch (_) {
         return (
@@ -1265,6 +1531,7 @@ class ChatService {
           null,
           null,
           0,
+          null,
         );
       }
     }

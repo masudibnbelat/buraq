@@ -1,7 +1,7 @@
 name: buraq
 description: "Tabut — free, fast, lightweight messaging app (live Axum API on Render). Android + Web. (Was Buraq; renamed v1.7.0. Package name stays buraq — renaming it would make updates install as a new app and wipe chats/login.)"
 publish_to: 'none'
-version: 2.0.8+145
+version: 2.0.9+147
 
 environment:
   sdk: ^3.10.0
@@ -52,6 +52,8 @@ dependencies:
   url_launcher: ^6.3.3
   wakelock_plus: ^1.8.2
   livekit_client: ^2.15.0
+  cryptography: ^2.9.0
+  flutter_secure_storage: ^11.2.0
 
 dev_dependencies:
   flutter_test:

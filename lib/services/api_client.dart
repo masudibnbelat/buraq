@@ -612,6 +612,29 @@ class ApiClient {
     'recovery_words': recoveryWords,
   }, timeout: ApiConfig.longTimeout);
 
+  /// Identity (E2EE) public keys (v2.0.9, server 1.1.4): the server
+  /// is only a directory — it stores public keys, never private
+  /// ones, and cannot decrypt anything.
+  Future<void> uploadIdentityKey(String token, String publicKeyBase64) async {
+    await _post('/keys', {'public_key': publicKeyBase64}, token: token);
+  }
+
+  /// Fetch a user's public key, or null when they have none yet
+  /// (old app version / never generated). 404 is not an error here.
+  Future<String?> fetchIdentityKey(String token, String username) async {
+    try {
+      final data = await _get(
+        '/keys/${Uri.encodeComponent(username.toLowerCase())}',
+        token: token,
+      );
+      final key = data['public_key'] as String?;
+      return (key == null || key.isEmpty) ? null : key;
+    } on ApiException catch (e) {
+      if (e.kind == ApiErrorKind.notFound) return null;
+      rethrow;
+    }
+  }
+
   Future<Map<String, dynamic>> createShare(
     String token,
     String viewerUsername,

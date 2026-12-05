@@ -116,6 +116,10 @@ class ChatMessage {
     List<String>? readBy,
     this.viewOnce = false,
     this.viewOnceOpened = false,
+    this.encrypted = false,
+    this.decryptFailed = false,
+    this.mediaKey,
+    this.mediaDecryptFailed = false,
     List<double>? waveform,
   }) : reactions = reactions ?? {},
        readBy = readBy ?? [],
@@ -254,6 +258,33 @@ class ChatMessage {
   final bool viewOnce;
   bool viewOnceOpened;
 
+  /// E2EE (v2.0.9): this message travelled encrypted (X25519 +
+  /// AES-256-GCM) — the bubble shows a lock. Persisted with the
+  /// message (messages are stored as JSON, no DB migration).
+  bool encrypted;
+
+  /// E2EE (v2.0.9): the envelope was encrypted but could not be
+  /// decrypted (peer reinstalled, tampered). Transient — the bubble
+  /// shows the "couldn't decrypt" placeholder instead; never
+  /// persisted (the ciphertext itself is never stored).
+  bool decryptFailed;
+
+  /// E2EE media key (v2.1.0): the per-file media key material
+  /// (base64url JSON {"k","n"}) for this message's file, DECRYPTED
+  /// — it is what MediaDownloader uses to decrypt the downloaded
+  /// bytes. Persisted with the message (the phone's own storage is
+  /// trusted); null for plaintext media and for text messages.
+  /// For my own sent media this is the key I generated at send time
+  /// (so a forward can re-encrypt it for the next recipient).
+  String? mediaKey;
+
+  /// E2EE (v2.1.0): the file is ciphertext but its key could not
+  /// be decrypted (my map entry missing / wrong key). Transient —
+  /// the bubble shows "couldn't decrypt" and never downloads the
+  /// file (downloading would burn the server's download-once copy
+  /// for nothing).
+  bool mediaDecryptFailed;
+
   /// Voice waveform: the mic levels (0..1) sampled while recording,
   /// sent with the message so the bubble draws the real WhatsApp
   /// waveform instead of a plain line. Empty for non-voice messages
@@ -290,6 +321,8 @@ class ChatMessage {
     'mediaUnavailable': mediaUnavailable,
     'viewOnce': viewOnce,
     'viewOnceOpened': viewOnceOpened,
+    'encrypted': encrypted,
+    'mediaKey': mediaKey,
     'waveform': waveform,
   };
 
@@ -343,6 +376,8 @@ class ChatMessage {
       mediaUnavailable: j['mediaUnavailable'] as bool? ?? false,
       viewOnce: j['viewOnce'] as bool? ?? false,
       viewOnceOpened: j['viewOnceOpened'] as bool? ?? false,
+      encrypted: j['encrypted'] as bool? ?? false,
+      mediaKey: j['mediaKey'] as String?,
       waveform:
           (j['waveform'] as List?)
               ?.map((e) => (e as num).toDouble())
