@@ -6584,13 +6584,16 @@ class _ChatScreenState extends State<ChatScreen>
                                 ),
                               )
                             else if (m.kind != MessageKind.voice)
-                              // v2.5.10: voice bubbles already carry their own
-                              // footer inside VoiceBubble, so this generic
-                              // footer must NOT render for them (it made the
-                              // lock + time + ticks show twice).
                               // Ticks are REAL only (see MessageStatus): pending =
                               // clock, sent = single tick (server ack), delivered =
                               // double tick, read = two SOLID/filled ticks (v1.4.43).
+                              // v2.6.0: voice is EXCLUDED here — VoiceBubble
+                              // already shows lock + time + ticks at the end
+                              // of its own size row (v2.5.9), so this footer
+                              // rendered the SAME time + ticks a second time
+                              // below it (the doubled 17:42 the user circled).
+                              // The full-timestamp expand below still applies
+                              // to voice (it is a separate widget).
                               // v1.6.18: time + tick are ALWAYS visible at the
                               // bottom-RIGHT (same as the voice footer above) —
                               // the old min-size row stranded the tick at the

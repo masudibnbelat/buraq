@@ -1,0 +1,19 @@
+<!-- Location: android/app/src/main/res/xml/filepaths_app.xml -->
+<!-- FileProvider paths for the in-app updater: the APK is downloaded
+     to the app cache dir (getTemporaryDirectory), so cache-path is
+     what the installer needs. files-path is included as a fallback.
+     v2.6.0: this file MUST keep its own name (filepaths_app, not
+     filepaths) — open_filex declares its own provider with
+     @xml/filepaths, and an app resource of the same name OVERRIDES
+     the library's at merge time. When this file was called
+     filepaths.xml, open_filex's provider silently got ONLY
+     cache-path + files-path (no root-path, no external-path), so
+     opening any file under app_flutter/ failed with "Failed to
+     find configured root that contains /data/data/.../app_flutter/
+     media/....pdf" — every sent/received document was unopenable.
+     With the rename, open_filex gets its own full paths back
+     (including root-path) and documents open again. -->
+<paths>
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+</paths>

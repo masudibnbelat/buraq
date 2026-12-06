@@ -1024,7 +1024,7 @@ class AppUpdater {
   /// of the open_file_plus plugin: that plugin still uses the old
   /// v1 embedding (`PluginRegistry.Registrar`), which Flutter 3.50
   /// removed — the build failed on it. No plugin needed: the app's
-  /// own FileProvider (AndroidManifest + res/xml/filepaths.xml)
+  /// own FileProvider (AndroidManifest + res/xml/filepaths_app.xml)
   /// shares the APK with the installer.
   static const _installChannel = MethodChannel('burak/install');
 
