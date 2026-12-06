@@ -547,6 +547,33 @@ class StoryService {
     return bytes;
   }
 
+  /// Bytes of a photo story straight from disk, no network and no
+  /// shared in-flight future (v2.5.5): the viewer watchdog's
+  /// rescue path. The final cache file when the download renamed
+  /// it, else the part file — at 100% progress the part file
+  /// already holds every byte, so a future stuck after the last
+  /// chunk must never keep the photo hidden. Null when neither
+  /// file holds usable bytes.
+  static Future<Uint8List?> cachedOrPartialPhotoBytes(
+    ServerStory story,
+  ) async {
+    final finalFile = await _cacheFile(story, '.bin');
+    try {
+      if (await finalFile.exists()) {
+        final bytes = await finalFile.readAsBytes();
+        if (bytes.isNotEmpty) return bytes;
+      }
+    } catch (_) {}
+    final part = await _partFile(story);
+    try {
+      if (await part.exists()) {
+        final bytes = await part.readAsBytes();
+        if (bytes.isNotEmpty) return bytes;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   /// Thumbnail bytes for a photo story (v2.0.8, server 1.1.3):
   /// GET /stories/:id/thumb — the 360px JPEG the server makes at
   /// post time (~20-40 KB). The grid used to download the WHOLE

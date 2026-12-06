@@ -2800,6 +2800,13 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   // was wiped by a redeploy while the story row survived (fixed
   // server-side in 0.6.8 by backing story media up like avatars).
   String? _mediaError;
+  // v2.5.5 — stuck-after-100% watchdog: the viewer's download
+  // future can stall AFTER the last byte arrives (user's video
+  // 2026-12-06 11:01: the log proved all 35,044 bytes arrived,
+  // yet the viewer sat on "Loading… 100%" for 5+ s). The timer
+  // fires only once progress hits 100% and the spinner is still
+  // up 4 s later, so a slow download is never interrupted.
+  Timer? _stuckTimer;
 
   ServerStory get _story => widget.author.stories[_index];
   String? get _token => AuthService.instance.token;
@@ -2837,6 +2844,43 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     return 'Could not load this story.';
   }
 
+  /// Rescue for the stuck-after-100% viewer (see _stuckTimer):
+  /// if the download future never settles although every byte
+  /// arrived, the complete file is already on disk — read it
+  /// straight from the cache (final file, else the part file)
+  /// instead of waiting on the stuck future, and log it, so the
+  /// next logcat names the step that stuck instead of guessing.
+  void _armStuckWatchdog(ServerStory story) {
+    _stuckTimer?.cancel();
+    _stuckTimer = Timer(const Duration(seconds: 4), () async {
+      if (!mounted || !_loading) return;
+      print(
+        'Tabut story: watchdog fired for ${story.id} — '
+        '100% shown but still loading',
+      );
+      final rescued = await StoryService.cachedOrPartialPhotoBytes(
+        story,
+      );
+      if (!mounted) return;
+      if (rescued != null && rescued.isNotEmpty) {
+        print(
+          'Tabut story: watchdog rescued ${story.id} '
+          '(${rescued.length} bytes from disk)',
+        );
+        setState(() {
+          _bytes = rescued;
+          _loading = false;
+        });
+      } else {
+        print('Tabut story: watchdog found no usable bytes for ${story.id}');
+        setState(() {
+          _mediaError = 'Could not load this story.';
+          _loading = false;
+        });
+      }
+    });
+  }
+
   Future<void> _openCurrent() async {
     final token = _token;
     final story = _story;
@@ -2867,9 +2911,19 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                   story,
                   onProgress: (p) {
                     if (mounted) setState(() => _progress = p);
+                    // v2.5.5: all bytes arrived — if the spinner
+                    // is still up 4 s from now, the future after
+                    // the last chunk is stuck; the watchdog reads
+                    // the complete file straight from disk.
+                    if (p >= 1.0) _armStuckWatchdog(story);
                   },
                 )
                 .timeout(const Duration(seconds: 180));
+            _stuckTimer?.cancel();
+            print(
+              'Tabut story: viewer download returned '
+              'id=${story.id} bytes=${b.length}',
+            );
             if (!mounted) return;
             setState(() => _bytes = b);
           } else {
@@ -2907,6 +2961,8 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
             } catch (_) {}
           }
         } catch (e) {
+          _stuckTimer?.cancel();
+          print('Tabut story: viewer load failed id=${story.id}: $e');
           // v2.0.5: drop this story's cached media on failure,
           // so Retry re-downloads instead of re-reading the same
           // bad / empty cache file and failing the same way.
@@ -2944,6 +3000,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   void _go(int delta) {
     final next = _index + delta;
     if (next < 0 || next >= widget.author.stories.length) return;
+    _stuckTimer?.cancel();
     setState(() => _index = next);
     _openCurrent();
   }
@@ -3020,6 +3077,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
 
   @override
   void dispose() {
+    _stuckTimer?.cancel();
     // v2.0.6: safe dispose (see _disposeVideo) — a bare dispose
     // here crashed the viewer black when a video was still
     // initialising.

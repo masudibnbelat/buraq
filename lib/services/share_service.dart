@@ -443,6 +443,11 @@ class ShareService {
     try {
       final created = await _createSession(peerUsername ?? '', kind);
       session = created;
+      // v2.5.4 — DIAGNOSTICS (print, release-visible): the share
+      // failed on the phone with no log line saying which hop —
+      // the viewer just waited. Each hop now prints once, so one
+      // logcat names the failing step.
+      print('Tabut share: session created room=${created.roomId} kind=$kind');
       // Join the LiveKit room FIRST (token + E2EE from the share
       // password), then publish — a viewer joining a second
       // later already finds the host's tracks waiting.
@@ -511,6 +516,7 @@ class ShareService {
     if (url.isEmpty || token.isEmpty) {
       throw ShareException('Share server did not answer. Try again.');
     }
+    print('Tabut share: token ok room=${data['room']} url=$url');
     _hostUsername = host;
     await _connectWithToken(url: url, token: token, password: password);
   }
@@ -558,6 +564,10 @@ class ShareService {
       if (track is! lk.LocalVideoTrack) {
         throw ShareException('Screen capture did not start. Try again.');
       }
+      print(
+        'Tabut share: published screen track '
+        'muted=${track.mediaStreamTrack.muted}',
+      );
       _localVideoTrack = track;
       localRenderer.srcObject = track.mediaStream;
       _watchLocalVideoEnded(track);
@@ -570,6 +580,10 @@ class ShareService {
           'Could not open the camera. Check the camera permission.',
         );
       }
+      print(
+        'Tabut share: published camera track '
+        'muted=${track.mediaStreamTrack.muted}',
+      );
       _localVideoTrack = track;
       localRenderer.srcObject = track.mediaStream;
       _watchLocalVideoEnded(track);
@@ -583,6 +597,7 @@ class ShareService {
   void _watchLocalVideoEnded(lk.LocalVideoTrack track) {
     try {
       track.mediaStreamTrack.onEnded = () {
+        print('Tabut share: local video track ended by OS');
         if (!_roleIsHost || state.value != ShareState.live) return;
         if (kind == ShareKind.screen) {
           unawaited(stopShare());
@@ -757,7 +772,9 @@ class ShareService {
     _roomEventsSub = room.events.listen(_onRoomEvent);
     try {
       await room.connect(url, token);
+      print('Tabut share: LiveKit connected');
     } catch (e) {
+      print('Tabut share: LiveKit connect failed: $e');
       await _roomEventsSub?.call();
       _roomEventsSub = null;
       _room = null;
@@ -1036,13 +1053,16 @@ class ShareService {
     } else if (event is lk.ParticipantDisconnectedEvent) {
       _onParticipantLeft(event.participant);
     } else if (event is lk.RoomDisconnectedEvent) {
+      print('Tabut share: LiveKit room disconnected');
       if (state.value == ShareState.live ||
           state.value == ShareState.starting) {
         unawaited(_endFromRoom());
       }
     } else if (event is lk.RoomReconnectingEvent) {
+      print('Tabut share: LiveKit reconnecting…');
       reconnecting.value = true;
     } else if (event is lk.RoomReconnectedEvent) {
+      print('Tabut share: LiveKit reconnected');
       reconnecting.value = false;
     }
   }
@@ -1072,6 +1092,7 @@ class ShareService {
   /// after reconnects). Viewer: end quietly. Host: the share is
   /// dead — end with an error and revoke the link.
   Future<void> _endFromRoom() async {
+    print('Tabut share: ending from room (host=$_roleIsHost state=${state.value})');
     if (_roleIsHost) {
       lastError = 'Connection lost. Check your connection and try again.';
       state.value = ShareState.error;
@@ -1223,11 +1244,24 @@ class ShareService {
       if (track == null) return;
       final muted = track.muted == true;
       if (!muted) {
+        if (_mutedPolls > 0) {
+          print(
+            'Tabut share: watchdog — track unmuted after '
+            '$_mutedPolls muted polls',
+          );
+        }
         _mutedPolls = 0;
         return;
       }
       _mutedPolls++;
+      if (_mutedPolls == 1) {
+        print('Tabut share: watchdog — track muted (poll 1/2)');
+      }
       if (_mutedPolls < 2) return;
+      print(
+        'Tabut share: watchdog — track muted twice, '
+        '${kind == ShareKind.camera ? 're-capturing camera' : 'stopping screen share'}',
+      );
       _mutedPolls = 0;
       if (kind == ShareKind.camera) {
         await _recaptureCamera();
