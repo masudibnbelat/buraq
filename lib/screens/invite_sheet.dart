@@ -93,11 +93,22 @@ class _QrModal extends StatelessWidget {
                   version: QrVersions.auto,
                   size: 210,
                   backgroundColor: Colors.white,
-                  embeddedImage: const AssetImage('assets/app_logo.png'),
+                  embeddedImage: const AssetImage('assets/app_logo_qr.png'),
                   embeddedImageStyle: const QrEmbeddedImageStyle(
                     size: Size(48, 48),
                   ),
                 ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            // v2.5.8: the username is back under the QR (it used
+            // to show here) — the QR alone does not say whose it is.
+            Text(
+              '@${AuthService.instance.username ?? 'you'}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
               ),
             ),
             const SizedBox(height: 16),
@@ -267,6 +278,13 @@ class _InviteSheetState extends State<InviteSheet> {
                     version: QrVersions.auto,
                     size: 190,
                     backgroundColor: Colors.white,
+                    // v2.5.8: app logo in the centre (white-backed
+                    // tile asset, so the black logo reads on the
+                    // black modules) — same as the settings QR.
+                    embeddedImage: const AssetImage('assets/app_logo_qr.png'),
+                    embeddedImageStyle: const QrEmbeddedImageStyle(
+                      size: Size(48, 48),
+                    ),
                   ),
                 ),
               ),

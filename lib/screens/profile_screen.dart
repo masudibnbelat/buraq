@@ -1026,6 +1026,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   version: QrVersions.auto,
                   size: 200,
                   backgroundColor: Colors.white,
+                  // v2.5.8: app logo in the centre (white-backed
+                  // tile asset, so the black logo reads on the
+                  // black modules) — same as the other QRs.
+                  embeddedImage: const AssetImage('assets/app_logo_qr.png'),
+                  embeddedImageStyle: const QrEmbeddedImageStyle(
+                    size: Size(48, 48),
+                  ),
                 ),
               ),
               const SizedBox(height: 16),

@@ -249,11 +249,12 @@ class _HomeScreenState extends State<HomeScreen> {
     return GestureDetector(
       onTap: () {
         setState(() => _tab = index);
-        // Tapping Chats (v1.8.7): leaving the vault locks it —
-        // the vault is an overlay inside the Chats tab, so the
-        // tab tap is the way out of it. A no-op when the vault
+        // Tapping Chats (v2.5.7): every arrival on the Chats
+        // tab lands on the plain inbox — All filter + search
+        // cleared (resetToInbox also closes the vault, v1.8.7:
+        // leaving the vault locks it). A no-op when the vault
         // is not open.
-        if (index == 0) _chatListKey.currentState?.closeBlackHole();
+        if (index == 0) _chatListKey.currentState?.resetToInbox();
         // Tapping Settings (re-)opens it at the top (v1.4.5).
         if (index == 2) _settingsScrollSignal.value++;
       },
@@ -453,6 +454,23 @@ class _ChatListPageState extends State<ChatListPage>
   void _scrollToTopOnce() {
     if (_didFirstScroll) return;
     _didFirstScroll = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_listController.hasClients) return;
+      if (_listController.offset <= 0) return;
+      _listController.animateTo(
+        0,
+        duration: const Duration(milliseconds: 400),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
+  /// Glide to the top on EVERY arrival at the inbox (v2.5.8) —
+  /// warm resume, Chats-tab tap, back from a pushed screen — so
+  /// the newest chats and their typing dots are always in view.
+  /// Unlike [_scrollToTopOnce] this is not once-only. A no-op
+  /// when already at the top or before the list lays out.
+  void _scrollToTopForced() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_listController.hasClients) return;
       if (_listController.offset <= 0) return;
@@ -879,7 +897,13 @@ class _ChatListPageState extends State<ChatListPage>
     // at once instead of waiting for an accept / reconnect /
     // restart. Cheap + idempotent (guarded by _reloadSeq), and
     // _openChat's own reload after this is a harmless duplicate.
-    if (mounted) unawaited(_reloadFromStore());
+    // (v2.5.7) Coming back to Chats also resets the inbox —
+    // All filter + search cleared — so the list is never left
+    // sitting on a stale filter from wherever the user was.
+    if (mounted) {
+      resetToInbox();
+      unawaited(_reloadFromStore());
+    }
   }
 
   @override
@@ -2666,6 +2690,10 @@ class _ChatListPageState extends State<ChatListPage>
     if (_filter != _InboxFilter.all) {
       setState(() => _filter = _InboxFilter.all);
     }
+    // v2.5.8: every arrival glides to the top (newest chats +
+    // typing dots) — the once-only first-launch glide above is
+    // not enough for a resume or a tab tap.
+    _scrollToTopForced();
   }
 
   void _clearSearch() {

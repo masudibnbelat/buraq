@@ -944,15 +944,6 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: 4),
-              Text(
-                link,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13,
-                  color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                ),
-              ),
               const SizedBox(height: 16),
               Container(
                 padding: const EdgeInsets.all(12),
@@ -965,7 +956,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                   version: QrVersions.auto,
                   size: 200,
                   backgroundColor: Colors.white,
-                  embeddedImage: const AssetImage('assets/app_logo.png'),
+                  embeddedImage: const AssetImage('assets/app_logo_qr.png'),
                   embeddedImageStyle: const QrEmbeddedImageStyle(
                     size: Size(48, 48),
                   ),

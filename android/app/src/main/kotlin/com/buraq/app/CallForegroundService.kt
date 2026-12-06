@@ -108,7 +108,7 @@ class CallForegroundService : Service() {
                     "Ongoing call",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "Shown while you are on a Buraq call"
+                    description = "Shown while you are on a Tabut call"
                 }
                 manager.createNotificationChannel(channel)
             }
@@ -116,7 +116,7 @@ class CallForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_call)
             .setContentTitle("On a call")
-            .setContentText("Buraq call in progress — tap to return")
+            .setContentText("Tabut call in progress — tap to return")
             .setContentIntent(
                 PendingIntent.getActivity(
                     this,

@@ -196,9 +196,9 @@ class MediaProjectionService : Service() {
             )
             .setContentText(
                 when (kind) {
-                    "camera" -> "Buraq is sharing your camera — tap Stop to end"
-                    "microphone" -> "Buraq is sharing your microphone — tap Stop to end"
-                    else -> "Buraq is sharing your screen — tap Stop to end"
+                    "camera" -> "Tabut is sharing your camera — tap Stop to end"
+                    "microphone" -> "Tabut is sharing your microphone — tap Stop to end"
+                    else -> "Tabut is sharing your screen — tap Stop to end"
                 },
             )
             .setContentIntent(openIntent)

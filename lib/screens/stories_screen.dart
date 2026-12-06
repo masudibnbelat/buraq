@@ -1659,13 +1659,12 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Story'),
-          // v2.0.5: settings gear at the right of the title —
-          // per-kind default audience (Text / Photo / Video:
-          // Friends or Specific contacts), set once here instead
-          // of choosing it on every Add to story.
+          // v2.5.8: 3-dot icon at the right of the title — same
+          // Story settings sheet, only the icon changed (the
+          // gear is gone; the action is identical).
           actions: [
             IconButton(
-              icon: const Icon(Icons.settings_rounded),
+              icon: const Icon(Icons.more_vert_rounded),
               tooltip: 'Story settings',
               onPressed: () => StoryComposer.showSettingsSheet(context),
             ),

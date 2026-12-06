@@ -1036,20 +1036,27 @@ class _SignalCloneAppState extends State<SignalCloneApp>
       // wherever the user was (Settings tab, a Request filter, a
       // pushed chat), reopening shows the Chats list, All filter.
       // Cold start already does this (Home mounts at tab 0);
-      // this is the warm-resume path. Skipped while a call or a
-      // share is live (popping their screen would kill them) and
-      // when the app was never backgrounded at all.
+      // this is the warm-resume path. Skipped while a call is
+      // live (popping the call screen would kill it) and when
+      // the app was never backgrounded at all.
+      // v2.5.7: NO LONGER skipped while a share is live. The
+      // old guard assumed popping the ShareScreen would kill
+      // the share — it does not: the host keeps sharing in the
+      // background on the foreground service (ShareScreen's
+      // PopScope, v2.0.6 — leaving is the same as pressing
+      // back), a viewer leaving ends only their own viewing,
+      // and the share is stopped from its notification or
+      // re-opened from the Chats menu. So a resume from the
+      // share screen lands on Chats, All filter, with the
+      // share still running behind it.
       if (_wasBackgrounded && _loggedIn) {
         _wasBackgrounded = false;
         final callStatus = CallService.instance.status.value;
-        final shareState = ShareService.instance.state.value;
         final inCall =
             callStatus == CallStatus.calling ||
             callStatus == CallStatus.connected ||
             callStatus == CallStatus.incoming;
-        final sharing =
-            shareState == ShareState.live || shareState == ShareState.starting;
-        if (!inCall && !sharing) {
+        if (!inCall) {
           navigatorKey.currentState?.popUntil((r) => r.isFirst);
           HomeScreen.requestResetToChats();
         }
