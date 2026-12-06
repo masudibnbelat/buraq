@@ -106,7 +106,12 @@ class _DocumentPickerScreenState extends State<DocumentPickerScreen>
   Future<void> _openAllFilesSettings() async {
     _waitingForSettings = true;
     try {
-      await _channel.invokeMethod<bool>('requestAllFilesAccess');
+      // v2.6.2: if the system screen could not be opened at all,
+      // clear the flag so a later resume does not trigger a
+      // spurious re-scan.
+      final opened =
+          await _channel.invokeMethod<bool>('requestAllFilesAccess') ?? false;
+      if (!opened) _waitingForSettings = false;
     } catch (_) {
       _waitingForSettings = false;
     }

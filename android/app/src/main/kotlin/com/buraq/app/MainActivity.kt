@@ -14,6 +14,7 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Rational
@@ -546,6 +547,56 @@ class MainActivity : FlutterActivity() {
                         } catch (e: Exception) {
                             result.success(false)
                         }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        // Document Manager (channel "burak/storage", v2.6.2): the
+        // Dart side (document_picker_screen.dart) has called these
+        // two methods since v2.5.9, but no native handler ever
+        // existed — every call threw MissingPluginException, Dart
+        // caught it as "no access", and the Documents screen sat
+        // on its empty state forever ("Allow file access" opened
+        // nothing, "Check again" re-checked the same false).
+        // hasAllFilesAccess: Android 10 and below need no special
+        // access (scoped storage starts at 11), so true there.
+        // requestAllFilesAccess: opens the system "All files
+        // access" page for Tabut; the Dart lifecycle observer
+        // re-checks and scans when the user comes back.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/storage")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "hasAllFilesAccess" -> {
+                        try {
+                            val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+                                Environment.isExternalStorageManager()
+                            result.success(granted)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "requestAllFilesAccess" -> {
+                        val intents = listOf(
+                            Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:$packageName"),
+                            ),
+                            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:$packageName")
+                            },
+                        )
+                        var opened = false
+                        for (intent in intents) {
+                            try {
+                                startActivity(intent)
+                                opened = true
+                                break
+                            } catch (e: Exception) {
+                                // Try the next fallback.
+                            }
+                        }
+                        result.success(opened)
                     }
                     else -> result.notImplemented()
                 }
