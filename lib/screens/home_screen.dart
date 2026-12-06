@@ -1409,6 +1409,10 @@ class _ChatListPageState extends State<ChatListPage>
   /// the reload's list, and setState runs only when something
   /// actually changed. A stale run (see _reloadSeq) changes
   /// nothing.
+  ///
+  /// v2.5.1: the merge is a UNION, not a replace — a cached
+  /// group the server list omits stays (see the merge below).
+  /// The server list only ever updates or adds groups now.
   Future<void> _loadGroupsInBackground([int? seq]) async {
     final token = AuthService.instance.token;
     if (token == null) return;
@@ -1527,7 +1531,32 @@ class _ChatListPageState extends State<ChatListPage>
     // One ordering rule, same as _reloadFromStore: newest first.
     // The old code appended groups at the end regardless of time,
     // so the list re-sorted itself after every group refresh.
-    final merged = [..._chats.where((c) => !c.isGroup), ...groupChats]
+    //
+    // v2.5.1 — UNION MERGE, never a replace (user's video,
+    // 2026-12-06 06:11): the first launch showed EEE + Hudai
+    // from the SQLite cache, but the second launch showed only
+    // "Note to self" — the background /groups/mine refresh had
+    // returned fewer groups than the cache (empty list on a
+    // waking / wrong-DB server) and the old merge
+    // `[...nonGroups, ...serverGroups]` dropped every cached
+    // group the server did not mention. A group leaves this
+    // list only when the user deletes it locally
+    // (deleted_group_chats_v1, already filtered above) — never
+    // because a server list omitted it. So: cached groups stay
+    // unless the server has a fresher row for them; server
+    // groups with no cached row are added.
+    final byId = <String, ChatItem>{
+      for (final g in groupChats) g.id: g,
+    };
+    final keptGroups = <ChatItem>[];
+    for (final c in _chats.where((c) => c.isGroup)) {
+      if (_deletedGroupIds.contains(c.id)) continue;
+      keptGroups.add(byId[c.id] ?? c);
+    }
+    for (final g in groupChats) {
+      if (!keptGroups.any((c) => c.id == g.id)) keptGroups.add(g);
+    }
+    final merged = [..._chats.where((c) => !c.isGroup), ...keptGroups]
       ..sort((a, b) => b.time.compareTo(a.time));
     // No-op when nothing changed: no rebuild, no scroll jump, no
     // flicker. The Pinned/Note-to-self section is built in build()

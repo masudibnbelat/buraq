@@ -240,10 +240,10 @@ class StoryService {
       LinkedHashMap<String, Uint8List>();
   static const _memMax = 8;
 
-  /// Downloads in flight, by story id — the thumb and the viewer
-  /// asking for the same story at the same time share one download
-  /// instead of fetching the same bytes twice.
-  static final Map<String, Future<Uint8List>> _inFlight = {};
+  /// Downloads in flight, by story id + file kind — the thumb and
+  /// the viewer asking for the same story at the same time share
+  /// one download instead of fetching the same bytes twice.
+  static final Map<String, Future<File>> _inFlight = {};
 
   static String _safeId(String id) =>
       id.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
@@ -252,6 +252,15 @@ class StoryService {
     final dir = await getTemporaryDirectory();
     return File('${dir.path}/story_media/${_safeId(story.id)}$ext');
   }
+
+  /// Partial download for one story (v2.5.0): bytes already fetched
+  /// survive a timeout, a closed viewer or a lost connection, so
+  /// the next open resumes where the last one stopped instead of
+  /// starting from byte 0. A story file is immutable per id, so a
+  /// prefix can never go stale — only a 404/403/416 (media gone)
+  /// drops it. Lives next to the finished cache files.
+  static Future<File> _partFile(ServerStory story) =>
+      _cacheFile(story, '.part');
 
   static void _rememberPhoto(String id, Uint8List bytes) {
     _photoMem.remove(id);
@@ -268,29 +277,34 @@ class StoryService {
   static int _activeDownloads = 0;
 
   /// One network fetch, shared by concurrent callers for the same
-  /// story id. The entry is dropped when it settles so a later
-  /// retry (after a failure) can fetch again.
-  static Future<Uint8List> _download(
+  /// story id + kind. The entry is dropped when it settles so a
+  /// later retry (after a failure) can fetch again — and a retry
+  /// resumes from the kept partial file (see _fetchToFile).
+  static Future<File> _downloadToFile(
     String token,
-    ServerStory story, {
+    ServerStory story,
+    String finalExt, {
     void Function(double)? onProgress,
   }) {
-    final existing = _inFlight[story.id];
+    final key = '${story.id}$finalExt';
+    final existing = _inFlight[key];
     if (existing != null) return existing;
     // whenComplete runs on success AND failure, and the returned
     // future still carries the original value/error to its awaiters.
-    final fut = _fetchBytesWithSlot(
+    final fut = _fetchToFileWithSlot(
       token,
       story,
+      finalExt,
       onProgress: onProgress,
-    ).whenComplete(() => _inFlight.remove(story.id));
-    _inFlight[story.id] = fut;
+    ).whenComplete(() => _inFlight.remove(key));
+    _inFlight[key] = fut;
     return fut;
   }
 
-  static Future<Uint8List> _fetchBytesWithSlot(
+  static Future<File> _fetchToFileWithSlot(
     String token,
-    ServerStory story, {
+    ServerStory story,
+    String finalExt, {
     void Function(double)? onProgress,
   }) async {
     while (_activeDownloads >= 2) {
@@ -298,60 +312,161 @@ class StoryService {
     }
     _activeDownloads++;
     try {
-      return await _fetchBytes(token, story, onProgress: onProgress);
+      return await _fetchToFile(token, story, finalExt, onProgress: onProgress);
     } finally {
       _activeDownloads--;
     }
   }
 
-  /// Streamed download (v2.0.6): `http.get` buffers the whole body
-  /// and its 60 s timeout killed a 200–500 KB photo on the user's
-  /// ~5 KB/s mobile data before it could finish — the viewer sat
-  /// on "Loading…" and the thumb stayed a placeholder. Streaming
-  /// reads chunk by chunk with a 180 s total cap and reports
-  /// progress, so a slow download finishes instead of failing.
-  static Future<Uint8List> _fetchBytes(
+  /// Streamed download straight to a file (v2.5.0, replaces the
+  /// v2.0.6 in-memory `_fetchBytes`):
+  ///
+  /// * RESUME — every chunk is appended to `<id>.part` as it
+  ///   arrives, and the next attempt sends `Range: bytes=<part>-`
+  ///   (server 1.1.8 answers 206 with `Content-Range`). The old
+  ///   code threw the whole download away on the viewer's 180 s
+  ///   timeout and started again from 0 — at ~3 KB/s a file over
+  ///   ~540 KB (180 s × 3 KB/s) could NEVER finish: a 720p video
+  ///   (2–5 MB) climbed to ~20% and timed out, forever. Now each
+  ///   attempt adds ~540 KB and the progress % keeps climbing
+  ///   across opens/retries instead of restarting.
+  /// * NO WHOLE FILE IN RAM — the old code held the entire video
+  ///   in a `List<int>` before writing it out; a video now streams
+  ///   to disk chunk by chunk.
+  /// * The 180 s cap is per chunk gap (a stalled stream still
+  ///   fails), not a cap on the whole download any more — the
+  ///   viewer still applies its own 180 s attempt timeout, but
+  ///   that no longer loses progress.
+  /// * An old server (pre-1.1.8) ignores Range and answers 200 —
+  ///   the partial file is dropped and the download restarts from
+  ///   0, exactly the old behaviour. A 416 (part longer than the
+  ///   file) drops the part and retries once from 0.
+  static Future<File> _fetchToFile(
     String token,
-    ServerStory story, {
+    ServerStory story,
+    String finalExt, {
     void Function(double)? onProgress,
   }) async {
     final url = story.mediaUrl.startsWith('http')
         ? story.mediaUrl
         : '${ApiConfig.baseUrl}${story.mediaUrl}';
-    final client = http.Client();
+    final part = await _partFile(story);
+    final finalFile = await _cacheFile(story, finalExt);
+    await finalFile.parent.create(recursive: true);
+    var resumeFrom = 0;
     try {
-      final req = http.Request('GET', Uri.parse(url));
-      req.headers['Authorization'] = 'Bearer $token';
-      final res = await client.send(req).timeout(const Duration(seconds: 180));
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw ApiException(
-          'Could not load story media (${res.statusCode}).',
-          kind: ApiErrorKind.serverError,
-        );
-      }
-      final total = res.contentLength ?? -1;
-      final bytes = <int>[];
-      await for (final chunk in res.stream.timeout(
-        const Duration(seconds: 180),
-      )) {
-        bytes.addAll(chunk);
-        if (total > 0 && onProgress != null) {
-          onProgress(bytes.length / total);
-        }
-      }
-      // v2.0.5: an empty 200 must never be cached — the old code
-      // stored 0-byte media, and every later open read that empty
-      // file back as if the story had loaded.
-      if (bytes.isEmpty) {
-        throw ApiException(
-          'Story media is empty on the server.',
-          kind: ApiErrorKind.serverError,
-        );
-      }
-      return Uint8List.fromList(bytes);
-    } finally {
-      client.close();
+      if (await part.exists()) resumeFrom = await part.length();
+    } catch (_) {
+      resumeFrom = 0;
     }
+    // One retry from scratch when the server says the saved range
+    // is unsatisfiable (416) — the file changed under us.
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final client = http.Client();
+      RandomAccessFile? raf;
+      try {
+        final req = http.Request('GET', Uri.parse(url));
+        req.headers['Authorization'] = 'Bearer $token';
+        if (resumeFrom > 0) {
+          req.headers['Range'] = 'bytes=$resumeFrom-';
+        }
+        final res = await client
+            .send(req)
+            .timeout(const Duration(seconds: 180));
+        if (res.statusCode == 416) {
+          try {
+            await part.delete();
+          } catch (_) {}
+          resumeFrom = 0;
+          continue;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          // Media gone / not shared with me: the saved prefix can
+          // never complete — drop it so a later open retries clean.
+          if (res.statusCode == 404 || res.statusCode == 403) {
+            try {
+              await part.delete();
+            } catch (_) {}
+          }
+          throw ApiException(
+            'Could not load story media (${res.statusCode}).',
+            kind: ApiErrorKind.serverError,
+          );
+        }
+        final resumed = res.statusCode == 206 && resumeFrom > 0;
+        if (!resumed && resumeFrom > 0) {
+          // Old server: Range ignored, full body coming — the old
+          // prefix is not a prefix of this body, drop it.
+          try {
+            await part.delete();
+          } catch (_) {}
+          resumeFrom = 0;
+        }
+        var total = -1;
+        final contentRange = res.headers['content-range'];
+        if (contentRange != null) {
+          final m = RegExp(
+            r'bytes \d+-\d+/(\d+)',
+          ).firstMatch(contentRange);
+          if (m != null) total = int.tryParse(m.group(1)!) ?? -1;
+        }
+        if (total <= 0) {
+          final len = res.contentLength ?? -1;
+          total = len > 0 ? len + resumeFrom : -1;
+        }
+        var received = 0;
+        raf = await part.open(mode: FileMode.append);
+        await for (final chunk in res.stream.timeout(
+          const Duration(seconds: 180),
+        )) {
+          await raf.writeFrom(chunk);
+          received += chunk.length;
+          if (total > 0 && onProgress != null) {
+            onProgress((resumeFrom + received) / total);
+          }
+        }
+        await raf.close();
+        raf = null;
+        final done = resumeFrom + received;
+        // v2.0.5: an empty 200 must never be cached — the old code
+        // stored 0-byte media, and every later open read that empty
+        // file back as if the story had loaded.
+        if (done == 0) {
+          throw ApiException(
+            'Story media is empty on the server.',
+            kind: ApiErrorKind.serverError,
+          );
+        }
+        if (total > 0 && done != total) {
+          // Stream ended short (connection cut mid-body): the part
+          // file keeps what arrived, the next open resumes it.
+          throw ApiException(
+            'Story download stopped early — tap Retry to continue.',
+            kind: ApiErrorKind.network,
+          );
+        }
+        try {
+          if (await finalFile.exists()) await finalFile.delete();
+          await part.rename(finalFile.path);
+        } catch (_) {
+          // Rename failed (odd filesystem) — copy instead.
+          try {
+            await part.copy(finalFile.path);
+            await part.delete();
+          } catch (_) {}
+        }
+        return finalFile;
+      } finally {
+        try {
+          await raf?.close();
+        } catch (_) {}
+        client.close();
+      }
+    }
+    throw ApiException(
+      'Could not load story media.',
+      kind: ApiErrorKind.serverError,
+    );
   }
 
   /// Raw story media bytes (photo/video), authenticated. The server
@@ -364,7 +479,7 @@ class StoryService {
     void Function(double)? onProgress,
   }) async {
     // Memory hit — only if it actually holds bytes (v2.0.5: an
-    // empty entry poisons every open, see _fetchBytes).
+    // empty entry poisons every open, see _fetchToFile).
     final mem = _photoMem[story.id];
     if (mem != null && mem.isNotEmpty) return mem;
     if (mem != null) _photoMem.remove(story.id);
@@ -386,12 +501,16 @@ class StoryService {
       }
     }
     // Network (shared with any in-flight fetch for this story).
-    final bytes = await _download(token, story, onProgress: onProgress);
+    // Downloads straight to the cache file; photos are small
+    // enough to read back into memory afterwards.
+    final downloaded = await _downloadToFile(
+      token,
+      story,
+      '.bin',
+      onProgress: onProgress,
+    );
+    final bytes = await downloaded.readAsBytes();
     _rememberPhoto(story.id, bytes);
-    try {
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(bytes);
-    } catch (_) {}
     return bytes;
   }
 
@@ -463,12 +582,10 @@ class StoryService {
         await file.delete();
       } catch (_) {}
     }
-    final bytes = await _download(token, story, onProgress: onProgress);
-    try {
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(bytes);
-    } catch (_) {}
-    return file;
+    // v2.5.0: _download (in-memory bytes) is gone — _downloadToFile
+    // streams straight to this .mp4 cache file, resuming from the
+    // kept .part on a retry (see _fetchToFile).
+    return _downloadToFile(token, story, '.mp4', onProgress: onProgress);
   }
 
   /// Drop one story's cached media (memory + disk). Called when the

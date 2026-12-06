@@ -2818,7 +2818,13 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     // v2.0.5: a load that never returns (slow data, a hung video
     // init) is now timed out instead of spinning forever — say
     // so, and offer Retry.
+    // v2.5.0: the download RESUMES — what arrived is saved in the
+    // .part file, so Retry continues from the shown % instead of
+    // starting over. Say that, or the user thinks the % was lost.
     if (e is TimeoutException) {
+      if (_progress > 0) {
+        return 'Paused at ${(_progress * 100).round()}% — progress is saved, tap Retry to continue downloading.';
+      }
       return 'Taking too long — check your connection and tap Retry.';
     }
     final msg = e is ApiException ? e.message : e.toString();
