@@ -128,6 +128,14 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Document manager (v2.5.10): on Android 11+ the READ_MEDIA_*
+         permissions only cover photos/videos/audio, so a scan of
+         Download/Documents for PDF/DOCX/XLSX... finds NOTHING.
+         "All files access" is the only way to list them. Sideloaded
+         app (in-app updater), so Play's restricted-permission policy
+         does not apply here. The user grants it once in the system
+         screen opened by MainActivity's "burak/storage" channel. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- In-app update: install the downloaded APK (sideloaded app).

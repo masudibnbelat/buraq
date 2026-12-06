@@ -6583,7 +6583,11 @@ class _ChatScreenState extends State<ChatScreen>
                                   ),
                                 ),
                               )
-                            else
+                            else if (m.kind != MessageKind.voice)
+                              // v2.5.10: voice bubbles already carry their own
+                              // footer inside VoiceBubble, so this generic
+                              // footer must NOT render for them (it made the
+                              // lock + time + ticks show twice).
                               // Ticks are REAL only (see MessageStatus): pending =
                               // clock, sent = single tick (server ack), delivered =
                               // double tick, read = two SOLID/filled ticks (v1.4.43).

@@ -515,6 +515,58 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        // All-files access (channel "burak/storage", v2.5.10): the
+        // document manager needs it to list PDF/DOCX/... in Download
+        // and Documents (READ_MEDIA_* only covers photos/videos).
+        // hasAllFilesAccess: true on Android 10 and below (the normal
+        // storage permission is enough there), else the real flag.
+        // requestAllFilesAccess opens the system "All files access"
+        // screen for this app (falls back to the general list).
+        // Both always answer true/false and never throw.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "burak/storage")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "hasAllFilesAccess" -> {
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                result.success(
+                                    android.os.Environment.isExternalStorageManager(),
+                                )
+                            } else {
+                                result.success(true)
+                            }
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "requestAllFilesAccess" -> {
+                        try {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                                result.success(true)
+                            } else {
+                                try {
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    ).apply {
+                                        data = Uri.parse("package:$packageName")
+                                    }
+                                    startActivity(intent)
+                                } catch (_: Exception) {
+                                    startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION,
+                                        ),
+                                    )
+                                }
+                                result.success(true)
+                            }
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         // Notification switch (channel "burak/notifications", v1.1.30).
         // The Flutter plugin cannot read the OS-level switch:
         // areNotificationsEnabled() is false when the user turned

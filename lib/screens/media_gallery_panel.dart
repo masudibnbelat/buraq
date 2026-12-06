@@ -1,8 +1,11 @@
 // Location: lib/screens/media_gallery_panel.dart
+import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:video_player/video_player.dart';
 
@@ -112,6 +115,10 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
   bool _noAccess = false;
   int _page = 0;
 
+  /// Gallery-change refresh (v2.5.10): a photo taken / saved while
+  /// the panel is open shows up by itself (debounced).
+  Timer? _changeDebounce;
+
   /// The selection (v1.4.4): same instances as in [_assets], so
   /// identity comparison is stable across rebuilds.
   final Set<AssetEntity> _selected = {};
@@ -137,12 +144,32 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
     super.initState();
     _scroll.addListener(_onScroll);
     _loadFirst();
+    PhotoManager.addChangeCallback(_onGalleryChanged);
+    PhotoManager.startChangeNotify();
   }
 
   @override
   void dispose() {
+    _changeDebounce?.cancel();
+    PhotoManager.removeChangeCallback(_onGalleryChanged);
+    PhotoManager.stopChangeNotify();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _onGalleryChanged(MethodCall call) {
+    _changeDebounce?.cancel();
+    _changeDebounce = Timer(const Duration(milliseconds: 700), () {
+      if (!mounted || _loading || _loadingMore) return;
+      // Keep the user's selection untouched while they pick —
+      // the refresh only runs when nothing is selected.
+      if (_selected.isNotEmpty) return;
+      _albums.clear();
+      _assets.clear();
+      _page = 0;
+      _hasMore = true;
+      _loadFirst();
+    });
   }
 
   void _onScroll() {
@@ -220,14 +247,17 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
     final page = await album.getAssetListPaged(page: _page, size: _pageSize);
     if (!mounted) return;
     setState(() {
-      _assets.addAll(page);
       // Safety net only (the native query already returns
-      // newest first): keep the whole list newest-first, keyed
-      // on the later of creation / modified date — a photo
-      // saved or shared just now can carry an old creation
-      // date but a new modified date, and it still counts as
-      // the latest photo in the gallery.
-      _assets.sort((a, b) => _latestOf(b).compareTo(_latestOf(a)));
+      // newest first): sort THIS PAGE newest-first, keyed on the
+      // later of creation / modified date — a photo saved or
+      // shared just now can carry an old creation date but a new
+      // modified date. v2.5.10: only the new page is sorted, not
+      // the whole list on every load (that was O(n log n) per
+      // page AND made already-visible tiles jump around while
+      // scrolling).
+      final sorted = [...page]
+        ..sort((a, b) => _latestOf(b).compareTo(_latestOf(a)));
+      _assets.addAll(sorted);
       _page++;
       _hasMore = page.length == _pageSize;
       _loadingMore = false;
@@ -309,6 +339,16 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
     }
   }
 
+  /// Long-press a photo: big zoomable look before selecting
+  /// (v2.5.10). Videos keep the normal tap-to-select.
+  void _quickPreview(AssetEntity entity) {
+    if (_isVideo || widget.singleSelect) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => _QuickPreviewDialog(entity: entity),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isVideo = _isVideo;
@@ -335,7 +375,15 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
         ),
       );
     }
-    final ordered = _selectedInOrder;
+    // Selection badge numbers, computed ONCE per build (the old
+    // code did an O(n) indexOf per tile = O(n^2) per rebuild).
+    final orderOf = <String, int>{};
+    {
+      var n = 0;
+      for (final e in _assets) {
+        if (_selected.contains(e)) orderOf[e.id] = ++n;
+      }
+    }
     return Column(
       children: [
         // Album switcher (v1.6.6): Recents by default; more than
@@ -369,87 +417,23 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
               mainAxisSpacing: 4,
             ),
             itemCount: _assets.length,
+            // Smoothness (v2.5.10): decode a bit ahead of the
+            // viewport, no keep-alive per tile, one repaint layer
+            // per tile — and the thumbnail future is created ONCE
+            // per tile (see _GalleryTile), not on every rebuild.
+            cacheExtent: 900,
+            addAutomaticKeepAlives: false,
             itemBuilder: (context, i) {
               final entity = _assets[i];
-              final selected = _selected.contains(entity);
-              // The number in the badge = its position in the
-              // selection (1 = first to send), in grid order.
-              final order = selected ? ordered.indexOf(entity) + 1 : 0;
-              return GestureDetector(
+              final order = orderOf[entity.id] ?? 0;
+              return _GalleryTile(
+                key: ValueKey(entity.id),
+                entity: entity,
+                isVideo: isVideo,
+                order: order,
+                durationLabel: isVideo ? _formatDuration(entity.duration) : '',
                 onTap: () => _onTap(entity),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    FutureBuilder<Uint8List?>(
-                      future: entity.thumbnailDataWithSize(
-                        const ThumbnailSize.square(200),
-                      ),
-                      builder: (context, snap) {
-                        final bytes = snap.data;
-                        if (bytes == null) {
-                          return Container(color: Colors.black12);
-                        }
-                        return Image.memory(bytes, fit: BoxFit.cover);
-                      },
-                    ),
-                    if (isVideo)
-                      Positioned(
-                        right: 4,
-                        bottom: 4,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black54,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            _formatDuration(entity.duration),
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ),
-                      ),
-                    if (selected) ...[
-                      Container(
-                        decoration: BoxDecoration(
-                          border: Border.all(
-                            color: Theme.of(context).colorScheme.primary,
-                            width: 3,
-                          ),
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.primary.withValues(alpha: 0.15),
-                        ),
-                      ),
-                      Positioned(
-                        top: 6,
-                        right: 6,
-                        child: Container(
-                          width: 24,
-                          height: 24,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.primary,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Text(
-                            '$order',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
+                onLongPress: () => _quickPreview(entity),
               );
             },
           ),
@@ -811,6 +795,200 @@ class _PreviewVideoFileState extends State<_PreviewVideoFile> {
           ),
         ),
       ],
+    );
+  }
+}
+
+
+/// Small in-memory LRU of decoded thumbnail bytes (v2.5.10), so a
+/// tile scrolled away and back — or rebuilt after a selection tap —
+/// never goes back to the native side for the same picture.
+class _ThumbCache {
+  static const _max = 400;
+  static final LinkedHashMap<String, Uint8List> _map =
+      LinkedHashMap<String, Uint8List>();
+
+  static Uint8List? get(String id) {
+    final v = _map.remove(id);
+    if (v != null) _map[id] = v; // refresh recency
+    return v;
+  }
+
+  static void put(String id, Uint8List bytes) {
+    _map.remove(id);
+    _map[id] = bytes;
+    while (_map.length > _max) {
+      _map.remove(_map.keys.first);
+    }
+  }
+}
+
+/// One grid tile (v2.5.10). The old grid built a NEW
+/// `thumbnailDataWithSize` future inside every `itemBuilder` call,
+/// so each selection tap re-requested every visible thumbnail
+/// (blank flash + native round-trips = the lag). Here the bytes are
+/// loaded once in initState (cache first), shown with
+/// gaplessPlayback and a short fade, and the tile is isolated in
+/// its own RepaintBoundary.
+class _GalleryTile extends StatefulWidget {
+  const _GalleryTile({
+    super.key,
+    required this.entity,
+    required this.isVideo,
+    required this.order,
+    required this.durationLabel,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  final AssetEntity entity;
+  final bool isVideo;
+
+  /// 0 = not selected, else the badge number.
+  final int order;
+  final String durationLabel;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  @override
+  State<_GalleryTile> createState() => _GalleryTileState();
+}
+
+class _GalleryTileState extends State<_GalleryTile> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _bytes = _ThumbCache.get(widget.entity.id);
+    if (_bytes == null) _load();
+  }
+
+  Future<void> _load() async {
+    final id = widget.entity.id;
+    final data = await widget.entity.thumbnailDataWithSize(
+      const ThumbnailSize.square(256),
+      quality: 80,
+    );
+    if (data == null) return;
+    _ThumbCache.put(id, data);
+    if (mounted) setState(() => _bytes = data);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    final selected = widget.order > 0;
+    final bytes = _bytes;
+    return RepaintBoundary(
+      child: GestureDetector(
+        onTap: widget.onTap,
+        onLongPress: widget.onLongPress,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            const ColoredBox(color: Colors.black12),
+            if (bytes != null)
+              Image.memory(
+                bytes,
+                fit: BoxFit.cover,
+                cacheWidth: 256,
+                gaplessPlayback: true,
+                frameBuilder: (context, child, frame, sync) {
+                  if (sync) return child;
+                  return AnimatedOpacity(
+                    opacity: frame == null ? 0 : 1,
+                    duration: const Duration(milliseconds: 150),
+                    child: child,
+                  );
+                },
+              ),
+            if (widget.isVideo)
+              Positioned(
+                right: 4,
+                bottom: 4,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    widget.durationLabel,
+                    style: const TextStyle(color: Colors.white, fontSize: 11),
+                  ),
+                ),
+              ),
+            if (selected) ...[
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border.all(color: primary, width: 3),
+                  color: primary.withValues(alpha: 0.15),
+                ),
+              ),
+              Positioned(
+                top: 6,
+                right: 6,
+                child: Container(
+                  width: 24,
+                  height: 24,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: primary,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Text(
+                    '${widget.order}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Long-press look at one photo (v2.5.10): full screen, pinch to
+/// zoom, tap anywhere to close. Loads a ~1200px render, not the
+/// full original, so it opens instantly.
+class _QuickPreviewDialog extends StatelessWidget {
+  const _QuickPreviewDialog({required this.entity});
+  final AssetEntity entity;
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog.fullscreen(
+      backgroundColor: Colors.black,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => Navigator.pop(context),
+        child: FutureBuilder<Uint8List?>(
+          future: entity.thumbnailDataWithSize(
+            const ThumbnailSize(1200, 1200),
+            quality: 90,
+          ),
+          builder: (context, snap) {
+            final bytes = snap.data;
+            if (bytes == null) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            return InteractiveViewer(
+              maxScale: 5,
+              child: Center(child: Image.memory(bytes, fit: BoxFit.contain)),
+            );
+          },
+        ),
+      ),
     );
   }
 }
