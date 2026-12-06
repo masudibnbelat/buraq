@@ -63,6 +63,12 @@ class _DocumentPickerScreenState extends State<DocumentPickerScreen>
   String _query = '';
   _DocFilter _filter = _DocFilter.all;
   _DocSort _sort = _DocSort.newest;
+  // v2.6.1: cache the filtered+sorted list so rebuilds don't re-sort
+  // on every frame while the scan is streaming results.
+  List<_DocEntry>? _filteredCache;
+  String _lastQuery = '';
+  _DocFilter _lastFilter = _DocFilter.all;
+  _DocSort _lastSort = _DocSort.newest;
 
   @override
   void initState() {
@@ -164,11 +170,17 @@ class _DocumentPickerScreenState extends State<DocumentPickerScreen>
       if (msg is List) {
         fresh.addAll(msg.cast<_DocEntry>());
         // No old cache to keep on screen: show the fresh ones live.
-        if (_cache.isEmpty) setState(() => _docs = List.of(fresh));
+        if (_cache.isEmpty) {
+          setState(() {
+            _docs = List.of(fresh);
+            _filteredCache = null; // invalidate sort cache
+          });
+        }
       } else {
         _cache = List.of(fresh);
         setState(() {
           _docs = List.of(fresh);
+          _filteredCache = null; // invalidate sort cache
           _scanning = false;
         });
         _stopScan();
@@ -339,6 +351,14 @@ class _DocumentPickerScreenState extends State<DocumentPickerScreen>
 
   List<_DocEntry> get _filtered {
     final q = _query.trim().toLowerCase();
+    // Return cached list when nothing changed (avoids re-sorting on
+    // every rebuild while scan batches arrive — v2.6.1).
+    if (_filteredCache != null &&
+        q == _lastQuery &&
+        _filter == _lastFilter &&
+        _sort == _lastSort) {
+      return _filteredCache!;
+    }
     final list = _docs.where((d) {
       if (_filter != _DocFilter.all && _categoryOf(d.name) != _filter) {
         return false;
@@ -358,6 +378,10 @@ class _DocumentPickerScreenState extends State<DocumentPickerScreen>
         list.sort((a, b) => b.size.compareTo(a.size));
         break;
     }
+    _filteredCache = list;
+    _lastQuery = q;
+    _lastFilter = _filter;
+    _lastSort = _sort;
     return list;
   }
 

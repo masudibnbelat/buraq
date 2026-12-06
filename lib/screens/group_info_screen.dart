@@ -1,5 +1,6 @@
 // Location: lib/screens/group_info_screen.dart
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -31,6 +32,7 @@ import 'avatar_picker_sheet.dart';
 import 'avatar_viewer.dart';
 import 'group_call_screen.dart';
 import 'media_gallery_panel.dart';
+import 'photo_editor_screen.dart';
 import 'profile_screen.dart';
 
 /// Group profile page (v1.4.12): tap a group header to get here.
@@ -588,7 +590,20 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       if (entity == null || !mounted) return;
       final file = await entity.loadFile();
       if (file == null || !mounted) return;
-      bytes = await file.readAsBytes();
+      // Square-crop step (v2.6.1): open photo editor locked to 1:1
+      // so the group photo is always a square, same as profile photos.
+      final edited = await Navigator.push<PhotoEditResult?>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PhotoEditorScreen(
+            imagePath: file.path,
+            title: 'Crop photo',
+            squareCropOnly: true,
+          ),
+        ),
+      );
+      if (edited == null || !mounted) return;
+      bytes = await File(edited.path).readAsBytes();
     } else {
       final picked = await ImagePicker().pickImage(
         source: ImageSource.camera,

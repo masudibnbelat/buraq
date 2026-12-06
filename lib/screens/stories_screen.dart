@@ -916,31 +916,11 @@ class StoryComposer {
     VoidCallback onChanged,
   ) async {
     final ctrl = TextEditingController();
-    final text = await showDialog<String>(
+    final text = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Text story'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 200,
-          maxLines: 4,
-          decoration: const InputDecoration(hintText: 'Write something…'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          // v1.7.0: shared pill — primary (confirm side;
-          // Cancel stays a quiet TextButton).
-          BuraqPillButton(
-            label: 'Post',
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            variant: BuraqPillVariant.primary,
-          ),
-        ],
-      ),
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _TextStorySheet(controller: ctrl),
     );
     if (text == null || text.isEmpty || !context.mounted) return;
     // Server first; local-only fallback when it is unreachable.
@@ -3265,6 +3245,208 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: chip,
+      ),
+    );
+  }
+}
+
+// ─── Modern text-story bottom sheet (v2.6.1) ─────────────────────────────────
+/// Full-bleed gradient bottom sheet for composing a text story.
+/// Replaces the plain AlertDialog with a modern card design:
+/// gradient background, large editable text, live char counter, Post pill.
+class _TextStorySheet extends StatefulWidget {
+  const _TextStorySheet({required this.controller});
+  final TextEditingController controller;
+
+  @override
+  State<_TextStorySheet> createState() => _TextStorySheetState();
+}
+
+class _TextStorySheetState extends State<_TextStorySheet> {
+  int _len = 0;
+
+  static const _max = 200;
+
+  // Pastel gradient pairs to rotate through (index by char count).
+  static const _gradients = [
+    [Color(0xFF6C63FF), Color(0xFF48CAE4)],
+    [Color(0xFFf093fb), Color(0xFFf5576c)],
+    [Color(0xFF4facfe), Color(0xFF00f2fe)],
+    [Color(0xFF43e97b), Color(0xFF38f9d7)],
+    [Color(0xFFfa709a), Color(0xFFfee140)],
+  ];
+
+  List<Color> get _gradient {
+    final i = (_len ~/ 40) % _gradients.length;
+    return _gradients[i];
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(() {
+      if (mounted) setState(() => _len = widget.controller.text.length);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final bottom = MediaQuery.of(context).viewInsets.bottom;
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 200),
+      padding: EdgeInsets.only(bottom: bottom),
+      decoration: BoxDecoration(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+        gradient: LinearGradient(
+          colors: _gradient,
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Drag handle
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white38,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              // Header row
+              Row(
+                children: [
+                  const Icon(Icons.edit_rounded, color: Colors.white70, size: 20),
+                  const SizedBox(width: 8),
+                  const Text(
+                    'Text story',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.2,
+                    ),
+                  ),
+                  const Spacer(),
+                  // Char counter pill
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 150),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: _len > _max * 0.85
+                          ? Colors.red.withOpacity(0.85)
+                          : Colors.white24,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      '$_len/$_max',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              // Text input card
+              Container(
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.18),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Colors.white30, width: 1),
+                ),
+                child: TextField(
+                  controller: widget.controller,
+                  autofocus: true,
+                  maxLength: _max,
+                  maxLines: 5,
+                  minLines: 3,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w500,
+                    height: 1.5,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: 'Share something with your friends…',
+                    hintStyle: const TextStyle(color: Colors.white54, fontSize: 15),
+                    border: InputBorder.none,
+                    contentPadding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+                    counterText: '', // hide built-in counter — we have ours
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              // Action row
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.pop(context),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white54),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                      ),
+                      child: const Text(
+                        'Cancel',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: ElevatedButton.icon(
+                      onPressed: _len == 0
+                          ? null
+                          : () => Navigator.pop(
+                                context,
+                                widget.controller.text.trim(),
+                              ),
+                      icon: const Icon(Icons.send_rounded, size: 18),
+                      label: const Text(
+                        'Post',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 16,
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        foregroundColor: _gradient.first,
+                        disabledBackgroundColor: Colors.white30,
+                        disabledForegroundColor: Colors.white54,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        elevation: 0,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

@@ -489,9 +489,18 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             BuraqPillButton(
               icon: Icons.check_rounded,
               label: squareOnly ? 'Use photo' : 'Done',
+              // v2.6.1: apply the crop immediately on Done (not deferred
+              // to Send) so the user sees the cropped result at once and
+              // knows crop worked. squareCropOnly pops the screen;
+              // normal mode crops + reloads the preview in-place.
               onPressed: squareOnly
                   ? () => _applyCrop()
-                  : () => setState(() => _cropMode = false),
+                  : () async {
+                      if (_cropDirty) {
+                        await _applyCrop(silent: true);
+                      }
+                      if (mounted) setState(() => _cropMode = false);
+                    },
               variant: BuraqPillVariant.primary,
             ),
             const SizedBox(width: 4),

@@ -1557,18 +1557,23 @@ class CallService {
   Future<List<MediaDeviceInfo>> refreshAudioOutputs() async {
     try {
       final outputs = await Helper.audiooutputs;
-      bluetoothAvailable.value = outputs.any(
+      final btFound = outputs.any(
         (d) =>
             d.label.toLowerCase().contains('bluetooth') ||
             d.label.toLowerCase().contains('bt ') ||
             d.deviceId.toLowerCase().contains('bluetooth'),
       );
-      // Wired headset, same scan (v1.4.21): the plugin reports the
-      // output deviceIds as 'wired-headset' / 'bluetooth' /
-      // 'speaker' / 'earpiece' (AudioDeviceKind.typeName).
-      wiredAvailable.value = outputs.any(
+      final wiredFound = outputs.any(
         (d) => d.deviceId.toLowerCase().contains('wired'),
       );
+      // v2.6.1: only UPDATE the flag to true — never reset to false
+      // when enumeration returns an empty / incomplete list. Android
+      // frequently omits the connected-but-inactive BT device from
+      // the output list; resetting the flag here caused the sheet to
+      // display "No Bluetooth device found" for a device that was
+      // clearly connected. The flag resets to false only on call end.
+      if (btFound) bluetoothAvailable.value = true;
+      if (wiredFound) wiredAvailable.value = true;
       return outputs;
     } catch (_) {
       return <MediaDeviceInfo>[];
@@ -1579,9 +1584,15 @@ class CallService {
   /// Returns the plugin deviceId: 'wired-headset' or 'bluetooth'.
   /// Wired wins when both are connected — it is the physically
   /// attached device. Also refreshes bluetoothAvailable /
-  /// wiredAvailable so the audio sheet stays truthful. On a scan
-  /// failure returns null and leaves the flags alone (never guess
-  /// a route from a failed scan).
+  /// wiredAvailable so the audio sheet stays truthful.
+  ///
+  /// v2.6.1 BT fix: Android's audiooutputs enumeration often only
+  /// lists the ACTIVE output (earpiece / speaker) even when a BT
+  /// device is fully connected. If the scan comes back empty on BT
+  /// but the bluetoothAvailable flag was already true (set by an
+  /// earlier refreshAudioOutputs scan that happened while ringing),
+  /// we trust that flag and return 'bluetooth' so the call routes
+  /// to the headset instead of falling through to earpiece/speaker.
   Future<String?> _connectedHeadsetDeviceId() async {
     try {
       final outputs = await Helper.audiooutputs;
@@ -1589,15 +1600,28 @@ class CallService {
       var bt = false;
       for (final d in outputs) {
         final id = d.deviceId.toLowerCase();
+        final label = d.label.toLowerCase();
         if (id.contains('wired')) wired = true;
-        if (id.contains('bluetooth')) bt = true;
+        if (id.contains('bluetooth') || label.contains('bluetooth') ||
+            label.contains('bt ')) {
+          bt = true;
+        }
       }
-      bluetoothAvailable.value = bt;
-      wiredAvailable.value = wired;
-      if (wired) return 'wired-headset';
-      if (bt) return 'bluetooth';
+      // Update availability flags from this fresh scan.
+      if (wired) wiredAvailable.value = true;
+      if (bt) bluetoothAvailable.value = true;
+      // Fallback: even if the scan shows nothing, trust the flag
+      // that was set when we last enumerated during ringing (Android
+      // commonly hides connected-but-not-active BT from this list).
+      final btKnown = bt || bluetoothAvailable.value;
+      final wiredKnown = wired || wiredAvailable.value;
+      if (wiredKnown) return 'wired-headset';
+      if (btKnown) return 'bluetooth';
       return null;
     } catch (_) {
+      // Scan failed — trust whatever the flags already hold.
+      if (wiredAvailable.value) return 'wired-headset';
+      if (bluetoothAvailable.value) return 'bluetooth';
       return null;
     }
   }
