@@ -416,6 +416,23 @@ class StoryService {
         }
         var received = 0;
         raf = await part.open(mode: FileMode.append);
+        // v2.5.3 — STOP WAITING ONCE ALL BYTES ARE HERE (user's
+        // video, 2026-12-06 10:16: the viewer sat on
+        // "Loading… 100%" for 7+ s and the photo never appeared):
+        // the old code only left this loop when the response
+        // stream CLOSED, but the progress had already hit 100% —
+        // every expected byte arrived and the stream still had
+        // not signalled done (proxy / keep-alive holding the
+        // final terminator, or a slow last flush). The viewer
+        // then waited the whole 180 s timeout although the file
+        // was complete. Now the loop breaks as soon as
+        // resumeFrom + received reaches the known total — the
+        // byte count below still verifies the file before the
+        // rename, so a short file can never pass as complete.
+        // `print`, not debugPrint: release builds drop
+        // debugPrint, and the next logcat must show which path
+        // fired (broke-early vs stream-ended vs short).
+        var brokeEarly = false;
         await for (final chunk in res.stream.timeout(
           const Duration(seconds: 180),
         )) {
@@ -424,6 +441,22 @@ class StoryService {
           if (total > 0 && onProgress != null) {
             onProgress((resumeFrom + received) / total);
           }
+          if (total > 0 && resumeFrom + received >= total) {
+            brokeEarly = true;
+            print(
+              'Tabut story: ${story.id} got all $total bytes '
+              '(resumed from $resumeFrom), stopping early — '
+              'not waiting for the stream to close.',
+            );
+            break;
+          }
+        }
+        if (!brokeEarly) {
+          print(
+            'Tabut story: ${story.id} stream ended after '
+            '${resumeFrom + received} of $total bytes '
+            '(resumed from $resumeFrom).',
+          );
         }
         await raf.close();
         raf = null;
