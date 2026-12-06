@@ -1492,6 +1492,25 @@ class _ChatListPageState extends State<ChatListPage>
               avatarUrl: photoUrl,
             ),
           );
+          // v2.5.2: persist the row too — this `continue` used
+          // to skip the SQLite upsert below, so a group whose
+          // row only ever came from this merge was never cached
+          // on the phone and vanished in airplane mode (user's
+          // video, 2026-12-06 09:47). Upsert with the row's own
+          // preview/time, never the member-count text — that
+          // would clobber a real preview.
+          unawaited(
+            LocalDb.instance.updateLastMessage(
+              _owner,
+              'group-$id',
+              text: existingRow.lastMessage,
+              time: existingRow.time,
+              name: name,
+              kind: 'group',
+              groupId: id,
+              members: members,
+            ),
+          );
           continue;
         }
         groupChats.add(

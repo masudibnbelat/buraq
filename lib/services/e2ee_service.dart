@@ -313,6 +313,11 @@ class E2eeService {
   /// check is at most once an hour unless [force] (after an OPK
   /// was consumed). Safe to call often.
   Future<void> ensurePrekeys({bool force = false}) async {
+    // NOTE (v2.5.2): this guard only works because
+    // _ensurePrekeysInner() can no longer synchronously call back
+    // into ensureOwnKey()/ensurePrekeys() — its first await is
+    // _loadPrekeys(), so control returns here and the assignment
+    // below runs before any nested call can arrive.
     if (_prekeyEnsureInFlight != null) {
       await _prekeyEnsureInFlight;
       return;
@@ -327,7 +332,26 @@ class E2eeService {
   }
 
   Future<void> _ensurePrekeysInner({required bool force}) async {
-    if (!await ensureOwnKey()) return;
+    // v2.5.2 — NEVER call ensureOwnKey() here. It caused a Stack
+    // Overflow that killed the app on every launch (logcat
+    // 2026-12-06 09:51: `Unhandled Exception: Stack Overflow`,
+    // ~34,000 frames, UI isolate dead -> ANR -> system kills the
+    // process ~1 s after start, on both phones, even in airplane
+    // mode). The cycle, three functions, no await between them:
+    //   ensureOwnKey() -> ensurePrekeys() -> _ensurePrekeysInner()
+    //   -> ensureOwnKey() -> ...
+    // ensureOwnKey()'s fast path (key already loaded) calls
+    // ensurePrekeys() synchronously, and ensurePrekeys() only
+    // sets its _prekeyEnsureInFlight guard AFTER
+    // _ensurePrekeysInner() suspends — but _ensurePrekeysInner()
+    // awaited ensureOwnKey() on its FIRST line, so the nested
+    // call re-entered ensurePrekeys() while the guard was still
+    // null, forever. Every caller of ensurePrekeys() already has
+    // the identity key ready (both sites are inside ensureOwnKey
+    // itself, after the key is loaded; the third is
+    // _consumeOwnOneTimePrekey, after a decrypt), so a direct
+    // state check is enough — and it breaks the cycle for good.
+    if (!_ownKeyReady || _ownKeyPair == null) return;
     final token = AuthService.instance.token;
     if (token == null || token.isEmpty) return;
     await _loadPrekeys();
