@@ -297,7 +297,12 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
       ),
     );
     if (result == null || !mounted) return;
-    if (result.edited && widget.onPickEdited != null) {
+    // v2.5.9: a video caption counts as edited too — the preview
+    // is the only place a video caption is typed, and the plain
+    // onPickMultiple path drops captions, so a captioned video
+    // must go through onPickEdited like a cropped photo.
+    if ((result.edited || result.captions.isNotEmpty) &&
+        widget.onPickEdited != null) {
       widget.onPickEdited!(result.files, result.captions);
     } else {
       widget.onPickMultiple?.call(selected);
@@ -490,6 +495,13 @@ class _MediaGalleryPanelState extends State<MediaGalleryPanel> {
 /// between the selected photos/videos — photos full-screen,
 /// videos playable with play/pause + seek. The bottom Send
 /// button pops true and the chat sends all of them, in order.
+/// v2.5.9: videos get a caption field here (photos get theirs
+/// in the editor). Pen / crop on VIDEO is not here on purpose:
+/// drawing on or cropping a video means re-encoding the whole
+/// file (ffmpeg, ~30 MB added to the APK and slow on the phone)
+/// — a photo is pixels that can be cut in Dart, a video is not.
+/// If the user wants it anyway, that is a ffmpeg dependency,
+/// not a preview tweak.
 class _MultiPreviewPage extends StatefulWidget {
   const _MultiPreviewPage({required this.files, required this.isVideo});
   final List<File> files;
@@ -510,6 +522,11 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
   final Map<int, String> _captions = {};
   bool _edited = false;
 
+  /// Caption field for videos (v2.5.9): one controller, swapped
+  /// per page — the text is saved into _captions on page change
+  /// and on Send, so swiping back never loses a caption.
+  final _captionCtrl = TextEditingController();
+
   @override
   void initState() {
     super.initState();
@@ -518,8 +535,18 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
 
   @override
   void dispose() {
+    _captionCtrl.dispose();
     _page.dispose();
     super.dispose();
+  }
+
+  void _saveCaption() {
+    final text = _captionCtrl.text.trim();
+    if (text.isEmpty) {
+      _captions.remove(_index - 1);
+    } else {
+      _captions[_index - 1] = text;
+    }
   }
 
   /// Crop + colour marker for the current photo (v1.4.44): opens
@@ -547,11 +574,15 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
     });
   }
 
-  void _send() => Navigator.pop(context, (
-    files: _files,
-    captions: _captions,
-    edited: _edited,
-  ));
+  void _send() {
+    // Videos: save the caption typed on this page first.
+    if (widget.isVideo) _saveCaption();
+    Navigator.pop(context, (
+      files: _files,
+      captions: _captions,
+      edited: _edited,
+    ));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -578,7 +609,15 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
             child: PageView.builder(
               controller: _page,
               itemCount: n,
-              onPageChanged: (i) => setState(() => _index = i + 1),
+              onPageChanged: (i) {
+                // Videos: keep the caption typed on the page
+                // being left, load the next page's caption.
+                if (widget.isVideo) {
+                  _saveCaption();
+                  _captionCtrl.text = _captions[i] ?? '';
+                }
+                setState(() => _index = i + 1);
+              },
               itemBuilder: (context, i) {
                 final file = _files[i];
                 if (!widget.isVideo) {
@@ -590,6 +629,28 @@ class _MultiPreviewPageState extends State<_MultiPreviewPage> {
               },
             ),
           ),
+          // Caption for videos (v2.5.9): photos get theirs in
+          // the editor; videos have no editor, so the caption
+          // lives here, per page.
+          if (widget.isVideo)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: TextField(
+                controller: _captionCtrl,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                  hintText: 'Add a caption (optional)',
+                  hintStyle: TextStyle(color: Colors.white54),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.all(Radius.circular(24)),
+                  ),
+                  contentPadding: EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                ),
+              ),
+            ),
           // Small round icon-only Send button (v1.4.44): just the
           // send icon, no text, no full-width bar — the old
           // full-width "Send (n)" button is gone.

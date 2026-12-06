@@ -390,6 +390,15 @@ class VoiceBubble extends StatefulWidget {
     this.onDurationProbed,
     this.waveform = const [],
     this.sizeBytes = 0,
+    // Still downloading (v2.5.9): the full bubble renders — play
+    // button spot shows a spinner instead of play, waveform and
+    // size/duration already there. The chat screen swaps this for
+    // the real player the moment the file lands.
+    this.downloading = false,
+    // Footer (v2.5.9): the lock + time + ticks the chat screen
+    // owns, rendered at the END of the size/duration row — one
+    // meta row, not two (size row above, footer row below).
+    this.footer,
   });
   final int durationSec;
   final bool isMine;
@@ -402,6 +411,8 @@ class VoiceBubble extends StatefulWidget {
 
   /// File size in bytes (v1.4.2) — shown next to the duration.
   final int sizeBytes;
+  final bool downloading;
+  final Widget? footer;
 
   @override
   State<VoiceBubble> createState() => _VoiceBubbleState();
@@ -494,6 +505,9 @@ class _VoiceBubbleState extends State<VoiceBubble> {
   }
 
   Future<void> _toggle() async {
+    // Still downloading (v2.5.9): no file yet — the spinner
+    // sits where play will be, and tapping it does nothing.
+    if (widget.downloading) return;
     final path = widget.filePath;
     if (path == null || !await File(path).exists()) {
       if (mounted) {
@@ -609,6 +623,18 @@ class _VoiceBubbleState extends State<VoiceBubble> {
     // clear how far into the voice it is; at rest show size •
     // total as before.
     final showPosition = _playing || _position > Duration.zero;
+    // Downloading (v2.5.9): no waveform was ever sent with this
+    // voice — show a faint placeholder wave so the bubble still
+    // looks like a voice bubble while the file downloads.
+    final levels = widget.waveform.isNotEmpty
+        ? widget.waveform
+        : widget.downloading
+        ? const <double>[
+            0.5, 0.8, 0.4, 0.9, 0.6, 0.7, 0.5, 0.85,
+            0.45, 0.75, 0.6, 0.9, 0.5, 0.7, 0.55, 0.8,
+            0.4, 0.65, 0.75, 0.5, 0.85, 0.6, 0.7, 0.45,
+          ]
+        : const <double>[];
     return Row(
       mainAxisSize: MainAxisSize.max,
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -616,24 +642,36 @@ class _VoiceBubbleState extends State<VoiceBubble> {
         // No avatar in a voice bubble: a voice message needs no
         // profile picture — the play button comes first, then the
         // waveform, which expands (Expanded below) into the freed
-        // space.
-        // v2.0.5: shifted 8px left (into the bubble's padding)
-        // — the play button sat too far in from the bubble edge,
-        // leaving dead space before it.
-        Transform.translate(
-          offset: const Offset(-8, 0),
-          child: IconButton(
-            icon: Icon(
-              _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-              color: fg,
-              size: 28,
-            ),
-            onPressed: _toggle,
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-          ),
-        ),
-        const SizedBox(width: 2),
+        // space. v2.5.9: the -8px shift into the bubble padding
+        // is gone — the bubble padding itself is tighter now, so
+        // the button sits at the edge without the shift, and the
+        // dead space the user circled on the left is gone.
+        // Downloading: a spinner in the play button's exact spot.
+        widget.downloading
+            ? SizedBox(
+                width: 36,
+                height: 36,
+                child: Center(
+                  child: SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: fg,
+                    ),
+                  ),
+                ),
+              )
+            : IconButton(
+                icon: Icon(
+                  _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                  color: fg,
+                  size: 28,
+                ),
+                onPressed: _toggle,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              ),
         Expanded(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -643,18 +681,23 @@ class _VoiceBubbleState extends State<VoiceBubble> {
               // Builder gives the seek helpers the waveform box
               // itself — the state's own context would be the
               // whole bubble row, and the fraction would be wrong.
+              // Downloading: no seek — there is no file yet.
               Builder(
                 builder: (waveContext) => GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  onTapDown: (d) =>
-                      _seekFromLocal(d.localPosition.dx, waveContext),
-                  onHorizontalDragUpdate: (d) =>
-                      _seekFromGlobal(d.globalPosition, waveContext),
+                  onTapDown: widget.downloading
+                      ? null
+                      : (d) =>
+                          _seekFromLocal(d.localPosition.dx, waveContext),
+                  onHorizontalDragUpdate: widget.downloading
+                      ? null
+                      : (d) =>
+                          _seekFromGlobal(d.globalPosition, waveContext),
                   child: SizedBox(
                     height: 28,
-                    child: widget.waveform.isNotEmpty
+                    child: levels.isNotEmpty
                         ? _BubbleWaveform(
-                            levels: widget.waveform,
+                            levels: levels,
                             progress: progress,
                             playedColor: playedColor,
                             unplayedColor: unplayedColor,
@@ -667,17 +710,30 @@ class _VoiceBubbleState extends State<VoiceBubble> {
                   ),
                 ),
               ),
-              const SizedBox(height: 4),
-              Text(
-                showPosition
-                    ? '${_fmt(_position)} / ${_fmt(_total)}'
-                    : widget.sizeBytes > 0
-                    ? '${_formatSize(widget.sizeBytes)} • ${_fmt(_total)}'
-                    : _fmt(_total),
-                style: TextStyle(
-                  fontSize: 12,
-                  color: fg.withValues(alpha: 0.8),
-                ),
+              const SizedBox(height: 2),
+              // ONE meta row (v2.5.9): size • duration on the
+              // left, the chat screen's footer (lock + time +
+              // ticks) on the right — the old layout had the size
+              // on one row and the footer on a second row below
+              // it, which is the two-row stack the user circled.
+              Row(
+                children: [
+                  Text(
+                    showPosition
+                        ? '${_fmt(_position)} / ${_fmt(_total)}'
+                        : widget.sizeBytes > 0
+                        ? '${_formatSize(widget.sizeBytes)} • ${_fmt(_total)}'
+                        : _fmt(_total),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: fg.withValues(alpha: 0.8),
+                    ),
+                  ),
+                  if (widget.footer != null) ...[
+                    const Spacer(),
+                    widget.footer!,
+                  ],
+                ],
               ),
             ],
           ),

@@ -1,7 +1,7 @@
 name: buraq
 description: "Tabut — free, fast, lightweight messaging app (live Axum API on Render). Android + Web. (Was Buraq; renamed v1.7.0. Package name stays buraq — renaming it would make updates install as a new app and wipe chats/login.)"
 publish_to: 'none'
-version: 2.5.8+159
+version: 2.5.9+160
 
 environment:
   sdk: ^3.10.0
@@ -73,6 +73,9 @@ flutter:
     # v1.6.22: the animated pack lives in its own subdirectory
     # too — same rule as the stickers above.
     - assets/stickers/animated/
+    # v2.5.9: animated cats + mice packs — same rule again.
+    - assets/stickers/cats/
+    - assets/stickers/mice/
     # v1.6.9: the Signal-style tick SVGs live in their own
     # subdirectory too — same rule as the stickers above.
     - assets/ticks/

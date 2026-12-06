@@ -23,12 +23,16 @@ typedef PhotoEditResult = ({String path, String caption});
 /// photo can be marked up first: pen / eraser / colours / undo,
 /// drawn straight on the picture, smooth Bézier strokes like the
 /// Drawing screen. Sending flattens photo + marks into one PNG.
-/// Crop (v1.4.36): the crop tool frames the photo — drag a corner
-/// to resize, drag inside to move, pick an aspect (Free / 1:1 /
-/// 4:3 / 16:9), then Apply. Applying replaces the photo with the
-/// cropped copy (marks are cleared, draw again on the cropped
-/// photo); a cropped GIF becomes a still PNG, like a marked-up
-/// one. Cancel (X / back) sends nothing.
+/// Crop (v1.4.36, auto-apply v2.5.9): the crop tool frames the
+/// photo — drag a corner to resize, drag inside to move, pick an
+/// aspect (Free / 1:1 / 4:3 / 16:9). There is NO Apply button any
+/// more: the frame just stays pending (Done leaves crop mode and
+/// keeps it, Cancel drops it) and Send crops the photo itself
+/// before sending — a frame left set is never silently ignored.
+/// Marks drawn on the full photo survive the crop: they are
+/// re-mapped into the cropped photo's coordinates. A cropped GIF
+/// becomes a still PNG, like a marked-up one. Cancel (X / back)
+/// sends nothing.
 class PhotoEditorScreen extends StatefulWidget {
   const PhotoEditorScreen({
     super.key,
@@ -40,7 +44,7 @@ class PhotoEditorScreen extends StatefulWidget {
 
   /// Square-crop-only mode (v1.9.9, profile photos): the editor
   /// opens straight into crop mode locked to a 1:1 square — no
-  /// pen, no caption, no Send. Applying the crop returns the
+  /// pen, no caption, no Send. 'Use photo' crops and returns the
   /// cropped file at once (PhotoEditResult.path); X / back
   /// cancels with null.
   final bool squareCropOnly;
@@ -70,15 +74,31 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   // or the cropped copy after Apply. The crop frame is stored as
   // fractions of the DISPLAYED photo rect (0..1), so it maps
   // straight onto image pixels whatever the screen size.
+  // v2.5.9: there is no Apply button any more — the frame stays
+  // pending until Send crops it (see _applyCrop / _send). Marks
+  // drawn before the crop are re-mapped into the cropped photo,
+  // which needs the last LayoutBuilder box size (kept here).
   late String _basePath;
   int? _imgW;
   int? _imgH;
+  Size? _lastBoxSize;
   bool _cropMode = false;
   Rect _cropRect = const Rect.fromLTRB(0, 0, 1, 1);
   double? _cropAspect; // null = free
   int _cropHandle = -1; // 0..3 = corners TL/TR/BR/BL, 4 = move, -1 = none
   Offset _cropStart = Offset.zero;
   Rect _cropStartRect = Rect.zero;
+
+  /// True when the crop frame actually cuts something off
+  /// (v2.5.9): a full-frame "crop" is a no-op and Send skips it.
+  bool get _cropDirty {
+    const full = Rect.fromLTRB(0, 0, 1, 1);
+    const eps = 0.005;
+    return (_cropRect.left - full.left).abs() > eps ||
+        (_cropRect.top - full.top).abs() > eps ||
+        (_cropRect.right - full.right).abs() > eps ||
+        (_cropRect.bottom - full.bottom).abs() > eps;
+  }
 
   @override
   void initState() {
@@ -112,9 +132,12 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
 
   /// The rect the photo actually occupies inside a box of [box]
   /// (BoxFit.contain, centred) — the crop frame lives in here.
-  Rect _displayedRect(Size box) {
-    final w = _imgW;
-    final h = _imgH;
+  Rect _displayedRect(Size box) => _displayedRectFor(box, _imgW, _imgH);
+
+  /// Same, for explicit pixel dims (v2.5.9): the stroke re-map
+  /// in _applyCrop needs the displayed rect of the CROPPED photo
+  /// (new dims) in the same box as the old one.
+  Rect _displayedRectFor(Size box, int? w, int? h) {
     if (w == null || h == null || w == 0 || h == 0) {
       return Rect.fromLTWH(0, 0, box.width, box.height);
     }
@@ -173,13 +196,52 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     });
   }
 
-  /// Apply the crop: cut the pixels with package:image, swap the
-  /// photo for the cropped copy, clear any marks (they were drawn
-  /// on the full photo — draw again on the cropped one).
-  Future<void> _applyCrop() async {
+  /// Re-map one stroke's points from the full photo's display
+  /// rect into the cropped photo's display rect (v2.5.9): a point
+  /// is first measured as a fraction of the full photo, then as a
+  /// fraction of the crop frame, then placed in the new displayed
+  /// rect. Points outside the frame clamp to its edge, so a
+  /// stroke crossing the frame stays continuous instead of
+  /// vanishing. Returns the points unchanged when the box size
+  /// was never laid out (crop then falls back to clearing marks).
+  List<Offset> _remapStrokePoints(
+    List<Offset> points,
+    Rect disp,
+    Rect newDisp,
+  ) {
+    final crop = _cropRect;
+    if (disp.width <= 0 ||
+        disp.height <= 0 ||
+        crop.width <= 0 ||
+        crop.height <= 0) {
+      return points;
+    }
+    return points.map((p) {
+      final qx = (p.dx - disp.left) / disp.width;
+      final qy = (p.dy - disp.top) / disp.height;
+      final nx = ((qx - crop.left) / crop.width).clamp(0.0, 1.0).toDouble();
+      final ny = ((qy - crop.top) / crop.height).clamp(0.0, 1.0).toDouble();
+      return Offset(
+        newDisp.left + nx * newDisp.width,
+        newDisp.top + ny * newDisp.height,
+      );
+    }).toList();
+  }
+
+  /// Apply the pending crop (v2.5.9 — no button calls this any
+  /// more except square-crop-only 'Use photo' and Send): cut the
+  /// pixels with package:image, swap the photo for the cropped
+  /// copy. Marks drawn on the full photo are RE-MAPPED into the
+  /// cropped photo (they used to be cleared, so drawing then
+  /// cropping lost the drawing); the redo stack is cleared, its
+  /// points belong to the old photo. Returns false when the crop
+  /// could not be made — Send aborts instead of sending the
+  /// uncropped photo. [silent] skips the snackbar (the Send path).
+  Future<bool> _applyCrop({bool silent = false}) async {
     final w = _imgW;
     final h = _imgH;
-    if (w == null || h == null) return;
+    if (w == null || h == null) return false;
+    if (!_cropDirty && !widget.squareCropOnly) return true;
     final bytes = await () async {
       try {
         return await File(_basePath).readAsBytes();
@@ -187,15 +249,15 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         return null;
       }
     }();
-    if (bytes == null) return;
+    if (bytes == null) return false;
     final decoded = img.decodeImage(bytes);
     if (decoded == null) {
-      if (mounted) {
+      if (mounted && !silent) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Could not crop this photo.')),
         );
       }
-      return;
+      return false;
     }
     final x = (_cropRect.left * decoded.width).round().clamp(
       0,
@@ -227,9 +289,43 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
       if (mounted) {
         Navigator.pop(context, (path: out.path, caption: ''));
       }
-      return;
+      return true;
     }
-    if (!mounted) return;
+    if (!mounted) return false;
+    // Re-map the marks into the cropped photo (v2.5.9) when the
+    // box was laid out; otherwise the old behaviour — clear them
+    // rather than drawing them at wrong coordinates.
+    final box = _lastBoxSize;
+    final List<DrawStroke> remapped;
+    if (box != null) {
+      final disp = _displayedRect(box);
+      final newDisp = _displayedRectFor(box, cropped.width, cropped.height);
+      remapped = _strokes
+          .map(
+            (s) => DrawStroke(
+              _remapStrokePoints(s.points, disp, newDisp),
+              s.color,
+              s.width,
+              s.isEraser,
+            ),
+          )
+          .toList();
+    } else {
+      remapped = [];
+    }
+    final current = _current;
+    final DrawStroke? remappedCurrent = current == null || box == null
+        ? null
+        : DrawStroke(
+            _remapStrokePoints(
+              current.points,
+              _displayedRect(box),
+              _displayedRectFor(box, cropped.width, cropped.height),
+            ),
+            current.color,
+            current.width,
+            current.isEraser,
+          );
     setState(() {
       _basePath = out.path;
       _imgW = cropped.width;
@@ -237,13 +333,18 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
       _cropRect = const Rect.fromLTRB(0, 0, 1, 1);
       _cropAspect = null;
       _cropMode = false;
-      _strokes.clear();
+      _strokes
+        ..clear()
+        ..addAll(remapped);
       _redo.clear();
-      _current = null;
+      _current = remappedCurrent;
     });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Cropped — draw on it if you like.')),
-    );
+    if (!silent) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cropped — draw on it if you like.')),
+      );
+    }
+    return true;
   }
 
   // Crop drag (v1.4.36): a corner within 28px resizes that
@@ -346,12 +447,15 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     setState(() => _strokes.add(_redo.removeLast()));
   }
 
-  /// Crop toolbar (v1.4.36): aspect presets + Apply / Reset /
-  /// Cancel. Drag a corner to resize, drag inside to move.
-  /// Square-crop-only mode (v1.9.9): the ratio is locked to
-  /// 1:1, so no aspect chips — and no Cancel-crop X either
-  /// (the AppBar X cancels the whole flow); Apply returns the
-  /// cropped square at once, labelled 'Use photo'.
+  /// Crop toolbar (v1.4.36, Apply removed v2.5.9): aspect
+  /// presets + Reset / Cancel. There is NO Apply button any
+  /// more — Done just leaves crop mode and keeps the frame
+  /// pending; Send crops it (see _send). Drag a corner to
+  /// resize, drag inside to move. Square-crop-only mode
+  /// (v1.9.9): the ratio is locked to 1:1, so no aspect chips —
+  /// and no Cancel-crop X either (the AppBar X cancels the
+  /// whole flow); 'Use photo' crops and returns the square at
+  /// once — it is the only action there, so it stays.
   Widget _cropToolbar() {
     const aspects = <String, double?>{
       'Free': null,
@@ -377,11 +481,17 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                   ),
                 ),
             if (!squareOnly) const SizedBox(width: 8),
-            // v1.7.0: shared pill — primary.
+            // v1.7.0: shared pill — primary. Square-only: 'Use
+            // photo' crops + returns. Normal mode: 'Done' only
+            // leaves crop mode — the frame stays pending and
+            // Send applies it, so a set frame is never lost
+            // by leaving crop mode to draw on the photo.
             BuraqPillButton(
               icon: Icons.check_rounded,
-              label: squareOnly ? 'Use photo' : 'Apply crop',
-              onPressed: _applyCrop,
+              label: squareOnly ? 'Use photo' : 'Done',
+              onPressed: squareOnly
+                  ? () => _applyCrop()
+                  : () => setState(() => _cropMode = false),
               variant: BuraqPillVariant.primary,
             ),
             const SizedBox(width: 4),
@@ -409,8 +519,25 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     if (_sending) return;
     setState(() => _sending = true);
     try {
+      // Auto-apply a pending crop (v2.5.9): a frame left set
+      // is cropped here, before anything is sent — Send never
+      // sends the uncropped photo. If the crop fails, stop
+      // instead of sending the wrong photo.
+      if (_cropDirty) {
+        final ok = await _applyCrop(silent: true);
+        if (!ok) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Could not crop this photo.'),
+              ),
+            );
+          }
+          return;
+        }
+      }
       // No marks: send the original file untouched — the base
-      // photo, which after Apply is the cropped copy.
+      // photo, which after the auto-crop above is the cropped copy.
       if (_strokes.isEmpty && _current == null) {
         if (mounted) {
           Navigator.pop(context, (
@@ -475,6 +602,9 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                           constraints.maxWidth,
                           constraints.maxHeight,
                         );
+                        // Kept for the stroke re-map when Send
+                        // auto-applies a pending crop (v2.5.9).
+                        _lastBoxSize = box;
                         final disp = _displayedRect(box);
                         return GestureDetector(
                           // Smooth + fast: only rebuild when the finger
@@ -632,14 +762,26 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                             }),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.crop_rounded),
-                      tooltip: 'Crop',
+                      icon: Icon(
+                        Icons.crop_rounded,
+                        // v2.5.9: a pending frame (set, not yet
+                        // sent) shows in primary colour, so the
+                        // user can see a crop is waiting to be
+                        // applied on Send.
+                        color: _cropDirty ? scheme.primary : null,
+                      ),
+                      tooltip: _cropDirty
+                          ? 'Crop — frame set, applies on Send'
+                          : 'Crop',
                       onPressed: _imgW == null
                           ? null
                           : () => setState(() {
                               _cropMode = true;
                               _marking = false;
-                              _resetCrop();
+                              // Keep a frame the user already set
+                              // (v2.5.9) — only start from full
+                              // frame when nothing is pending.
+                              if (!_cropDirty) _resetCrop();
                             }),
                     ),
                     const SizedBox(width: 4),

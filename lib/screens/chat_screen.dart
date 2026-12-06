@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -42,6 +41,7 @@ import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import '../widgets/voice_recorder.dart';
 import 'avatar_viewer.dart';
+import 'document_picker_screen.dart';
 import 'drawing_screen.dart';
 import 'calls_screen.dart';
 import 'camera_screen.dart';
@@ -1593,10 +1593,57 @@ class _ChatScreenState extends State<ChatScreen>
     _replaceMessage(m.id, attached);
   }
 
+  /// MIME type for a document extension (v2.5.9): OpenFilex
+  /// guesses the type from the file's own extension, so a file
+  /// saved as `.PDF` (uppercase, from the sender's file name)
+  /// or with no extension at all got NO app offered — "Could not
+  /// open this file" with no way forward. The extension is now
+  /// lowercased and the type passed explicitly.
+  static String? _mimeForExtension(String ext) {
+    return switch (ext.toLowerCase()) {
+      'pdf' => 'application/pdf',
+      'doc' => 'application/msword',
+      'docx' =>
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'xls' => 'application/vnd.ms-excel',
+      'xlsx' =>
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'ppt' => 'application/vnd.ms-powerpoint',
+      'pptx' =>
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      'csv' => 'text/csv',
+      'txt' => 'text/plain',
+      'rtf' => 'application/rtf',
+      'odt' => 'application/vnd.oasis.opendocument.text',
+      'ods' => 'application/vnd.oasis.opendocument.spreadsheet',
+      'odp' => 'application/vnd.oasis.opendocument.presentation',
+      'epub' => 'application/epub+zip',
+      'zip' => 'application/zip',
+      'rar' => 'application/vnd.rar',
+      '7z' => 'application/x-7z-compressed',
+      'jpg' || 'jpeg' => 'image/jpeg',
+      'png' => 'image/png',
+      'gif' => 'image/gif',
+      'webp' => 'image/webp',
+      'mp4' => 'video/mp4',
+      'mp3' => 'audio/mpeg',
+      'm4a' => 'audio/mp4',
+      _ => null,
+    };
+  }
+
   /// Tap a document bubble (v1.4.5): download it first (with
   /// progress) when it has not arrived yet, then open it with the
   /// phone's system apps — OpenFilex picks by file type, so a PDF
   /// offers PDF readers, a spreadsheet offers Sheets, and so on.
+  /// v2.5.9: the open is MIME-explicit and extension-repaired —
+  /// the stored file can carry the sender's uppercase extension
+  /// (`.PDF`) or none, which used to leave OpenFilex with no type
+  /// and the tap dead with "Could not open this file". The file
+  /// is copied to a temp file with the right lowercase extension
+  /// when its own extension is wrong, and a failure now says WHY
+  /// (no app / not found / the system error) instead of the bare
+  /// "Could not open this file".
   Future<void> _openDocument(ChatMessage m) async {
     if (m.downloadInProgress) return;
     // A failed send still retries on tap (same as the bubble tap).
@@ -1621,22 +1668,52 @@ class _ChatScreenState extends State<ChatScreen>
         return;
       }
     }
+    // The extension the file SHOULD have: the sent file name
+    // first (what the sender picked), the stored path second.
+    final namedExt = (target.fileName ?? '').contains('.')
+        ? target.fileName!.split('.').last.toLowerCase()
+        : '';
+    final storedExt = target.filePath!.contains('.')
+        ? target.filePath!.split('.').last.toLowerCase()
+        : '';
+    final ext = namedExt.isNotEmpty ? namedExt : storedExt;
+    var openPath = target.filePath!;
+    if (ext.isNotEmpty && storedExt != ext) {
+      // Wrong / missing extension on the stored file: copy to a
+      // temp file with the right one — the original is untouched.
+      try {
+        final tmp = await getTemporaryDirectory();
+        final repaired = File(
+          '${tmp.path}/open_${DateTime.now().millisecondsSinceEpoch}.$ext',
+        );
+        await File(target.filePath!).copy(repaired.path);
+        openPath = repaired.path;
+      } catch (_) {
+        // Repair failed — try the original path as before.
+      }
+    }
     // open_filex can THROW (v1.4.8: a missing FileProvider
     // authority used to kill this tap silently with no message
     // at all) — catch it and say so, like any other open failure.
     try {
-      final result = await OpenFilex.open(target.filePath!);
+      final result = await OpenFilex.open(
+        openPath,
+        type: ext.isEmpty ? null : _mimeForExtension(ext),
+      );
       if (result.type != ResultType.done && mounted) {
+        final detail = result.message.isNotEmpty
+            ? ' (${result.message})'
+            : '';
         showInfoSnack(
           context,
           result.type == ResultType.noAppToOpen
-              ? 'No app on this phone can open this file.'
-              : 'Could not open this file.',
+              ? 'No app on this phone can open .$ext files.'
+              : 'Could not open this file$detail',
         );
       }
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
-        showInfoSnack(context, 'Could not open this file.');
+        showInfoSnack(context, 'Could not open this file: $e');
       }
     }
   }
@@ -2811,19 +2888,25 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
+  /// Document (v2.5.9): the Document Manager — a list of every
+  /// document on the phone (PDF, Office, CSV, …), newest first,
+  /// with search — instead of the bare system file picker. The
+  /// manager itself offers "Browse files…" for anything its scan
+  /// cannot reach. The picked file is copied into the app files
+  /// and sent exactly as before.
   Future<void> _pickDocument() async {
     FocusScope.of(context).unfocus();
-    // file_picker 13: FilePicker.platform no longer exists —
-    // pickFile() is now a static call on FilePicker itself and
-    // returns a single PlatformFile? directly.
-    final picked = await FilePicker.pickFile();
-    if (picked == null || picked.path == null || !mounted) return;
-    final path = await _copyToAppFiles(picked.path!, 'media');
+    final path = await Navigator.push<String?>(
+      context,
+      MaterialPageRoute(builder: (_) => const DocumentPickerScreen()),
+    );
+    if (path == null || !mounted) return;
+    final copied = await _copyToAppFiles(path, 'media');
     if (!mounted) return;
     await _sendMedia(
       kind: MessageKind.document,
-      filePath: path,
-      fileName: picked.name,
+      filePath: copied,
+      fileName: path.split('/').last,
     );
   }
 
@@ -2950,15 +3033,17 @@ class _ChatScreenState extends State<ChatScreen>
     }
   }
 
-  /// Near the bottom of the list (v1.4.40): within 120 px of the
-  /// end, or no scrollable yet (fresh open — the list starts at
-  /// the bottom anyway). Auto-scroll on arrivals only applies
-  /// when this is true; otherwise the "new message" pill shows.
+  /// Near the bottom of the list (v1.4.40, reversed v2.5.9): the
+  /// list is reversed, so the bottom (latest message) is offset
+  /// 0 — within 120 px of it, or no scrollable yet (fresh open —
+  /// the list starts at the bottom anyway). Auto-scroll on
+  /// arrivals only applies when this is true; otherwise the "new
+  /// message" pill shows.
   bool _isNearBottom() {
     if (!_scroll.hasClients) return true;
     final pos = _scroll.position;
     if (!pos.hasContentDimensions) return true;
-    return pos.maxScrollExtent - pos.pixels <= 120;
+    return pos.pixels <= 120;
   }
 
   /// Hides the "new message" pill once the user scrolls back to
@@ -2995,8 +3080,9 @@ class _ChatScreenState extends State<ChatScreen>
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
+        // Reversed list (v2.5.9): the bottom is offset 0.
         _scroll.animateTo(
-          _scroll.position.maxScrollExtent,
+          0.0,
           duration: const Duration(milliseconds: 250),
           curve: Curves.easeOut,
         );
@@ -3707,14 +3793,52 @@ class _ChatScreenState extends State<ChatScreen>
         'sleepy',
       ],
     ),
+    (
+      // Animated cats (v2.5.9): orange cat faces, drawn in code
+      // (tools/gen_animal_stickers.py) — animated WebP, same flat
+      // style as the faces packs. Every name also exists in the
+      // default pack, so the static face is the fallback.
+      name: 'Cats',
+      pack: 'cats',
+      ext: 'webp',
+      stickers: <String>[
+        'happy',
+        'laugh',
+        'love',
+        'sleepy',
+        'angry',
+        'cry',
+      ],
+    ),
+    (
+      // Animated mice (v2.5.9): grey mouse faces, same generator
+      // and style as the cats — animated WebP.
+      name: 'Mice',
+      pack: 'mice',
+      ext: 'webp',
+      stickers: <String>[
+        'happy',
+        'laugh',
+        'love',
+        'wow',
+        'sleepy',
+        'party',
+      ],
+    ),
   ];
 
-  /// The bundled asset for a sticker of a pack: default PNGs live
-  /// under assets/stickers/default/, animated WebP under
-  /// assets/stickers/animated/. Flutter's Image.asset animates
-  /// WebP natively, no extra dependency.
+  /// The bundled asset for a sticker of a pack: the extension
+  /// comes from the pack's own record (v2.5.9 — the old code
+  /// hard-coded webp for 'animated' only, so new webp packs
+  /// would have resolved to .png). Unknown pack: png.
   static String _stickerAsset(String pack, String name) {
-    final ext = pack == 'animated' ? 'webp' : 'png';
+    var ext = 'png';
+    for (final p in _stickerPacks) {
+      if (p.pack == pack) {
+        ext = p.ext;
+        break;
+      }
+    }
     return 'assets/stickers/$pack/$name.$ext';
   }
 
@@ -3734,12 +3858,13 @@ class _ChatScreenState extends State<ChatScreen>
       stickerPackAndNameFromRef(text);
 
   /// The sticker image for a bubble (v1.6.22): the pack's bundled
-  /// asset, 140x140 like the static pack. If the animated asset
+  /// asset, 140x140 like the static pack. If an animated asset
   /// is missing (older APK, bad bundle), the SAME-NAMED static
   /// face from the default pack renders instead — every animated
-  /// name exists there — and only if that is missing too does the
-  /// neutral placeholder icon show. A sticker NEVER falls through
-  /// to raw "sticker:..." text.
+  /// name exists there (v2.5.9: the cats and mice packs were
+  /// named to match it) — and only if that is missing too does
+  /// the neutral placeholder icon show. A sticker NEVER falls
+  /// through to raw "sticker:..." text.
   Widget _buildStickerImage(String pack, String name, Color fg) {
     Widget placeholder() => Container(
       width: 140,
@@ -3759,14 +3884,14 @@ class _ChatScreenState extends State<ChatScreen>
       _stickerAsset(pack, name),
       width: 140,
       height: 140,
-      errorBuilder: (_, __, ___) => pack == 'animated'
-          ? Image.asset(
+      errorBuilder: (_, __, ___) => pack == 'default'
+          ? placeholder()
+          : Image.asset(
               _stickerAsset('default', name),
               width: 140,
               height: 140,
               errorBuilder: (_, __, ___) => placeholder(),
-            )
-          : placeholder(),
+            ),
     );
   }
 
@@ -3784,21 +3909,25 @@ class _ChatScreenState extends State<ChatScreen>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  // Pack tabs (one pack today; the row is the
-                  // structure more packs plug into).
-                  Row(
-                    children: [
-                      for (var i = 0; i < _stickerPacks.length; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: ChoiceChip(
-                            label: Text(_stickerPacks[i].name),
-                            selected: packIndex == i,
-                            onSelected: (_) =>
-                                setSheetState(() => packIndex = i),
+                  // Pack tabs (v2.5.9: four packs now — the row
+                  // scrolls horizontally so it cannot overflow a
+                  // narrow phone).
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (var i = 0; i < _stickerPacks.length; i++)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              label: Text(_stickerPacks[i].name),
+                              selected: packIndex == i,
+                              onSelected: (_) =>
+                                  setSheetState(() => packIndex = i),
+                            ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 12),
                   // Fixed height: the old shrinkWrap grid inside a
@@ -4533,6 +4662,19 @@ class _ChatScreenState extends State<ChatScreen>
                           )
                         : ListView.builder(
                             controller: _scroll,
+                            // Reversed (v2.5.9): index 0 is the
+                            // LATEST message and offset 0 is the
+                            // bottom — so a chat with only a few
+                            // messages sits at the BOTTOM above the
+                            // composer, WhatsApp-style, instead of
+                            // floating at the top with a big empty
+                            // gap below it (the "msg upore" bug the
+                            // user filmed: two messages at the top,
+                            // empty screen under them). The typing
+                            // bubble is index 0 (below the latest
+                            // message) and "Load earlier messages"
+                            // is the last index (oldest end).
+                            reverse: true,
                             padding: const EdgeInsets.all(12),
                             // +1 for "Load earlier messages" when older
                             // history exists in SQLite (pagination cap).
@@ -4541,38 +4683,40 @@ class _ChatScreenState extends State<ChatScreen>
                                 (_typing ? 1 : 0) +
                                 (_messages.length < _totalCount ? 1 : 0),
                             itemBuilder: (context, i) {
-                              final hasEarlier = _messages.length < _totalCount;
-                              if (hasEarlier && i == 0) {
-                                return Center(
-                                  child: TextButton(
-                                    onPressed: _loadingEarlier
-                                        ? null
-                                        : _loadEarlier,
-                                    child: Text(
-                                      _loadingEarlier
-                                          ? 'Loading…'
-                                          : 'Load earlier messages',
-                                    ),
-                                  ),
-                                );
-                              }
-                              final mi = hasEarlier ? i - 1 : i;
-                              if (_typing && mi == _messages.length) {
+                              if (_typing && i == 0) {
                                 return _TypingBubble(
                                   label: _isGroup ? _typingUser : null,
                                 );
                               }
-                              return Container(
-                                // Tap-to-jump target (v1.4.30): the
-                                // quote box scrolls to this key.
-                                key: _bubbleKeys.putIfAbsent(
-                                  _messages[mi].id,
-                                  () => GlobalKey(),
-                                ),
-                                child: _bubble(
-                                  _messages[mi],
-                                  bubbleMine,
-                                  isLastRead: _messages[mi].id == lastReadId,
+                              final miFromEnd =
+                                  i - (_typing ? 1 : 0);
+                              if (miFromEnd < _messages.length) {
+                                final mi =
+                                    _messages.length - 1 - miFromEnd;
+                                return Container(
+                                  // Tap-to-jump target (v1.4.30): the
+                                  // quote box scrolls to this key.
+                                  key: _bubbleKeys.putIfAbsent(
+                                    _messages[mi].id,
+                                    () => GlobalKey(),
+                                  ),
+                                  child: _bubble(
+                                    _messages[mi],
+                                    bubbleMine,
+                                    isLastRead: _messages[mi].id == lastReadId,
+                                  ),
+                                );
+                              }
+                              return Center(
+                                child: TextButton(
+                                  onPressed: _loadingEarlier
+                                      ? null
+                                      : _loadEarlier,
+                                  child: Text(
+                                    _loadingEarlier
+                                        ? 'Loading…'
+                                        : 'Load earlier messages',
+                                  ),
                                 ),
                               );
                             },
@@ -5026,6 +5170,34 @@ class _ChatScreenState extends State<ChatScreen>
   /// says is gone (404) says so honestly instead of a dead
   /// button. When the Settings switch is OFF, the old explicit
   /// "Tap to download" button is the only state.
+  /// Voice footer (v2.5.9): lock + clock time + ticks, as one
+  /// min-size row — passed INTO VoiceBubble so it sits at the end
+  /// of the bubble's own size/duration row (one meta row total),
+  /// and reused under the download/retry button while a voice
+  /// has not landed yet.
+  Widget _voiceFooter(ChatMessage m, Color fg) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // E2EE (v2.0.9/2.1.0): a small lock before the time proves
+        // this bubble travelled encrypted (text and/or voice file).
+        if (m.encrypted) ...[
+          Icon(
+            Icons.lock_rounded,
+            size: 11,
+            color: fg.withValues(alpha: 0.7),
+          ),
+          const SizedBox(width: 3),
+        ],
+        Text(
+          TimeFormat.clockLabel(m.time),
+          style: TextStyle(fontSize: 11, color: fg.withValues(alpha: 0.7)),
+        ),
+        if (m.isMine) ...[const SizedBox(width: 4), _tickIcon(m)],
+      ],
+    );
+  }
+
   Widget _downloadButton(ChatMessage m, Color fg) {
     // E2EE media (v2.1.0): the file is ciphertext but its key
     // could not be decrypted — never offer a download (it would
@@ -5891,13 +6063,15 @@ class _ChatScreenState extends State<ChatScreen>
                       margin: const EdgeInsets.symmetric(vertical: 4),
                       // Big emoji sits bare on the chat background —
                       // no bubble padding squeezing it (v1.4.27).
-                      // v2.0.6: voice bubbles lose bottom padding
-                      // (8 -> 4) — the height had too much dead
-                      // space under the player.
+                      // v2.5.9: voice bubbles lose more padding
+                      // (12/8/12/4 -> 8/6/8/2) — the user circled
+                      // the dead space on the left of the player;
+                      // the play button no longer shifts -8px
+                      // into the padding either (see VoiceBubble).
                       padding: isBigEmoji
                           ? EdgeInsets.zero
                           : m.kind == MessageKind.voice
-                          ? const EdgeInsets.fromLTRB(12, 8, 12, 4)
+                          ? const EdgeInsets.fromLTRB(8, 6, 8, 2)
                           : const EdgeInsets.symmetric(
                               horizontal: 12,
                               vertical: 8,
@@ -6058,18 +6232,14 @@ class _ChatScreenState extends State<ChatScreen>
                                       m.filePath == null && m.mediaId == null
                                   // v2.0.5: a voice bubble is ALWAYS the
                                   // full bubble width (bubbleMaxWidth
-                                  // minus the bubble's 12px padding
-                                  // each side), however short the voice
-                                  // is. The old IntrinsicWidth parent
-                                  // sized the bubble to the waveform's
-                                  // intrinsic width (~160px), so short
-                                  // voices came out narrow with empty
-                                  // space at the right, and the wave
-                                  // never filled the row.
+                                  // minus the bubble's padding each
+                                  // side), however short the voice is.
+                                  // v2.5.9: padding is 8 each side now,
+                                  // so the width is maxWidth - 16.
                                   ? SizedBox(
                                       width:
                                           Responsive.bubbleMaxWidth(context) -
-                                          24,
+                                          16,
                                       child: VoiceBubble(
                                         durationSec: m.durationSec,
                                         isMine: m.isMine,
@@ -6078,6 +6248,12 @@ class _ChatScreenState extends State<ChatScreen>
                                         viewOnceOpened: m.viewOnceOpened,
                                         waveform: m.waveform,
                                         sizeBytes: m.fileSizeBytes,
+                                        // v2.5.9: the footer (lock +
+                                        // time + ticks) rides at the
+                                        // end of the bubble's own
+                                        // size row — one meta row,
+                                        // not a second row below it.
+                                        footer: _voiceFooter(m, fg),
                                         // Received view-once voices: one full
                                         // play uses them up (file deleted).
                                         onViewOnceOpened:
@@ -6092,7 +6268,63 @@ class _ChatScreenState extends State<ChatScreen>
                                             _onVoiceDurationProbed(m, secs),
                                       ),
                                     )
-                                  : _downloadButton(m, fg),
+                                  // v2.5.9: a received voice that has
+                                  // not landed yet shows the FULL
+                                  // bubble — waveform, size, footer —
+                                  // with a spinner in the play
+                                  // button's spot while it downloads
+                                  // (auto-download kicks off below),
+                                  // and the play button appears the
+                                  // moment the file lands. Only a
+                                  // failed / unavailable / undecrypt-
+                                  // able voice falls back to the
+                                  // download / retry button.
+                                  : (m.mediaId != null &&
+                                        !m.mediaUnavailable &&
+                                        !m.mediaDecryptFailed &&
+                                        !m.downloadFailed)
+                                  ? Builder(
+                                      builder: (context) {
+                                        WidgetsBinding.instance
+                                            .addPostFrameCallback((_) {
+                                              if (mounted) {
+                                                _autoDownload(m);
+                                              }
+                                            });
+                                        return SizedBox(
+                                          width:
+                                              Responsive.bubbleMaxWidth(
+                                                context,
+                                              ) -
+                                              16,
+                                          child: VoiceBubble(
+                                            durationSec: m.durationSec,
+                                            isMine: m.isMine,
+                                            filePath: null,
+                                            viewOnce: m.viewOnce,
+                                            viewOnceOpened: m.viewOnceOpened,
+                                            waveform: m.waveform,
+                                            sizeBytes: m.fileSizeBytes,
+                                            downloading: true,
+                                            footer: _voiceFooter(m, fg),
+                                          ),
+                                        );
+                                      },
+                                    )
+                                  : Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        _downloadButton(m, fg),
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            top: 2,
+                                          ),
+                                          child: _voiceFooter(m, fg),
+                                        ),
+                                      ],
+                                    ),
                             if (m.kind == MessageKind.document)
                               hasLocalFile
                                   ? GestureDetector(
@@ -6274,41 +6506,14 @@ class _ChatScreenState extends State<ChatScreen>
                                   },
                                 ),
                               ),
-                            // Voice bubbles show the WhatsApp footer: clock
-                            // time + tick at the bottom-RIGHT, inside the
-                            // bubble. Other bubbles keep the old footer (tick
-                            // only, time hidden until tapped).
-                            if (m.kind == MessageKind.voice)
-                              Row(
-                                mainAxisSize: MainAxisSize.max,
-                                mainAxisAlignment: MainAxisAlignment.end,
-                                children: [
-                                  // E2EE (v2.0.9/2.1.0): a small lock
-                                  // before the time proves this bubble
-                                  // travelled encrypted (text and/or
-                                  // voice file).
-                                  if (m.encrypted) ...[
-                                    Icon(
-                                      Icons.lock_rounded,
-                                      size: 11,
-                                      color: fg.withValues(alpha: 0.7),
-                                    ),
-                                    const SizedBox(width: 3),
-                                  ],
-                                  Text(
-                                    TimeFormat.clockLabel(m.time),
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      color: fg.withValues(alpha: 0.7),
-                                    ),
-                                  ),
-                                  if (m.isMine) ...[
-                                    const SizedBox(width: 4),
-                                    _tickIcon(m),
-                                  ],
-                                ],
-                              )
-                            else if (isBigEmoji)
+                            // Voice bubbles carry their footer INSIDE
+                            // the bubble (v2.5.9): lock + time + ticks
+                            // ride at the end of the size row in
+                            // VoiceBubble itself — one meta row, not
+                            // a second row below it. Other bubbles
+                            // keep the old footer (tick only, time
+                            // hidden until tapped).
+                            if (isBigEmoji)
                               // WhatsApp-style (v1.4.27): time + tick in a
                               // small pill under the big emoji — the time
                               // is always visible here, not hidden until
