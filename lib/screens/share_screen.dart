@@ -544,46 +544,65 @@ class _ShareScreenState extends State<ShareScreen> {
                   child: ValueListenableBuilder<String>(
                     valueListenable: _service.viewerUsername,
                     builder: (context, viewer, _) {
-                      return AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 250),
-                        transitionBuilder: (child, animation) => FadeTransition(
-                          opacity: animation,
-                          child: SlideTransition(
-                            position: Tween<Offset>(
-                              begin: const Offset(0, 0.3),
-                              end: Offset.zero,
-                            ).animate(animation),
-                            child: child,
-                          ),
-                        ),
-                        child: viewer.isEmpty
-                            ? Text(
-                                'Waiting for a viewer…',
-                                key: const ValueKey('waiting'),
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              )
-                            : Row(
-                                key: ValueKey('watching-$viewer'),
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.visibility_rounded,
-                                    size: 16,
-                                    color: AppColors.onlineGreen,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    '@$viewer is watching',
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
+                      return ValueListenableBuilder<int>(
+                        valueListenable: _service.webViewerCount,
+                        builder: (context, web, _) {
+                          // v2.8.1: browser-link viewers (e.g. a
+                          // PC preview) count as watching too —
+                          // before this the host kept saying
+                          // "Waiting for a viewer…" while the PC
+                          // was already live.
+                          final watching = viewer.isNotEmpty || web > 0;
+                          final label = viewer.isNotEmpty
+                              ? (web > 0
+                                  ? '@$viewer is watching · $web on browser'
+                                  : '@$viewer is watching')
+                              : (web == 1
+                                  ? '1 viewer watching on browser'
+                                  : '$web viewers watching on browser');
+                          return AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 250),
+                            transitionBuilder: (child, animation) =>
+                                FadeTransition(
+                              opacity: animation,
+                              child: SlideTransition(
+                                position: Tween<Offset>(
+                                  begin: const Offset(0, 0.3),
+                                  end: Offset.zero,
+                                ).animate(animation),
+                                child: child,
                               ),
+                            ),
+                            child: !watching
+                                ? Text(
+                                    'Waiting for a viewer…',
+                                    key: const ValueKey('waiting'),
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                  )
+                                : Row(
+                                    key: ValueKey('watching-$viewer-$web'),
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.visibility_rounded,
+                                        size: 16,
+                                        color: AppColors.onlineGreen,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        label,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                          );
+                        },
                       );
                     },
                   ),

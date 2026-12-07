@@ -202,11 +202,20 @@ class ShareService {
   final ValueNotifier<bool> viewerVideoOn = ValueNotifier(false);
   final ValueNotifier<bool> viewerMicOn = ValueNotifier(false);
 
-  /// The viewer currently watching (host side, '' = nobody).
-  /// Set on relay `peer-joined`, cleared on `peer-left`. The
-  /// host screen animates a "viewer joined / left" chip from
-  /// this.
+  /// The app viewer currently watching (host side, '' = no app
+  /// viewer). Set on relay `peer-joined`, cleared on
+  /// `peer-left`. The host screen animates a "viewer joined /
+  /// left" chip from this.
   final ValueNotifier<String> viewerUsername = ValueNotifier('');
+
+  /// Viewer counts (host side, v2.8.1): [viewerCount] is
+  /// everyone watching (app + browser), [webViewerCount] is
+  /// browser-link viewers only (e.g. a PC preview). Set from
+  /// relay `viewers` frames. Before this, browser viewers were
+  /// invisible here, so the host screen kept saying "Waiting
+  /// for a viewer…" while a PC was already watching.
+  final ValueNotifier<int> viewerCount = ValueNotifier(0);
+  final ValueNotifier<int> webViewerCount = ValueNotifier(0);
 
   /// Set when a `share-invite` arrives from a peer. Cleared when
   /// the viewer joins, declines, or the share ends. Home watches
@@ -584,10 +593,22 @@ class ShareService {
           unawaited(_endFromRelayError(message));
         }
       case 'viewers':
-        // Host side: the count dropping to zero means nobody is
-        // watching any more (peer-left normally says who).
-        final count = (msg['count'] as num?)?.toInt() ?? 0;
-        if (_roleIsHost && count == 0) _clearViewerPresence();
+        // Host side (v2.8.1): `count` is everyone watching
+        // (app + browser), `web_count` is browser-link viewers
+        // only. A PC preview therefore counts here, so the
+        // host screen stops saying "Waiting for a viewer…"
+        // while the browser is live. Older servers send only
+        // `count` (app viewers) — then web stays 0, as before.
+        if (_roleIsHost) {
+          final count = (msg['count'] as num?)?.toInt() ?? 0;
+          final web = (msg['web_count'] as num?)?.toInt() ?? 0;
+          final app = (msg['app_count'] as num?)?.toInt() ?? (count - web);
+          viewerCount.value = count < 0 ? 0 : count;
+          webViewerCount.value = web < 0 ? 0 : web;
+          // No app viewer left: drop the app viewer's PiP /
+          // username, but keep the browser count on screen.
+          if (app <= 0) _clearViewerPresence();
+        }
       case 'peer-joined':
         if (_roleIsHost) {
           final username = msg['username'] as String? ?? '';
@@ -1028,6 +1049,8 @@ class ShareService {
     viewerVideoOn.value = false;
     viewerMicOn.value = false;
     viewerUsername.value = '';
+    viewerCount.value = 0;
+    webViewerCount.value = 0;
     state.value = ShareState.starting;
     try {
       if (kind == ShareKind.camera) {
@@ -1148,6 +1171,8 @@ class ShareService {
     joinMicEnabled.value = false;
     viewerVideoOn.value = false;
     viewerMicOn.value = false;
+    viewerCount.value = 0;
+    webViewerCount.value = 0;
     state.value = ShareState.starting;
     try {
       final data = await _postJson('/share/join', {
@@ -1224,6 +1249,8 @@ class ShareService {
     peerUsername = '';
     peerDisplayName = '';
     viewerUsername.value = '';
+    viewerCount.value = 0;
+    webViewerCount.value = 0;
     incomingInvite.value = null;
     micMuted.value = true;
     cameraEnabled.value = true;
@@ -1240,6 +1267,8 @@ class ShareService {
       micMuted.value = true;
       cameraEnabled.value = true;
       viewerUsername.value = '';
+      viewerCount.value = 0;
+      webViewerCount.value = 0;
       reconnecting.value = false;
       joinCameraEnabled.value = false;
       joinMicEnabled.value = false;
@@ -1593,6 +1622,8 @@ class ShareService {
     micMuted.value = true;
     cameraEnabled.value = true;
     viewerUsername.value = '';
+    viewerCount.value = 0;
+    webViewerCount.value = 0;
     elapsed.value = Duration.zero;
     // The foreground service ends with the share. Best-effort;
     // a watch-only viewer never started it.
