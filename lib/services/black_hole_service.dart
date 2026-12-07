@@ -167,4 +167,23 @@ class BlackHoleService {
     _lockedUntil = null;
     await _save();
   }
+
+  /// The hidden-chat list (v2.7.2) — the same `hidden_chats_v1`
+  /// set Home already keeps: chat ids (`live-<username>` for
+  /// 1-1, `group-<id>` for groups). The PIN service owns the
+  /// lookups so every screen asks the same question the same
+  /// way, instead of each re-reading the prefs key.
+  static const hiddenChatsKey = 'hidden_chats_v1';
+
+  static Future<Set<String>> loadHiddenChatIds() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(hiddenChatsKey) ?? const <String>[])
+        .toSet();
+  }
+
+  static Future<bool> isChatHidden(String chatId) async =>
+      (await loadHiddenChatIds()).contains(chatId);
+
+  static bool isUsernameHidden(Set<String> hiddenIds, String username) =>
+      hiddenIds.contains('live-$username');
 }

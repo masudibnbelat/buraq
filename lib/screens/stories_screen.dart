@@ -13,6 +13,7 @@ import 'package:video_player/video_player.dart';
 import '../config/api_config.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
+import '../services/black_hole_service.dart';
 import '../services/chat_service.dart';
 import '../services/local_db.dart';
 import '../theme/app_theme.dart';
@@ -23,6 +24,7 @@ import '../services/story_service.dart';
 import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
+import 'black_hole_screen.dart';
 import 'chat_screen.dart';
 import 'media_gallery_panel.dart';
 
@@ -2228,7 +2230,8 @@ class _Buddy {
 /// The Buddies tab: every accepted friend as a list — avatar
 /// with the shared online dot, display name + @username, tap
 /// opens their inbox. Sorted active first (A–Z), then inactive
-/// (A–Z), case-insensitive.
+/// (A–Z), case-insensitive. Black Hole (v2.7.2): hidden friends
+/// are NOT listed here at all — see [_loadBuddies].
 ///
 /// "Accepted friend" is exactly FriendRequestStore.accepted —
 /// the set the app already maintains: accepting an incoming
@@ -2301,11 +2304,18 @@ class _BuddiesTabState extends State<_BuddiesTab>
   /// from the cached profiles, presence seeded from the server.
   /// Profile refresh runs after the list paints, so an offline
   /// open still shows the list at once.
+  ///
+  /// Black Hole (v2.7.2): a hidden contact shows NOWHERE — the
+  /// Buddies list is the leak the user reported (a Black-Holed
+  /// friend was listed here and tapped straight into the inbox),
+  /// so hidden usernames never reach [_buddies] at all.
   Future<void> _loadBuddies() async {
     final store = FriendRequestStore.instance;
     await store.load();
+    final hidden = await BlackHoleService.loadHiddenChatIds();
     final loaded = <_Buddy>[];
     for (final u in store.accepted) {
+      if (BlackHoleService.isUsernameHidden(hidden, u)) continue;
       final p = await LocalDb.instance.getProfileCached(u);
       loaded.add(
         _Buddy(
@@ -2402,6 +2412,11 @@ class _BuddiesTabState extends State<_BuddiesTab>
   /// Tap a buddy → their inbox, exactly like opening the same
   /// chat from Home: same `live-<username>` id, same ChatItem
   /// shape, mark read first so the badge clears.
+  ///
+  /// Black Hole (v2.7.2): the backstop for a stale list — the
+  /// contact may have been hidden after this tab loaded, so a
+  /// hidden chat still goes through the PIN gate, never straight
+  /// into the inbox.
   Future<void> _openBuddyChat(_Buddy buddy) async {
     final me = AuthService.instance.username ?? '';
     final chat = ChatItem(
@@ -2415,15 +2430,22 @@ class _BuddiesTabState extends State<_BuddiesTab>
       avatarUrl: buddy.hasAvatar ? ApiClient().avatarUrl(buddy.username) : null,
       avatarPath: buddy.avatarPath,
     );
-    if (me.isNotEmpty) {
-      await LocalDb.instance.markContactRead(me, chat.id);
-    }
-    if (!mounted) return;
-    await Navigator.push(
+    final opened = await openChatWithHiddenGate(
       context,
-      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+      chat,
+      open: (c) async {
+        if (me.isNotEmpty) {
+          await LocalDb.instance.markContactRead(me, c.id);
+        }
+        if (!mounted) return;
+        await Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => ChatScreen(chat: c)),
+        );
+      },
     );
-    if (mounted) unawaited(_loadBuddies());
+    if (!opened || !mounted) return;
+    unawaited(_loadBuddies());
   }
 
   double _avatarRadius(BuildContext context) =>

@@ -115,6 +115,63 @@ class _BlackHoleBackend implements PinLockBackend {
   int get failsLeft => BlackHoleService.instance.failsLeft;
 }
 
+/// The Black Hole PIN gate, reusable outside the vault (v2.7.2):
+/// the SAME AppLockScreen the vault itself shows — unlock mode
+/// (setup mode on first entry, exactly like the vault), Black
+/// Hole backend, tall eye medallion — pushed as a route. True
+/// when the user unlocks it; false on Cancel / system back.
+/// No new PIN screen is invented: this is the vault's own gate.
+Future<bool> requestBlackHoleUnlock(BuildContext context) async {
+  await BlackHoleService.instance.ensureLoaded();
+  final pinSet = BlackHoleService.instance.isPinSet;
+  final unlocked = await Navigator.push<bool>(
+    context,
+    MaterialPageRoute<bool>(
+      builder: (routeCtx) => AppLockScreen(
+        mode: pinSet ? AppLockMode.unlock : AppLockMode.setup,
+        title: pinSet ? 'Black Hole' : 'Set a Black Hole PIN',
+        backend: _BlackHoleBackend(),
+        medallion: RotatedBox(
+          quarterTurns: 1,
+          child: Icon(
+            Icons.visibility_rounded,
+            size: 30,
+            color: Theme.of(
+              routeCtx,
+            ).colorScheme.primary.withValues(alpha: 0.75),
+          ),
+        ),
+        setupSubtitle:
+            'Numbers only — exactly 4 digits. This PIN only opens Black Hole. It is separate from App lock.',
+        unlockSubtitle: 'Enter your Black Hole PIN.',
+        onSuccess: () => Navigator.pop(routeCtx, true),
+        onCancel: () => Navigator.pop(routeCtx, false),
+      ),
+    ),
+  );
+  return unlocked ?? false;
+}
+
+/// Open a chat, or the Black Hole PIN gate first when the chat
+/// is hidden (v2.7.2 — the backstop for every route into a chat:
+/// the list filtering is the primary fix, this catches any
+/// route the lists missed or any list gone stale). Returns true
+/// when the chat was opened, false when the gate said no.
+/// [alreadyUnlocked] is for the vault itself: it opens chats
+/// from inside the unlocked vault, so it must not ask again.
+Future<bool> openChatWithHiddenGate(
+  BuildContext context,
+  ChatItem chat, {
+  required Future<void> Function(ChatItem) open,
+  bool alreadyUnlocked = false,
+}) async {
+  if (!alreadyUnlocked && await BlackHoleService.isChatHidden(chat.id)) {
+    if (!await requestBlackHoleUnlock(context)) return false;
+  }
+  await open(chat);
+  return true;
+}
+
 class _BlackHoleScreenState extends State<BlackHoleScreen> {
   static final _backend = _BlackHoleBackend();
 

@@ -586,6 +586,10 @@ class MainActivity : FlutterActivity() {
         // on; otherwise speaker off (earpiece). getAudioState
         // answers {'wired', 'bluetooth', 'speakerphoneOn', 'mode',
         // 'route'} so Dart can verify the route actually took.
+        // resetAudioAfterCall (v2.7.3): undoes everything the call
+        // forced — MODE_NORMAL, stop SCO, clear the communication
+        // device, speakerphone off — and answers true. Guarded by
+        // callLive: false while a call is live.
         // WHY NATIVE: flutter_webrtc's AudioSwitchManager posts
         // every routing call to a Handler and silently no-ops
         // before its AudioSwitch has enumerated devices — and its
@@ -619,6 +623,9 @@ class MainActivity : FlutterActivity() {
                     }
                     "getAudioState" -> {
                         result.success(audioStateMap())
+                    }
+                    "resetAudioAfterCall" -> {
+                        result.success(resetAudioAfterCall())
                     }
                     "requestBluetoothConnect" -> {
                         requestBluetoothConnect(result)
@@ -1273,6 +1280,71 @@ class MainActivity : FlutterActivity() {
             audioManager.isBluetoothScoOn = true
             audioManager.startBluetoothSco()
         } catch (_: Exception) {
+        }
+    }
+
+    // Post-call audio reset (v2.7.3, "burak/audio"): undo
+    // EVERYTHING the call paths forced, in one place — called
+    // from Dart's _cleanup (every answered-call end path) and
+    // _resetState (decline / timeout), plus once at app start
+    // when no call is live (a call killed mid-call leaves the
+    // phone stuck with nothing to clean up).
+    // WHY THIS EXISTS: the v1.9.5 restore (flutter_webrtc
+    // peer-connection dispose -> AudioSwitch deactivate) cannot
+    // undo the native side. The deactivate restores the mode
+    // saved at activation — for incoming calls the ring had
+    // already forced MODE_IN_COMMUNICATION, so the "restore"
+    // can restore call mode — and it is posted to a Handler,
+    // so it can land after the dispose returns. Worse, the SCO
+    // communication device was set by OUR applyCallRoute
+    // (setCommunicationDevice on API 31+), so the plugin never
+    // selected it and never clears it. A stuck SCO device
+    // suspends A2DP: BT media goes silent while BT calls still
+    // work — the exact reported symptom. So the reset stops
+    // SCO, clears the communication device, turns the
+    // speakerphone off and returns the mode to NORMAL itself.
+    // Guarded by callLive: a live call's WebRTC owns the mode
+    // then, and this must never fight it.
+    private fun resetAudioAfterCall(): Boolean {
+        if (callLive) return false
+        return try {
+            val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+            try {
+                audioManager.stopBluetoothSco()
+            } catch (_: Exception) {
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    audioManager.clearCommunicationDevice()
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoOn = false
+            } catch (_: Exception) {
+            }
+            try {
+                audioManager.isSpeakerphoneOn = false
+            } catch (_: Exception) {
+            }
+            try {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            } catch (_: Exception) {
+            }
+            // Best-effort focus abandon: the app itself holds no
+            // focus-request object (the plugin's AudioSwitch owns
+            // the call focus and abandons it on deactivate); a
+            // null listener is a no-op at worst, never a crash.
+            try {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(null)
+            } catch (_: Exception) {
+            }
+            ringForcedCommunicationMode = false
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

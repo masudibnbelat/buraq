@@ -10,6 +10,7 @@ import '../widgets/pill_button.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../widgets/responsive.dart';
+import 'black_hole_screen.dart';
 import 'chat_screen.dart';
 
 /// Small QR modal (v1.1.23): just the QR code of your invite
@@ -194,7 +195,6 @@ class _InviteSheetState extends State<InviteSheet> {
         setState(() => _error = 'No user with this username');
         return;
       }
-      Navigator.pop(context);
       final chat = ChatItem(
         id: 'live-$q',
         name: q,
@@ -203,10 +203,24 @@ class _InviteSheetState extends State<InviteSheet> {
         time: DateTime.now(),
         avatarColor: Colors.teal,
       );
-      Navigator.push(
+      // Black Hole (v2.7.2): inviting by username is a route
+      // into the chat — a hidden contact goes through the PIN
+      // gate before this sheet closes and the chat opens.
+      final opened = await openChatWithHiddenGate(
         context,
-        MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+        chat,
+        open: (c) async {
+          Navigator.pop(context);
+          await Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => ChatScreen(chat: c)),
+          );
+        },
       );
+      if (!opened) {
+        if (mounted) setState(() => _busy = false);
+        return;
+      }
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (_) {

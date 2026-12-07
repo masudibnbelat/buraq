@@ -2725,7 +2725,21 @@ class _ChatListPageState extends State<ChatListPage>
     });
   }
 
-  Future<void> _openChat(ChatItem chat) async {
+  /// Black Hole (v2.7.2): a hidden chat never opens straight
+  /// from Home — the PIN gate comes first. [skipHiddenGate] is
+  /// ONLY for the vault itself (its onOpenChat): the vault is
+  /// already unlocked, so asking again would double-prompt.
+  Future<void> _openChat(ChatItem chat, {bool skipHiddenGate = false}) async {
+    final opened = await openChatWithHiddenGate(
+      context,
+      chat,
+      alreadyUnlocked: skipHiddenGate,
+      open: (c) => _openChatNow(c),
+    );
+    if (!opened) return;
+  }
+
+  Future<void> _openChatNow(ChatItem chat) async {
     // Opening a chat marks it read in the SQLite inbox.
     if (_owner.isNotEmpty && chat.id != 'note-to-self') {
       unawaited(LocalDb.instance.markContactRead(_owner, chat.id));
@@ -3064,7 +3078,7 @@ class _ChatListPageState extends State<ChatListPage>
           presence: _presence,
           presencePulse: _presencePulse,
           pinnedIds: _pinnedIds,
-          onOpenChat: _openChat,
+          onOpenChat: (chat) => _openChat(chat, skipHiddenGate: true),
           onShowMenu: _showChatMenu,
           onClose: _closeBlackHole,
         ),

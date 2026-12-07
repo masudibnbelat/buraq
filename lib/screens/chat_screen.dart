@@ -17,6 +17,7 @@ import 'package:video_player/video_player.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/avatar_cache.dart';
+import '../services/black_hole_service.dart';
 import '../services/call_service.dart';
 import '../services/chat_pins.dart';
 import '../services/group_meta.dart';
@@ -3540,8 +3541,15 @@ class _ChatScreenState extends State<ChatScreen>
   /// staggering in. The SEND below is untouched.
   Future<void> _forwardMessage(ChatMessage m) async {
     await FriendRequestStore.instance.load();
+    // Black Hole (v2.7.2): a hidden contact is not a forward
+    // target — the picker is a contacts list, and a hidden
+    // contact shows NOWHERE. Forwarding into the vault chat
+    // would also drop a message in unseen.
+    final hidden = await BlackHoleService.loadHiddenChatIds();
     final usernames = <String>[
-      ...FriendRequestStore.instance.accepted,
+      ...FriendRequestStore.instance.accepted.where(
+        (u) => !BlackHoleService.isUsernameHidden(hidden, u),
+      ),
       for (final u in FriendRequestStore.instance.outgoingPending)
         if (!FriendRequestStore.instance.accepted.contains(u)) u,
     ];

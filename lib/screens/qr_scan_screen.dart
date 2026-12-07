@@ -6,6 +6,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../widgets/common.dart';
+import 'black_hole_screen.dart';
 import 'chat_screen.dart';
 import 'profile_screen.dart';
 import 'qr_view_screen.dart';
@@ -97,10 +98,20 @@ class _QrScanScreenState extends State<QrScanScreen> {
               ? ApiClient().groupPhotoUrl(groupId, photoVersion)
               : null,
         );
-        Navigator.pushReplacement(
+        // Black Hole (v2.7.2): joining a group by QR is a route
+        // into that group chat — a hidden group goes through the
+        // PIN gate instead of opening straight in.
+        await openChatWithHiddenGate(
           context,
-          MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+          chat,
+          open: (c) async {
+            await Navigator.pushReplacement(
+              context,
+              MaterialPageRoute(builder: (_) => ChatScreen(chat: c)),
+            );
+          },
         );
+        if (mounted) setState(() => _handled = false);
       } on ApiException catch (e) {
         if (!mounted) return;
         setState(() => _checking = false);

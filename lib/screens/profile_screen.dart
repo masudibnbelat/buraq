@@ -24,6 +24,7 @@ import '../widgets/common.dart';
 import '../widgets/pill_button.dart';
 import '../widgets/responsive.dart';
 import 'avatar_viewer.dart';
+import 'black_hole_screen.dart';
 import 'calls_screen.dart';
 import 'chat_screen.dart';
 
@@ -939,9 +940,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
       time: DateTime.now(),
       avatarColor: Colors.teal,
     );
-    Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    // Black Hole (v2.7.2): the Message button is a route into
+    // the chat — a hidden contact goes through the PIN gate.
+    unawaited(
+      openChatWithHiddenGate(
+        context,
+        chat,
+        open: (c) async {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => ChatScreen(chat: c)),
+          );
+        },
+      ),
     );
   }
 
@@ -975,11 +986,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
         time: DateTime.now(),
         avatarColor: Colors.teal,
       );
-      Navigator.push(
+      // Black Hole (v2.7.2): jumping into the chat from a pinned
+      // message is a route into the chat — same PIN gate.
+      await openChatWithHiddenGate(
         context,
-        MaterialPageRoute(
-          builder: (_) => ChatScreen(chat: chat, initialJumpMessageId: jumpId),
-        ),
+        chat,
+        open: (c) async {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) =>
+                  ChatScreen(chat: c, initialJumpMessageId: jumpId),
+            ),
+          );
+        },
       );
     }
   }
@@ -1665,10 +1685,22 @@ class _MemberProfileModalState extends State<_MemberProfileModal> {
       time: DateTime.now(),
       avatarColor: Colors.teal,
     );
-    Navigator.pop(context);
-    Navigator.push(
-      widget.parentContext,
-      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
+    // Black Hole (v2.7.2): the member modal's Message button is
+    // a route into the chat — a hidden member goes through the
+    // PIN gate. The gate shows over this modal; on success the
+    // modal closes and the chat opens on the parent context.
+    unawaited(
+      openChatWithHiddenGate(
+        context,
+        chat,
+        open: (c) async {
+          Navigator.pop(context);
+          await Navigator.push(
+            widget.parentContext,
+            MaterialPageRoute(builder: (_) => ChatScreen(chat: c)),
+          );
+        },
+      ),
     );
   }
 

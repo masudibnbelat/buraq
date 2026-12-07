@@ -654,6 +654,17 @@ class CallService {
   Timer? _routeReassertTimerA;
   Timer? _routeReassertTimerB;
 
+  /// Second pass of the post-call audio reset (v2.7.3): the
+  /// plugin's AudioSwitch deactivate is posted to a Handler and
+  /// can land AFTER the synchronous reset in [_resetAudioAfterCall],
+  /// restoring the mode it saved at activation. One delayed
+  /// re-reset (~500 ms) is the last word. Cancelled in
+  /// [_setupPeerConnection] — a new call starting inside the
+  /// window must never have its route reset — and in
+  /// [_resetAudioAfterCall] before re-scheduling, so end paths
+  /// never stack timers.
+  Timer? _postCallAudioResetTimer;
+
   /// True once the callee's phone started ringing (v1.1.34
   /// 'ringing' signal): CallScreen shows "Ringing…" instead of
   /// "Calling…" so the caller can see the call actually went
@@ -720,6 +731,20 @@ class CallService {
         peerRinging.value = true;
       }
     });
+    // v2.7.3: app-start safety net — a call killed mid-call
+    // (app killed / swiped away / crash) leaves
+    // MODE_IN_COMMUNICATION + SCO stuck with nothing left to
+    // clean up. ensureListening runs at login, so the next app
+    // open resets the audio once. Only when truly idle: never
+    // while a call is live or ringing — a reset mid-ring would
+    // knock the ring off the headset for a moment (the ring
+    // re-forces the mode itself right after, but stay out
+    // entirely then).
+    if (status.value == CallStatus.idle &&
+        !incoming.value &&
+        _ringAsset == null) {
+      unawaited(_resetAudioAfterCall());
+    }
   }
 
   /// Loop one of the bundled ring sounds until _stopRing. A failure
@@ -1323,6 +1348,10 @@ class CallService {
     // v2.6.5: the route re-assert timers die here too (decline
     // / timeout / auto-reset) — never fire into the next call.
     _cancelRouteReasserts();
+    // v2.7.3: same as _cleanup — a stale plug/unplug debounce
+    // firing after the call ended must never re-apply the route.
+    _deviceChangeTimer?.cancel();
+    _deviceChangeTimer = null;
     // v1.6.9: the network watch and any handover window die
     // with the call — never leak past it.
     unawaited(_connectivitySub?.cancel());
@@ -1361,6 +1390,14 @@ class CallService {
     // The pre-answer camera (if it ever started) goes off here:
     // decline / timeout / auto-reset must never leave it running.
     unawaited(_stopLocalMedia());
+    // v2.7.3: decline / timeout has no peer connection to
+    // dispose, but the video pre-answer preview already started
+    // the AudioSwitch and the ring forced MODE_IN_COMMUNICATION
+    // — the native reset is what returns the phone to normal
+    // audio here. Native callLive is already false on these
+    // paths (the foreground service never started), so the
+    // native guard lets it through.
+    unawaited(_resetAudioAfterCall());
     status.value = CallStatus.idle;
     peerUsername = '';
     peerDisplayName = '';
@@ -1878,7 +1915,23 @@ class CallService {
   /// lost or later re-selected), the synchronous native call
   /// runs LAST so it is the final word.
   Future<void> _applyRoute({bool? speaker}) async {
+    // v2.7.3: a route apply that started while the call was live
+    // must never land after the call ended — the awaits below
+    // (device enumeration) are long enough for a hangup to slip
+    // in between, and a late native apply would re-force
+    // MODE_IN_COMMUNICATION + SCO after the post-call reset.
+    // Checked twice: once now, once after the await.
+    final liveNow =
+        status.value == CallStatus.calling ||
+        status.value == CallStatus.incoming ||
+        status.value == CallStatus.connected;
+    if (!liveNow) return;
     final headsetId = await _connectedHeadsetDeviceId();
+    final liveAfterAwait =
+        status.value == CallStatus.calling ||
+        status.value == CallStatus.incoming ||
+        status.value == CallStatus.connected;
+    if (!liveAfterAwait) return;
     if (headsetId != null) {
       await _routeToHeadset(headsetId);
       return;
@@ -1920,6 +1973,76 @@ class CallService {
     _routeReassertTimerA = null;
     _routeReassertTimerB?.cancel();
     _routeReassertTimerB = null;
+  }
+
+  /// Post-call audio reset (v2.7.3) — the ONE place that undoes
+  /// everything a call forced on the audio system, and the fix
+  /// for the Bluetooth regression (calls work, then BT media is
+  /// dead until the app is killed):
+  ///
+  /// * The v1.9.5 restore (peer-connection dispose) is not
+  ///   enough since v2.6.5: the native `applyCallRoute` sets
+  ///   MODE_IN_COMMUNICATION and, on API 31+, the SCO
+  ///   communication device DIRECTLY, and nothing ever undid
+  ///   the native side — `stopBluetoothSco()` only ran inside
+  ///   `applyCallRoute` branches and `clearCommunicationDevice()`
+  ///   nowhere. A stuck SCO device suspends A2DP, so BT media
+  ///   goes silent while BT calls still work.
+  /// * The plugin's deactivate restores the mode it saved at
+  ///   activation — for incoming calls the ring had already
+  ///   forced MODE_IN_COMMUNICATION, so the "restore" can
+  ///   restore call mode — and it is posted to a Handler, so it
+  ///   can land after the dispose returns.
+  ///
+  /// So the reset is done HERE, natively, after the dispose:
+  /// MODE_NORMAL + stop SCO + clear the communication device +
+  /// speakerphone off (+ best-effort focus abandon — the real
+  /// focus is the plugin's, released by its deactivate).
+  /// Guarded natively by `callLive` (MainActivity): it never
+  /// runs while a call is live. Called from [_cleanup] (every
+  /// answered-call end path) and [_resetState] (decline /
+  /// timeout — no peer connection exists there, but the video
+  /// pre-answer preview already started the AudioSwitch and
+  /// the ring forced the mode, so those paths need it too).
+  /// Idempotent and safe to call twice.
+  Future<void> _resetAudioAfterCall() async {
+    _cancelPostCallAudioReset();
+    try {
+      await _audioChannel.invokeMethod<bool>('resetAudioAfterCall');
+    } catch (_) {
+      // Old build without the native method (or the channel is
+      // down): the plugin dispose above is still the fallback.
+    }
+    _schedulePostCallAudioReset();
+  }
+
+  /// Delayed second pass of the reset (see
+  /// [_resetAudioAfterCall]): the plugin's async deactivate can
+  /// land after the synchronous reset and re-force call mode,
+  /// so NORMAL is re-asserted once more ~500 ms later. Fires
+  /// ONLY when no call is live or ringing by then — a new call
+  /// that started in the meantime is never touched.
+  void _schedulePostCallAudioReset() {
+    _postCallAudioResetTimer?.cancel();
+    _postCallAudioResetTimer = Timer(
+      const Duration(milliseconds: 500),
+      () async {
+        _postCallAudioResetTimer = null;
+        final idle =
+            status.value != CallStatus.calling &&
+            status.value != CallStatus.incoming &&
+            status.value != CallStatus.connected;
+        if (!idle || incoming.value || _ringAsset != null) return;
+        try {
+          await _audioChannel.invokeMethod<bool>('resetAudioAfterCall');
+        } catch (_) {}
+      },
+    );
+  }
+
+  void _cancelPostCallAudioReset() {
+    _postCallAudioResetTimer?.cancel();
+    _postCallAudioResetTimer = null;
   }
 
   /// One re-assert firing (v2.6.5). A route the user picked by
@@ -2190,6 +2313,11 @@ class CallService {
   }
 
   Future<void> _setupPeerConnection() async {
+    // v2.7.3: a new call starting inside the 500 ms post-call
+    // reset window must never have its route reset — every call
+    // start (outgoing, accept, rejoin) comes through here, so
+    // this is the one place the delayed second pass dies.
+    _cancelPostCallAudioReset();
     // v2.6.8: ask for BLUETOOTH_CONNECT before the mic/camera
     // prompts (API 31+ only; native no-ops below 31, when
     // already granted, or when already asked this run). Every
@@ -3939,6 +4067,13 @@ class CallService {
     // v2.6.5: the route re-assert timers die with the call —
     // a 1200 ms re-assert must never fire into the next call.
     _cancelRouteReasserts();
+    // v2.7.3: the 300 ms plug/unplug debounce is never cancelled
+    // anywhere else — a stale firing mid-cleanup sees status
+    // still `connected` and re-applies the call route (mode +
+    // SCO) AFTER the dispose below. Kill it here, before the
+    // audio teardown.
+    _deviceChangeTimer?.cancel();
+    _deviceChangeTimer = null;
     // v1.6.9: the network watch and any handover window die
     // with the call — never leak past it.
     unawaited(_connectivitySub?.cancel());
@@ -4012,6 +4147,13 @@ class CallService {
     try {
       await Helper.setSpeakerphoneOn(false);
     } catch (_) {}
+    // v2.7.3: the native post-call reset (MODE_NORMAL + stop
+    // SCO + clear the communication device) — the plugin
+    // dispose above cannot undo the native route the app
+    // forced. Runs after _stopCallForegroundService above set
+    // native callLive=false, so the native guard lets it
+    // through.
+    await _resetAudioAfterCall();
     isMuted.value = false;
     isSpeakerOn.value = false;
     isVideoOn.value = true;

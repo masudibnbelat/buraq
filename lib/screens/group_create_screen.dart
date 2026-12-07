@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/black_hole_service.dart';
 import '../services/builtin_avatar.dart';
 import '../services/e2ee_service.dart';
 import '../services/friend_requests.dart';
@@ -66,10 +67,20 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
 
   Future<void> _loadFriends() async {
     await FriendRequestStore.instance.load();
+    // Black Hole (v2.7.2): the member picker is a contacts list
+    // — a hidden contact shows NOWHERE, so they cannot be
+    // picked into a new group from here either.
+    final hidden = await BlackHoleService.loadHiddenChatIds();
     if (!mounted) return;
     setState(() {
       _friends =
-          FriendRequestStore.instance.accepted.where((u) => u != _me).toList()
+          FriendRequestStore.instance.accepted
+              .where(
+                (u) =>
+                    u != _me &&
+                    !BlackHoleService.isUsernameHidden(hidden, u),
+              )
+              .toList()
             ..sort();
     });
   }

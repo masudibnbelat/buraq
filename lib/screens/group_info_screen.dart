@@ -16,6 +16,7 @@ import '../config/api_config.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/black_hole_service.dart';
 import '../services/builtin_avatar.dart';
 import '../services/chat_pins.dart';
 import '../services/e2ee_service.dart';
@@ -285,8 +286,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     // more, so the friend picker offers them again. The server
     // adds them for real, so they receive the group's messages.
     await FriendRequestStore.instance.load();
+    // Black Hole (v2.7.2): the add-member picker is a contacts
+    // list — a hidden contact shows NOWHERE, so they cannot be
+    // picked back into the group from here either.
+    final hidden = await BlackHoleService.loadHiddenChatIds();
     final friends = FriendRequestStore.instance.accepted
-        .where((u) => u != _me && !_members.contains(u))
+        .where(
+          (u) =>
+              u != _me &&
+              !_members.contains(u) &&
+              !BlackHoleService.isUsernameHidden(hidden, u),
+        )
         .toList();
     if (!mounted) return;
     if (friends.isEmpty) {

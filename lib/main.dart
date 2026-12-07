@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/models.dart';
 import 'screens/app_lock_screen.dart';
+import 'screens/black_hole_screen.dart';
 import 'screens/calls_screen.dart';
 import 'screens/chat_screen.dart';
 import 'screens/profile_screen.dart';
@@ -570,7 +571,19 @@ Future<void> handleNotificationTap(String payload) async {
       // on the same notification) — pushing a second copy of
       // the same ChatScreen would stack it on itself.
       if (ChatService.currentOpenChatId == chat.id) return;
-      nav.push(MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)));
+      // Black Hole (v2.7.2): a notification tap is a route into
+      // the chat — a hidden chat goes through the PIN gate
+      // instead of opening straight in. (Notifications for
+      // hidden chats are no longer posted at all — see
+      // NotificationService.showMessage — so this only fires
+      // for a banner posted before the chat was hidden.)
+      await openChatWithHiddenGate(
+        nav.context,
+        chat,
+        open: (c) async {
+          nav.push(MaterialPageRoute(builder: (_) => ChatScreen(chat: c)));
+        },
+      );
     }
     // Unknown chat: stay on Home.
     return;
@@ -695,9 +708,21 @@ Future<void> _handlePendingDeepLink() async {
           ? ApiClient().groupPhotoUrl(groupId, photoVersion)
           : null,
     );
-    navigatorKey.currentState?.push(
-      MaterialPageRoute(builder: (_) => ChatScreen(chat: chat)),
-    );
+    // Black Hole (v2.7.2): a group invite deep link is a route
+    // into that group chat — a hidden group goes through the
+    // PIN gate instead of opening straight in.
+    final ctx = navigatorKey.currentContext;
+    if (ctx != null) {
+      await openChatWithHiddenGate(
+        ctx,
+        chat,
+        open: (c) async {
+          navigatorKey.currentState?.push(
+            MaterialPageRoute(builder: (_) => ChatScreen(chat: c)),
+          );
+        },
+      );
+    }
   } on ApiException catch (e) {
     await DeepLinkService.clearPendingLink();
     final ctx = navigatorKey.currentContext;

@@ -10,6 +10,7 @@ import 'package:http/http.dart' as http;
 import '../config/api_config.dart';
 import '../theme/app_theme.dart';
 import '../models/models.dart';
+import 'black_hole_service.dart';
 
 /// Local notifications for messages + incoming calls.
 ///
@@ -439,6 +440,16 @@ class NotificationService {
     required String preview,
     required String chatId,
   }) async {
+    // Black Hole (v2.7.2): a hidden chat shows NOWHERE — no
+    // banner, no sender name, no preview on the lock screen.
+    // This is the single choke point for every message
+    // notification (socket path, FCM foreground, FCM missed
+    // call), so all three are covered at once. A prefs read
+    // that fails (e.g. the background isolate) falls through
+    // to the old behaviour instead of dropping a real message.
+    try {
+      if (await BlackHoleService.isChatHidden(chatId)) return;
+    } catch (_) {}
     if (!await _ensureReady()) {
       print('Buraq: message notification dropped — plugin not ready');
       return;
