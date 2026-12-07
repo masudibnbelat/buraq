@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../config/api_config.dart';
 import 'auth_service.dart';
 import 'chat_service.dart';
+import 'turn_credentials.dart';
 import 'voice_service.dart';
 
 /// v1.7.9: TWO kinds only — screen and camera. The separate
@@ -1171,6 +1172,51 @@ class ShareService {
               params: lk.VideoParametersPresets.h720_169,
             ),
     );
+    // v2.7.5 — MOBILE-DATA FIX: screen/camera share worked on
+    // Wi-Fi / PC but failed on mobile data — the viewer joined
+    // Asif's share, LiveKit connected, the timer ran, but no
+    // video track ever arrived (38 s, then 24 s+, ending in the
+    // 25 s watchdog "Connected, but no video arrived"). Both
+    // phones were on 4G. Signalling (wss) worked; media did
+    // not. Cause: room.connect() was called with no
+    // ConnectOptions, so the SDK used only LiveKit Cloud's
+    // server-provided ICE (UDP), which mobile carriers block /
+    // shape. Calls survive mobile data because they pass the
+    // Metered TURN list (TCP/TLS on 443, which looks like web
+    // traffic) — the share now uses that same list.
+    //
+    // SDK finding (livekit_client 2.15.0, checked in the pub
+    // cache before writing this — the brief's "RoomOptions.
+    // rtcConfiguration" does not exist): rtcConfiguration lives
+    // on ConnectOptions, NOT RoomOptions (options.dart:
+    // ConnectOptions.rtcConfiguration; RoomOptions has no such
+    // field), and it is passed to room.connect(url, token,
+    // connectOptions: ...). Engine._buildRtcConfiguration
+    // (engine.dart) uses the server-provided ICE servers ONLY
+    // when the client's iceServers is null — setting ours
+    // REPLACES LiveKit Cloud's servers, it does NOT merge them.
+    // That is fine here because this list is self-sufficient:
+    // STUN + Metered TURN (turns:443?transport=tcp and
+    // turn:443/80?transport=tcp first) + static-auth / freeturn
+    // / legacy fallbacks — the same list verified for calls on
+    // mobile data. iceTransportPolicy is deliberately left
+    // unset (default: all, NOT relay-only), so Wi-Fi UDP still
+    // works fast. This is the ONLY lk.Room( creation in the
+    // file — host [_connectRoom] and viewer [joinShare] both go
+    // through [_connectWithToken] — so both sides get the relay.
+    final connectOptions = lk.ConnectOptions(
+      rtcConfiguration: lk.RTCConfiguration(
+        iceServers: TurnCredentials.iceServers()
+            .map(
+              (server) => lk.RTCIceServer(
+                urls: [server['urls'] as String],
+                username: server['username'] as String?,
+                credential: server['credential'] as String?,
+              ),
+            )
+            .toList(),
+      ),
+    );
     final room = lk.Room(roomOptions: roomOptions);
     _room = room;
     _roomEventsSub = room.events.listen(_onRoomEvent);
@@ -1181,7 +1227,7 @@ class ShareService {
       // share line before the process dies, the room connect
       // is the killing hop.
       print('Tabut share: LiveKit connecting…');
-      await room.connect(url, token);
+      await room.connect(url, token, connectOptions: connectOptions);
       print('Tabut share: LiveKit connected');
     } catch (e) {
       print('Tabut share: LiveKit connect failed: $e');
