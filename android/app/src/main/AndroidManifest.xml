@@ -133,6 +133,12 @@
          isExternalStorageManager() can never become true. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Call audio routing (v2.6.5): the native route enforcement
+         in MainActivity (AudioManager mode / speakerphone / BT SCO)
+         needs MODIFY_AUDIO_SETTINGS. Normal permission, granted
+         at install — without it the native calls throw and the
+         call falls back to the plugin's speakerphone default. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- In-app update: install the downloaded APK (sideloaded app).
          Android asks once to allow "Install unknown apps" for Tabut. -->

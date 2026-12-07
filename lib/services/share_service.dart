@@ -377,6 +377,13 @@ class ShareService {
   /// field for the share's lifetime) — a Go phone caps capture
   /// instead of crashing (see [_connectWithToken] and
   /// [toggleMicMute]). Normal phones are untouched.
+  ///
+  /// v2.6.6 — FAIL-SAFE IS CAPPED: the old catch set
+  /// `_lowRam = false`, so a phone that could not even answer
+  /// the channel (the exact phone this crash is about) got
+  /// FULL 720p / 1.2–1.5 Mbps capture. An unanswered channel
+  /// now means capped mode — full quality is the risky choice,
+  /// never the default.
   bool _lowRam = false;
 
   Future<void> _detectLowRam() async {
@@ -384,10 +391,70 @@ class ShareService {
       final low = await _audioChannel.invokeMethod<bool>('isLowRamDevice');
       _lowRam = low == true;
     } catch (_) {
-      _lowRam = false;
+      _lowRam = true;
     }
     if (_lowRam) {
       print('Tabut share: low-RAM device — capped capture');
+    }
+  }
+
+  /// Android SDK level (v2.6.6, "burak/share" getSdkInt).
+  /// Decides whether the foreground service must start BEFORE
+  /// the capture (Android 14+) or can start right after the
+  /// track is published (below 14 — see [_publishLocal]).
+  /// Unknown (channel missing) fails safe to 34, i.e. the
+  /// strict pre-capture service, never the deferred one.
+  int _sdkInt = 34;
+
+  Future<void> _detectSdkInt() async {
+    try {
+      final sdk = await _shareChannel.invokeMethod<int>('getSdkInt');
+      if (sdk != null && sdk > 0) _sdkInt = sdk;
+    } catch (_) {
+      _sdkInt = 34;
+    }
+  }
+
+  /// Android 14+ needs the foreground service BEFORE the
+  /// capture (getDisplayMedia refuses without it). Below 14
+  /// the service is only for background survival: the capture
+  /// works from the foreground app, so the service can start
+  /// right after the track is published (v2.6.6 — on the Go
+  /// phone the pre-capture service start was pure load inside
+  /// the window where the app died).
+  bool get _needsServiceFirst => _sdkInt >= 34;
+
+  /// The screen-capture grant from [startShare]'s up-front
+  /// permission step (v2.6.6). The flutter_webrtc plugin
+  /// caches the grant natively (mediaProjectionData), so the
+  /// later getDisplayMedia reuses it without a second prompt —
+  /// [_publishLocal] skips asking again when this is true.
+  /// Reset on every start and in [_cleanup]: a stale grant
+  /// must never skip the prompt on a later share.
+  bool _captureGranted = false;
+
+  /// CAMERA permission before a camera share (v2.6.6, native
+  /// "burak/share" requestCameraPermission). The dialog lands
+  /// BEFORE any room, renderer or service work — the Go-phone
+  /// crash happened during that heavy start, before any OS
+  /// dialog ever appeared. Already granted answers at once.
+  /// A channel error proceeds (true): the old flow's
+  /// getUserMedia prompt is the fallback, so a missing channel
+  /// must never block camera share outright. The 60 s timeout
+  /// is only a stuck-dialog guard — a user-paced dialog is
+  /// normally answered in seconds, and on timeout the old flow
+  /// takes over.
+  Future<bool> _requestCameraPermission() async {
+    try {
+      final ok = await _shareChannel
+          .invokeMethod<bool>('requestCameraPermission')
+          .timeout(
+            const Duration(seconds: 60),
+            onTimeout: () => true,
+          );
+      return ok == true;
+    } catch (_) {
+      return true;
     }
   }
 
@@ -506,6 +573,7 @@ class ShareService {
     this.kind = kind;
     _roleIsHost = true;
     lastError = '';
+    _captureGranted = false;
     // v1.7.9: a fresh share starts with camera on + MIC OFF
     // (user's call — mic is an opt-in toggle in both shares).
     cameraEnabled.value = true;
@@ -517,6 +585,48 @@ class ShareService {
       // [_connectWithToken]). Best-effort — a failure just
       // means normal settings.
       await _detectLowRam();
+      await _detectSdkInt();
+      print(
+        'Tabut share: starting kind=$kind lowRam=$_lowRam sdk=$_sdkInt',
+      );
+      // v2.6.6 — PERMISSION FIRST. The Go-phone video proves
+      // the old order died BEFORE any OS dialog: "Starting…"
+      // for ~2 s, no capture/camera prompt ever appeared, then
+      // the app vanished to the launcher. The old order did
+      // the heavy native work first (session + LiveKit room
+      // connect + 4 renderers + foreground service) and only
+      // asked the permission at the end — so a native death
+      // anywhere in that pile looked exactly like this. The
+      // cheapest step now runs first, while the phone is still
+      // idle: a denial is a clean error here, with no session
+      // created and no room joined. (Screen: the plugin caches
+      // the grant natively, so the later getDisplayMedia
+      // reuses it without a second prompt. Camera: the native
+      // request, because getUserMedia — the old prompt point —
+      // is itself one of the heavy steps.)
+      if (kind == ShareKind.screen) {
+        print('Tabut share: requesting capture permission first');
+        bool granted = false;
+        try {
+          granted = await Helper.requestCapturePermission();
+        } catch (_) {}
+        print('Tabut share: capture permission granted=$granted');
+        if (!granted) {
+          throw ShareException(
+            'Screen capture was not allowed. Try Camera Share instead.',
+          );
+        }
+        _captureGranted = true;
+      } else {
+        final granted = await _requestCameraPermission();
+        print('Tabut share: camera permission granted=$granted');
+        if (!granted) {
+          throw ShareException(
+            'Camera permission was not allowed. Allow it in the '
+            'app settings and try again.',
+          );
+        }
+      }
       final created = await _createSession(peerUsername ?? '', kind);
       session = created;
       // v2.5.4 — DIAGNOSTICS (print, release-visible): the share
@@ -614,7 +724,16 @@ class ShareService {
   /// The foreground service starts BEFORE the capture in both
   /// cases (see [_startShareService]).
   Future<void> _publishLocal() async {
-    await _ensureRenderers();
+    // v2.6.6 — RENDERERS AFTER THE CAPTURE, not before.
+    // _ensureRenderers() used to run first here: 4 EGL /
+    // texture inits back-to-back, before any permission dialog
+    // had even appeared — inside the exact window where the
+    // Go phone died (video: "Starting…" ~2 s, no dialog, app
+    // gone). The host preview only needs localRenderer, and
+    // ShareScreen gates it on renderersReady anyway (state
+    // goes live only after publish), so the renderers now
+    // initialise once the track exists, right before
+    // srcObject is set — after the capture, never before it.
     final room = _room;
     final local = room?.localParticipant;
     if (room == null || local == null) {
@@ -622,43 +741,57 @@ class ShareService {
     }
     if (_localVideoTrack != null) return;
     if (kind == ShareKind.screen) {
-      // v2.6.4 — ORDER MATTERS (the screenshot bug): the
-      // foreground service must actually BE foreground before
-      // the capture starts. The old code awaited only the
-      // MethodChannel invoke, which returns as soon as
-      // startForegroundService() is called — the service goes
-      // foreground asynchronously afterwards. On Android 14+
-      // getDisplayMedia then threw "Media projections require
-      // a foreground service of type MEDIA_PROJECTION" and the
-      // share died with that raw exception on screen. Now the
-      // start is checked AND waited on; a service that never
-      // reaches the foreground fails here with a plain message
-      // instead of inside the capture.
-      final serviceStarted = await _startShareService();
-      if (!serviceStarted) {
-        throw ShareException(
-          'Screen share could not start — the system did not '
-          'allow it. Please try again.',
-        );
+      // v2.6.4 — ORDER MATTERS (the screenshot bug): on
+      // Android 14+ the foreground service must actually BE
+      // foreground before the capture starts. The old code
+      // awaited only the MethodChannel invoke, which returns
+      // as soon as startForegroundService() is called — the
+      // service goes foreground asynchronously afterwards.
+      // On Android 14+ getDisplayMedia then threw "Media
+      // projections require a foreground service of type
+      // MEDIA_PROJECTION" and the share died with that raw
+      // exception on screen. Now the start is checked AND
+      // waited on; a service that never reaches the
+      // foreground fails here with a plain message instead
+      // of inside the capture.
+      // v2.6.6 — BELOW 14 the service is NOT needed before
+      // the capture at all (it only guards backgrounding),
+      // so on the Go phone (SDK 30) it starts AFTER the
+      // track is published instead — one less heavy native
+      // step inside the death window. See [_needsServiceFirst].
+      if (_needsServiceFirst) {
+        final serviceStarted = await _startShareService();
+        if (!serviceStarted) {
+          throw ShareException(
+            'Screen share could not start — the system did not '
+            'allow it. Please try again.',
+          );
+        }
+        if (!await _waitForShareServiceForeground()) {
+          throw ShareException(
+            'Screen share could not start — the system did not '
+            'allow it. Please try again.',
+          );
+        }
       }
-      if (!await _waitForShareServiceForeground()) {
-        throw ShareException(
-          'Screen share could not start — the system did not '
-          'allow it. Please try again.',
-        );
+      // The capture permission was already asked up front in
+      // [startShare] (v2.6.6) — the plugin caches the grant
+      // natively, so this only runs when the share started
+      // another way. Without a grant setScreenShareEnabled
+      // fails with no prompt and no usable error.
+      if (!_captureGranted) {
+        bool granted = false;
+        try {
+          granted = await Helper.requestCapturePermission();
+        } catch (_) {}
+        if (!granted) {
+          throw ShareException(
+            'Screen capture was not allowed. Try Camera Share instead.',
+          );
+        }
+        _captureGranted = true;
       }
-      // LiveKit requires the capture permission up front on
-      // Android — without it setScreenShareEnabled fails with
-      // no prompt and no usable error.
-      bool granted = false;
-      try {
-        granted = await Helper.requestCapturePermission();
-      } catch (_) {}
-      if (!granted) {
-        throw ShareException(
-          'Screen capture was not allowed. Try Camera Share instead.',
-        );
-      }
+      print('Tabut share: capture starting kind=screen');
       lk.LocalTrackPublication? pub;
       try {
         pub = await local.setScreenShareEnabled(true);
@@ -670,6 +803,10 @@ class ShareService {
         // once more before giving up. Any other error (user
         // revoked the capture, no MediaProjection) is not
         // retryable — it becomes the friendly message below.
+        // v2.6.6: the service restart only runs where a
+        // service is required first (SDK 14+) — below 14
+        // there is no service to restart yet, so the retry
+        // is just a second capture attempt.
         final msg = e.toString();
         final isForegroundError =
             msg.contains('FOREGROUND') ||
@@ -681,9 +818,11 @@ class ShareService {
           );
         }
         print('Tabut share: screen capture failed ($msg) — retrying once');
-        await _stopShareService();
-        await _startProjectionService();
-        await _waitForShareServiceForeground();
+        if (_needsServiceFirst) {
+          await _stopShareService();
+          await _startProjectionService();
+          await _waitForShareServiceForeground();
+        }
         try {
           pub = await local.setScreenShareEnabled(true);
         } catch (_) {
@@ -703,8 +842,17 @@ class ShareService {
         'muted=${track.mediaStreamTrack.muted}',
       );
       _localVideoTrack = track;
+      await _ensureRenderers();
+      print('Tabut share: renderers initialised');
       localRenderer.srcObject = track.mediaStream;
       _watchLocalVideoEnded(track);
+      if (!_needsServiceFirst) {
+        // v2.6.6 — deferred service (SDK < 14): starts now
+        // that the capture is live. Fire-and-forget — a
+        // failed start must never kill a working share; the
+        // only cost is background survival, as before v1.4.14.
+        unawaited(_startShareService());
+      }
     } else {
       // v2.6.4: camera shares wait for the foreground service
       // too (camera|microphone type) — on Go / low-RAM phones
@@ -715,19 +863,26 @@ class ShareService {
       // crash. The capture itself is wrapped so a camera
       // failure (denied permission, camera busy, Go-device
       // OOM) ends the share with a message, never a crash.
-      final serviceStarted = await _startShareService();
-      if (!serviceStarted) {
-        throw ShareException(
-          'Camera share could not start — the system did not '
-          'allow it. Please try again.',
-        );
+      // v2.6.6: that wait only runs where the service is
+      // required first (SDK 14+). Below 14 the service
+      // starts after the track is published instead — same
+      // deferral as the screen branch above.
+      if (_needsServiceFirst) {
+        final serviceStarted = await _startShareService();
+        if (!serviceStarted) {
+          throw ShareException(
+            'Camera share could not start — the system did not '
+            'allow it. Please try again.',
+          );
+        }
+        if (!await _waitForShareServiceForeground()) {
+          throw ShareException(
+            'Camera share could not start — the system did not '
+            'allow it. Please try again.',
+          );
+        }
       }
-      if (!await _waitForShareServiceForeground()) {
-        throw ShareException(
-          'Camera share could not start — the system did not '
-          'allow it. Please try again.',
-        );
-      }
+      print('Tabut share: capture starting kind=camera');
       lk.LocalTrackPublication? pub;
       try {
         pub = await local.setCameraEnabled(true);
@@ -749,8 +904,15 @@ class ShareService {
         'muted=${track.mediaStreamTrack.muted}',
       );
       _localVideoTrack = track;
+      await _ensureRenderers();
+      print('Tabut share: renderers initialised');
       localRenderer.srcObject = track.mediaStream;
       _watchLocalVideoEnded(track);
+      if (!_needsServiceFirst) {
+        // v2.6.6 — deferred service (SDK < 14), same as the
+        // screen branch: fire-and-forget after publish.
+        unawaited(_startShareService());
+      }
     }
   }
 
@@ -908,6 +1070,18 @@ class ShareService {
       // now set BEFORE connecting, and the sweep runs once
       // more after the connect, so already-published tracks
       // attach on both paths.
+      // v2.6.6 — RENDERERS BEFORE THE SWEEP: _connectWithToken
+      // ends with _attachExistingTracks(), which sets
+      // remoteRenderer.srcObject — and that setter throws
+      // ('Call initialize before setting the stream') when the
+      // renderer was never initialised. The viewer path never
+      // called _ensureRenderers (only the host publish did),
+      // so a fresh process that only ever JOINED as viewer
+      // failed the join outright (or lost the track in the
+      // event listener) — it only worked in testing because
+      // the phone had hosted before in the same run, leaving
+      // the renderers warm. Initialise here, before connecting.
+      await _ensureRenderers();
       _hostUsername = host;
       await _connectWithToken(url: url, token: token, password: password);
       _attachExistingTracks();
@@ -985,6 +1159,12 @@ class ShareService {
     _room = room;
     _roomEventsSub = room.events.listen(_onRoomEvent);
     try {
+      // v2.6.6 — DIAGNOSTIC: the Go-phone death sits somewhere
+      // between "token ok" and "LiveKit connected" (or later).
+      // This line names the hop in logcat — if it is the last
+      // share line before the process dies, the room connect
+      // is the killing hop.
+      print('Tabut share: LiveKit connecting…');
       await room.connect(url, token);
       print('Tabut share: LiveKit connected');
     } catch (e) {
@@ -1662,6 +1842,9 @@ class ShareService {
     } catch (_) {}
     _room = null;
     _hostUsername = '';
+    // v2.6.6: a stale capture grant must never skip the
+    // prompt on a later share.
+    _captureGranted = false;
     localRenderer.srcObject = null;
     remoteRenderer.srcObject = null;
     elapsed.value = Duration.zero;

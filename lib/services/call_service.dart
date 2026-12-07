@@ -645,6 +645,15 @@ class CallService {
   Timer? _deviceChangeTimer;
   bool _deviceChangeListening = false;
 
+  /// Route re-assert timers (v2.6.5): after the route is applied
+  /// at setup / connect, the flutter_webrtc AudioSwitch can still
+  /// re-select its preferred default (speakerphone) while it
+  /// finishes enumerating devices — the re-asserts re-apply the
+  /// same route at ~400 ms and ~1200 ms. Cancelled in _cleanup /
+  /// _resetState, so they can never fire into the next call.
+  Timer? _routeReassertTimerA;
+  Timer? _routeReassertTimerB;
+
   /// True once the callee's phone started ringing (v1.1.34
   /// 'ringing' signal): CallScreen shows "Ringing…" instead of
   /// "Calling…" so the caller can see the call actually went
@@ -764,6 +773,18 @@ class CallService {
     // speaker on, so a plugged-in headphone never heard the ring.
     // The native side turns the speaker OFF when headset=true.
     final headset = await _connectedHeadsetDeviceId();
+    // v2.6.5: apply the route NATIVELY before the player starts.
+    // The player itself sets mode + speaker, but the WebRTC
+    // AudioSwitch (started by getUserMedia right after the ring
+    // starts) re-picks its preferred default (speakerphone) and
+    // can steal the ring back to the speaker. The native
+    // AudioManager call is synchronous, and the setup route +
+    // re-asserts below keep it applied.
+    await _nativeApplyRoute(
+      headset: headset != null,
+      bluetooth: headset?.contains('bluetooth') ?? false,
+      speaker: headset == null ? true : null,
+    );
     try {
       final ok = await _ringtoneChannel.invokeMethod<bool>(
         asset == 'ringtone.wav' ? 'playSystemRingtone' : 'playAssetRingback',
@@ -803,6 +824,13 @@ class CallService {
       try {
         await Helper.setSpeakerphoneOn(headset == null);
       } catch (_) {}
+      // v2.6.5: native last — the plugin call posts to a Handler
+      // and can land after the player already started.
+      await _nativeApplyRoute(
+        headset: headset != null,
+        bluetooth: headset?.contains('bluetooth') ?? false,
+        speaker: headset == null ? true : null,
+      );
       await _ringPlayer.setAudioContext(
         AudioContext(
           android: AudioContextAndroid(
@@ -1292,6 +1320,9 @@ class CallService {
     _iceDisconnectedTimer?.cancel();
     _iceDisconnectedTimer = null;
     _iceDisconnected = false;
+    // v2.6.5: the route re-assert timers die here too (decline
+    // / timeout / auto-reset) — never fire into the next call.
+    _cancelRouteReasserts();
     // v1.6.9: the network watch and any handover window die
     // with the call — never leak past it.
     unawaited(_connectivitySub?.cancel());
@@ -1703,6 +1734,17 @@ class CallService {
   /// and prefer-Bluetooth for BT (the established v1.1.36 path).
   /// Never turns the speaker on — that is exactly what used to
   /// steal the call from the headphone.
+  ///
+  /// v2.6.5 — NATIVE LAST + VERIFY + ONE RETRY. The plugin
+  /// select alone is not proof: selectAudioOutput posts to a
+  /// Handler and silently no-ops when the AudioSwitch has not
+  /// enumerated the headset yet, so the call stayed on the
+  /// speaker with no error anywhere. The native apply below is
+  /// synchronous (mode + speakerphone flag + SCO for BT), and
+  /// the readback says what the hardware actually did. If the
+  /// speaker is still on (or the route still reads "speaker")
+  /// the whole thing is retried once after 500 ms — by then
+  /// the AudioSwitch has usually finished enumerating.
   Future<void> _routeToHeadset(String deviceId) async {
     final isBt = deviceId.contains('bluetooth');
     var routed = false;
@@ -1719,9 +1761,164 @@ class CallService {
         }
       } catch (_) {}
     }
+    await _nativeApplyRoute(headset: true, bluetooth: isBt);
     isSpeakerOn.value = false;
     audioOutput.value = isBt ? AudioOutput.bluetooth : AudioOutput.wired;
     _lastHeadsetDeviceId = deviceId;
+    // Verify with a FRESH readback (v2.6.5): the apply's own
+    // return value only proves the flags were set, not that the
+    // route settled there.
+    final verify = await _nativeAudioState();
+    final route = verify?['route'] as String?;
+    if (verify?['speakerphoneOn'] == true || route == 'speaker') {
+      // Lost the first race — one retry after the AudioSwitch
+      // has had time to enumerate. Guarded: a call that ended
+      // in the meantime must never be re-routed.
+      await Future.delayed(const Duration(milliseconds: 500));
+      final live =
+          status.value == CallStatus.calling ||
+          status.value == CallStatus.incoming ||
+          status.value == CallStatus.connected;
+      if (!live) return;
+      try {
+        await Helper.selectAudioOutput(deviceId);
+      } catch (_) {}
+      await _nativeApplyRoute(headset: true, bluetooth: isBt);
+      final retryState = await _nativeAudioState();
+      print(
+        'Buraq: route headset retry device=$deviceId '
+        'speakerphoneOn=${retryState?['speakerphoneOn']} '
+        'route=${retryState?['route']}',
+      );
+    }
+  }
+
+  /// Native route apply (v2.6.5, channel "burak/audio"): the
+  /// AUTHORITY for the call route. AudioManager is driven
+  /// directly and synchronously on the main thread — mode,
+  /// speakerphone flag, BT SCO — and the returned map is the
+  /// hardware readback {'wired', 'bluetooth', 'speakerphoneOn',
+  /// 'mode', 'route'}. [speaker] is the explicit choice when
+  /// one was made (true = speaker, false = earpiece); null
+  /// means the call-type default (video -> speaker, audio ->
+  /// earpiece). A headset always wins over [speaker]. Returns
+  /// null when the native channel is unavailable (old build) —
+  /// the caller then relies on the plugin calls alone. Never
+  /// throws. Prints the readback (release-visible) so one
+  /// logcat line proves what the OS reported.
+  Future<Map<String, dynamic>?> _nativeApplyRoute({
+    required bool headset,
+    required bool bluetooth,
+    bool? speaker,
+  }) async {
+    try {
+      final result = await _audioChannel
+          .invokeMethod<Map<dynamic, dynamic>>('applyCallRoute', {
+            'headset': headset,
+            'bluetooth': bluetooth,
+            'isVideo': isVideo,
+            'speaker': speaker,
+          });
+      if (result == null) return null;
+      final state = Map<String, dynamic>.from(result);
+      print(
+        'Buraq: route native headset=$headset bt=$bluetooth '
+        'speakerphoneOn=${state['speakerphoneOn']} '
+        'mode=${state['mode']} route=${state['route']}',
+      );
+      return state;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Native audio-state readback (v2.6.5): the same map as
+  /// [_nativeApplyRoute] returns, without changing anything.
+  /// Used to verify a route after the plugin layer ran. Never
+  /// throws; null when the native channel is unavailable.
+  Future<Map<String, dynamic>?> _nativeAudioState() async {
+    try {
+      final result = await _audioChannel.invokeMethod<Map<dynamic, dynamic>>(
+        'getAudioState',
+      );
+      if (result == null) return null;
+      return Map<String, dynamic>.from(result);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Apply the call route (v2.6.5) — the ONE place the
+  /// setup-time and connect-time defaults are decided.
+  /// [speaker] is the manual choice when the user picked one
+  /// (true = speaker, false = earpiece); null = call-type
+  /// default (audio -> earpiece, video -> speaker). A connected
+  /// headset beats everything. Order matters: the plugin call
+  /// runs FIRST (it posts to a Handler and can be silently
+  /// lost or later re-selected), the synchronous native call
+  /// runs LAST so it is the final word.
+  Future<void> _applyRoute({bool? speaker}) async {
+    final headsetId = await _connectedHeadsetDeviceId();
+    if (headsetId != null) {
+      await _routeToHeadset(headsetId);
+      return;
+    }
+    _lastHeadsetDeviceId = null;
+    final wantSpeaker = speaker ?? isVideo;
+    try {
+      await Helper.setSpeakerphoneOn(wantSpeaker);
+    } catch (_) {}
+    await _nativeApplyRoute(headset: false, bluetooth: false, speaker: speaker);
+    isSpeakerOn.value = wantSpeaker;
+    audioOutput.value = wantSpeaker
+        ? AudioOutput.speaker
+        : AudioOutput.earpiece;
+  }
+
+  /// Arm the route re-asserts (v2.6.5): re-apply the same route
+  /// at ~400 ms and ~1200 ms after setup / connect. The
+  /// AudioSwitch enumerates devices asynchronously after the
+  /// first getUserMedia, and a late re-selection re-picks its
+  /// preferred default (speakerphone) — the re-assert is what
+  /// holds the earpiece/headset route through that window.
+  void _armRouteReasserts() {
+    _cancelRouteReasserts();
+    _routeReassertTimerA = Timer(
+      const Duration(milliseconds: 400),
+      () => unawaited(_reassertRoute('400ms')),
+    );
+    _routeReassertTimerB = Timer(
+      const Duration(milliseconds: 1200),
+      () => unawaited(_reassertRoute('1200ms')),
+    );
+  }
+
+  /// Cancel both re-assert timers. Called in _cleanup /
+  /// _resetState and before re-arming.
+  void _cancelRouteReasserts() {
+    _routeReassertTimerA?.cancel();
+    _routeReassertTimerA = null;
+    _routeReassertTimerB?.cancel();
+    _routeReassertTimerB = null;
+  }
+
+  /// One re-assert firing (v2.6.5). A route the user picked by
+  /// hand is NEVER overridden — only the automatic default is
+  /// re-applied, and it re-reads the headset state fresh, so a
+  /// headset plugged in after connect still wins. No live call
+  /// (declined / ended in the meantime) means no-op.
+  Future<void> _reassertRoute(String when) async {
+    if (status.value != CallStatus.calling &&
+        status.value != CallStatus.incoming &&
+        status.value != CallStatus.connected) {
+      return;
+    }
+    if (_routeManuallySet) {
+      print('Buraq: route re-assert $when skipped (manual route)');
+      return;
+    }
+    print('Buraq: route re-assert $when');
+    await _applyRoute();
   }
 
   /// Headset plug/unplug DURING a call (v1.4.21), from the
@@ -1800,43 +1997,37 @@ class CallService {
           await Helper.setSpeakerphoneOn(true);
           isSpeakerOn.value = true;
         case AudioOutput.bluetooth:
-          var routed = false;
-          try {
-            final outputs = await Helper.audiooutputs;
-            bluetoothAvailable.value = outputs.any(
-              (d) =>
-                  d.label.toLowerCase().contains('bluetooth') ||
-                  d.deviceId.toLowerCase().contains('bluetooth'),
-            );
-            for (final d in outputs) {
-              if (d.label.toLowerCase().contains('bluetooth')) {
-                await Helper.selectAudioOutput(d.deviceId);
-                routed = true;
-                break;
-              }
-            }
-          } catch (_) {}
-          if (!routed) {
-            try {
-              await Helper.setSpeakerphoneOnButPreferBluetooth();
-            } catch (_) {}
-          }
-          isSpeakerOn.value = false;
+          // v2.6.5: same path as the automatic headset route —
+          // plugin select first, native AudioManager last, with
+          // a readback + one retry (see [_routeToHeadset]). The
+          // old inline copy only did the plugin select, which
+          // silently no-ops before enumeration.
+          await _routeToHeadset('bluetooth');
         case AudioOutput.wired:
-          // Wired headset, hand-picked from the sheet (v1.4.21):
-          // same shape as Bluetooth, fallback is speaker off
-          // (Android routes to the plugged headset on its own).
-          var wiredRouted = false;
-          try {
-            await Helper.selectAudioOutput('wired-headset');
-            wiredRouted = true;
-          } catch (_) {}
-          if (!wiredRouted) {
-            try {
-              await Helper.setSpeakerphoneOn(false);
-            } catch (_) {}
-          }
-          isSpeakerOn.value = false;
+          // v2.6.5: same path as the automatic headset route
+          // (see above) — the old inline copy only did the
+          // plugin select, which silently no-ops before
+          // enumeration.
+          await _routeToHeadset('wired-headset');
+      }
+      // v2.6.5: native enforcement LAST for the manual picks
+      // too (earpiece / speaker): the plugin call posts to a
+      // Handler and a late AudioSwitch re-selection can undo
+      // it. Bluetooth / wired already went through
+      // [_routeToHeadset] above, which applies the native
+      // route itself.
+      if (output == AudioOutput.earpiece) {
+        await _nativeApplyRoute(
+          headset: false,
+          bluetooth: false,
+          speaker: false,
+        );
+      } else if (output == AudioOutput.speaker) {
+        await _nativeApplyRoute(
+          headset: false,
+          bluetooth: false,
+          speaker: true,
+        );
       }
     } catch (_) {}
     audioOutput.value = output;
@@ -1852,18 +2043,14 @@ class CallService {
   /// a route by hand while it rang: the ringback forced the
   /// speaker on, so without this a voice call would stay on
   /// speaker after answer.
+  ///
+  /// v2.6.5: delegates to [_applyRoute] (native AudioManager
+  /// last, plugin first) and arms the re-asserts — a late
+  /// AudioSwitch re-selection after connect used to steal the
+  /// route back to the speaker with nothing re-applying it.
   Future<void> _applyCallRoute() async {
-    final headset = await _connectedHeadsetDeviceId();
-    if (headset != null) {
-      await _routeToHeadset(headset);
-      return;
-    }
-    _lastHeadsetDeviceId = null;
-    try {
-      await Helper.setSpeakerphoneOn(isVideo);
-    } catch (_) {}
-    isSpeakerOn.value = isVideo;
-    audioOutput.value = isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
+    await _applyRoute();
+    _armRouteReasserts();
   }
 
   /// Speaker toggle kept for old callers: on = speaker, off =
@@ -2186,23 +2373,18 @@ class CallService {
     } catch (_) {}
     isMuted.value = false;
     isVideoOn.value = true;
-    // Default route at setup (v1.4.21): the old code forced the
-    // speaker on for EVERY video call here, so a plugged-in
-    // headphone never got the call. A headset wins; otherwise
-    // voice -> earpiece, video -> speaker, as before.
-    final headset = await _connectedHeadsetDeviceId();
-    if (headset != null) {
-      await _routeToHeadset(headset);
-    } else {
-      _lastHeadsetDeviceId = null;
-      isSpeakerOn.value = isVideo;
-      audioOutput.value = isVideo ? AudioOutput.speaker : AudioOutput.earpiece;
-      if (isVideo) {
-        try {
-          await Helper.setSpeakerphoneOn(true);
-        } catch (_) {}
-      }
-    }
+    // Default route at setup (v2.6.5): ALWAYS apply a route —
+    // the old code never called setSpeakerphoneOn(false) for an
+    // audio call with no headset, so the plugin's own default
+    // stood: AudioSwitchManager's preferredDeviceList is
+    // Bluetooth, WiredHeadset, SPEAKERPHONE, Earpiece, so an
+    // audio call came out of the loudspeaker from the first
+    // ring. [_applyRoute] does the plugin call first and the
+    // synchronous native AudioManager call last, then the
+    // re-asserts guard the window while the AudioSwitch
+    // finishes enumerating devices.
+    await _applyRoute();
+    _armRouteReasserts();
     // v1.6.9: watch the network for the whole live call (outgoing,
     // accept and rejoin all come through here) — a Wi-Fi ↔ mobile
     // data switch mid-call triggers a fresh ICE restart below.
@@ -3725,6 +3907,9 @@ class CallService {
     _iceDisconnectedTimer?.cancel();
     _iceDisconnectedTimer = null;
     _iceDisconnected = false;
+    // v2.6.5: the route re-assert timers die with the call —
+    // a 1200 ms re-assert must never fire into the next call.
+    _cancelRouteReasserts();
     // v1.6.9: the network watch and any handover window die
     // with the call — never leak past it.
     unawaited(_connectivitySub?.cancel());

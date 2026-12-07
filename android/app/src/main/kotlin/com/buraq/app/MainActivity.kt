@@ -1,6 +1,7 @@
 // Location: android/app/src/main/kotlin/com/buraq/app/MainActivity.kt
 package com.buraq.app
 
+import android.Manifest
 import android.app.ActivityManager
 import android.app.PictureInPictureParams
 import android.bluetooth.BluetoothHeadset
@@ -9,6 +10,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.AssetFileDescriptor
 import android.content.res.Configuration
 import android.media.AudioAttributes
@@ -23,6 +25,7 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Rational
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -86,6 +89,15 @@ class MainActivity : FlutterActivity() {
     // "headsetChanged" to Dart on every plug/unplug.
     private var audioChannel: MethodChannel? = null
     private var headsetReceiver: BroadcastReceiver? = null
+
+    // v2.6.6 — one-shot CAMERA permission request for camera
+    // share ("burak/share" requestCameraPermission): holds the
+    // MethodChannel result until onRequestPermissionsResult
+    // answers it. Only consumed for our own request code —
+    // every other result goes to super (and so to
+    // flutter_webrtc's own permission flow) untouched.
+    private var pendingCameraPermissionResult: MethodChannel.Result? = null
+    private val cameraPermissionRequestCode = 9001
 
     // v2.6.4: true when a ring/ringback forced MODE_IN_COMMUNI-
     // CATION for a headset (see playSystemRingtone). Restored
@@ -222,6 +234,64 @@ class MainActivity : FlutterActivity() {
         }
         super.onDestroy()
     }
+
+    // v2.6.6 — CAMERA permission before a camera share (see
+    // "burak/share" requestCameraPermission above). RECORD_AUDIO
+    // is NOT asked here: the mic is off by default at share
+    // start, and its prompt lands on the first Mic-on toggle
+    // instead. A request already in flight answers false for
+    // the second caller rather than stacking a second dialog —
+    // the first answer settles the share.
+    private fun requestCameraPermission(result: MethodChannel.Result) {
+        try {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+            ) {
+                result.success(true)
+                return
+            }
+            if (pendingCameraPermissionResult != null) {
+                result.success(false)
+                return
+            }
+            pendingCameraPermissionResult = result
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.CAMERA),
+                cameraPermissionRequestCode,
+            )
+        } catch (_: Exception) {
+            pendingCameraPermissionResult = null
+            try {
+                result.success(false)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        // super FIRST: FlutterActivity forwards results to the
+        // engine's plugins — flutter_webrtc's own camera/mic
+        // prompts depend on it, so our override must never
+        // swallow them.
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != cameraPermissionRequestCode) return
+        val pending = pendingCameraPermissionResult
+        pendingCameraPermissionResult = null
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        try {
+            pending?.success(granted)
+        } catch (_: Exception) {
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Picture-in-picture (channel "burak/pip", v1.4.13).
@@ -407,6 +477,26 @@ class MainActivity : FlutterActivity() {
                     "isShareServiceForeground" -> {
                         result.success(MediaProjectionService.isForeground)
                     }
+                    // v2.6.6: Android SDK level for Dart — the
+                    // foreground service is only required
+                    // BEFORE the capture on Android 14+; below
+                    // 14 Dart starts it after the track is
+                    // published instead (see ShareService).
+                    "getSdkInt" -> {
+                        result.success(Build.VERSION.SDK_INT)
+                    }
+                    // v2.6.6: CAMERA permission before a camera
+                    // share, so the system dialog appears
+                    // BEFORE any LiveKit room, renderer or
+                    // service work (the Go-phone crash happened
+                    // during that heavy start, before any OS
+                    // dialog ever showed). Already granted =
+                    // answered at once, no dialog. Otherwise
+                    // the result is answered in
+                    // onRequestPermissionsResult.
+                    "requestCameraPermission" -> {
+                        requestCameraPermission(result)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -428,6 +518,23 @@ class MainActivity : FlutterActivity() {
         // Dart does not have to poll; it is registered on the
         // application context so it survives the activity being
         // torn down for PiP.
+        // v2.6.5 — NATIVE ROUTE ENFORCEMENT (channel "burak/audio"):
+        // applyCallRoute({'headset', 'bluetooth', 'isVideo',
+        // 'speaker'}): applies the call route with AudioManager
+        // DIRECTLY, synchronously on the main thread (MethodChannel
+        // handlers already run there), and answers with the
+        // readback map from getAudioState. MODE_IN_COMMUNICATION
+        // always; headset = speaker off (+ BT SCO for Bluetooth);
+        // speaker == true, or speaker null + video call = speaker
+        // on; otherwise speaker off (earpiece). getAudioState
+        // answers {'wired', 'bluetooth', 'speakerphoneOn', 'mode',
+        // 'route'} so Dart can verify the route actually took.
+        // WHY NATIVE: flutter_webrtc's AudioSwitchManager posts
+        // every routing call to a Handler and silently no-ops
+        // before its AudioSwitch has enumerated devices — and its
+        // preferred list is Bluetooth, WiredHeadset, SPEAKERPHONE,
+        // Earpiece, so a lost select falls back to the speaker.
+        // The native call cannot be lost or re-ordered.
         audioChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "burak/audio",
@@ -439,6 +546,22 @@ class MainActivity : FlutterActivity() {
                     }
                     "isLowRamDevice" -> {
                         result.success(isLowRamDevice())
+                    }
+                    "applyCallRoute" -> {
+                        result.success(
+                            applyCallRoute(
+                                headset = call.argument<Boolean>("headset")
+                                    ?: false,
+                                bluetooth = call.argument<Boolean>("bluetooth")
+                                    ?: false,
+                                isVideo = call.argument<Boolean>("isVideo")
+                                    ?: false,
+                                speaker = call.argument<Boolean>("speaker"),
+                            ),
+                        )
+                    }
+                    "getAudioState" -> {
+                        result.success(audioStateMap())
                     }
                     else -> result.notImplemented()
                 }
@@ -954,6 +1077,133 @@ class MainActivity : FlutterActivity() {
             }
         } else if (!callLive) {
             ringForcedCommunicationMode = false
+        }
+    }
+
+    // -- Native call-route enforcement (v2.6.5, "burak/audio") ------
+    // applyCallRoute is the AUTHORITY for the call route; Dart's
+    // flutter_webrtc Helper calls are a best-effort second layer
+    // (see the channel comment above). Synchronous: mode +
+    // speakerphone flag are set on the calling (main) thread and
+    // the readback map is built at once, so Dart knows what the
+    // hardware actually did — no Handler queue, no silent no-op.
+    // speaker == null means "call-type default": video -> speaker,
+    // audio -> earpiece. A headset always wins over speaker.
+    private fun applyCallRoute(
+        headset: Boolean,
+        bluetooth: Boolean,
+        isVideo: Boolean,
+        speaker: Boolean?,
+    ): Map<String, Any> {
+        return try {
+            val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (headset) {
+                audioManager.isSpeakerphoneOn = false
+                if (bluetooth) {
+                    startBluetoothSco(audioManager)
+                } else {
+                    // Wired took over from a BT device: drop SCO
+                    // or the audio can stay on the BT earpiece.
+                    try {
+                        audioManager.stopBluetoothSco()
+                    } catch (_: Exception) {
+                    }
+                }
+            } else {
+                try {
+                    audioManager.stopBluetoothSco()
+                } catch (_: Exception) {
+                }
+                audioManager.isSpeakerphoneOn =
+                    speaker == true || (speaker == null && isVideo)
+            }
+            audioStateMap()
+        } catch (_: Exception) {
+            // Never throw to Dart — the plugin layer still tries,
+            // and Dart prints the readback either way.
+            try {
+                audioStateMap()
+            } catch (_: Exception) {
+                mapOf(
+                    "wired" to false,
+                    "bluetooth" to false,
+                    "speakerphoneOn" to false,
+                    "mode" to 0,
+                    "route" to "unknown",
+                )
+            }
+        }
+    }
+
+    // Read back what the hardware actually did (v2.6.5): which
+    // headsets are connected, whether the speakerphone flag is
+    // on, the audio mode, and the active communication route.
+    // route comes from AudioManager.communicationDevice on API
+    // 31+ and falls back to the speakerphone flag + connected
+    // headsets below that. Never throws.
+    private fun audioStateMap(): Map<String, Any> {
+        val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        val headsets = isHeadsetConnected()
+        var route = "unknown"
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                when (audioManager.communicationDevice?.type) {
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    AudioDeviceInfo.TYPE_USB_HEADSET -> route = "wired"
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> route = "bluetooth"
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> route = "speaker"
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> route = "earpiece"
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (route == "unknown") {
+            route = when {
+                audioManager.isSpeakerphoneOn -> "speaker"
+                headsets["wired"] == true -> "wired"
+                headsets["bluetooth"] == true -> "bluetooth"
+                else -> "earpiece"
+            }
+        }
+        return mapOf(
+            "wired" to (headsets["wired"] == true),
+            "bluetooth" to (headsets["bluetooth"] == true),
+            "speakerphoneOn" to audioManager.isSpeakerphoneOn,
+            "mode" to audioManager.mode,
+            "route" to route,
+        )
+    }
+
+    // Start Bluetooth SCO for a call (v2.6.5). API 31+:
+    // setCommunicationDevice on the SCO device is the supported
+    // path; below that (and as the fallback) startBluetoothSco +
+    // setBluetoothScoOn. Needs MODIFY_AUDIO_SETTINGS (declared
+    // in the manifest); every call is guarded, so a
+    // SecurityException on some build leaves the plugin's BT
+    // path to try instead of breaking the call. SCO connects
+    // asynchronously — Dart's route re-asserts give it time.
+    private fun startBluetoothSco(audioManager: AudioManager) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val sco = audioManager.getDevices(
+                    AudioManager.GET_DEVICES_OUTPUTS,
+                ).firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                }
+                if (sco != null && audioManager.setCommunicationDevice(sco)) {
+                    return
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            @Suppress("DEPRECATION")
+            audioManager.isBluetoothScoOn = true
+            audioManager.startBluetoothSco()
+        } catch (_: Exception) {
         }
     }
 
