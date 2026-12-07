@@ -1110,6 +1110,45 @@ class ChatService {
     }
   }
 
+  /// Awaitable signal send (v2.7.4, call handover): like
+  /// [_sendSignalWithRetry] but reports whether the frame was
+  /// actually handed to a live socket. The call ICE-restart
+  /// offer / restart-request must NOT be spent on a dead
+  /// socket — a lost offer used to consume the one restart and
+  /// the next failure ended the call. Returns true only when
+  /// the frame was written to a connected socket. Waits up to
+  /// [wait] TOTAL for the socket to come back (a fresh
+  /// mobile-data handshake plus a sleeping Render wake-up is
+  /// far longer than the old 4 s retry), nudging
+  /// [reconnectIfNeeded] while it waits.
+  Future<bool> sendSignalAwaitable({
+    required String toUsername,
+    required Map<String, dynamic> payload,
+    Duration wait = const Duration(seconds: 15),
+  }) async {
+    final deadline = DateTime.now().add(wait);
+    while (true) {
+      if (_manualDisconnect || _token == null) return false;
+      if (_channel != null && connected.value) {
+        try {
+          _channel!.sink.add(
+            jsonEncode({
+              'type': 'signal',
+              'to': toUsername,
+              'payload': payload,
+            }),
+          );
+          return true;
+        } catch (_) {
+          // Socket died mid-write — fall through to reconnect.
+        }
+      }
+      if (!DateTime.now().isBefore(deadline)) return false;
+      reconnectIfNeeded();
+      await Future.delayed(const Duration(milliseconds: 250));
+    }
+  }
+
   /// Re-open the socket (if needed) and flush the offline outbox.
   /// Called when the user taps a stuck Pending message: the old
   /// code had no manual retry at all — a message whose flush was

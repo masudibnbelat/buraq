@@ -478,21 +478,31 @@ class CallService {
   /// Flutter, so this is the finest distinction available.
   bool _iceGatheringComplete = false;
 
-  /// When the one ICE restart was last attempted (v1.6.6): the
-  /// failure that spends it arrives TWICE — libwebrtc fires
-  /// onIceConnectionState `failed` AND onConnectionState
-  /// `failed` for the same ICE failure, milliseconds apart —
-  /// and both handlers call _tryIceRestartOrEnd. Without this
-  /// the second call sees _iceRestartTried / _iceRestartRequested
-  /// already set and ends the call at once, so the restart
-  /// never gets its 45 s window: exactly the "Receive →
-  /// Connecting… ~15 s → Call failed — no relay server
-  /// reached" in the 1.6.6 video. A retry within 2 s of the
-  /// last attempt is the same failure event, not a failed
-  /// restart — ignore it. The connecting timeout (45 s) and
-  /// the disconnected grace timer (10 s) both fire well after
-  /// this window, so a real second failure still ends the
-  /// call. Reset in startCall / _resetState / _cleanup.
+  /// When the one ICE restart was last SENT (v1.6.6, semantics
+  /// tightened v2.7.4): the failure that spends it arrives TWICE
+  /// — libwebrtc fires onIceConnectionState `failed` AND
+  /// onConnectionState `failed` for the same ICE failure,
+  /// milliseconds apart — and both handlers call
+  /// _tryIceRestartOrEnd. Without this the second call sees
+  /// _iceRestartTried / _iceRestartRequested already set and
+  /// ends the call at once, so the restart never gets its 45 s
+  /// window: exactly the "Receive → Connecting… ~15 s → Call
+  /// failed — no relay server reached" in the 1.6.6 video. A
+  /// retry within 2 s of the last attempt is the same failure
+  /// event, not a failed restart — ignore it. The connecting
+  /// timeout (45 s) and the disconnected grace timer (10 s)
+  /// both fire well after this window, so a real second failure
+  /// still ends the call. Reset in startCall / _resetState /
+  /// _cleanup.
+  ///
+  /// v2.7.4: stamped ONLY when the restart signal was actually
+  /// handed to a live socket (see _doIceRestart / the callee
+  /// branch of _tryIceRestartOrEnd) — never at the start of an
+  /// attempt. The old stamp-on-attempt let a restart spent on
+  /// a dead socket / dead network block the FIRST good retry
+  /// after a half-up network: the 2 s debounce in
+  /// _onNetworkHandover swallowed the handover event, the
+  /// flags stayed spent, and the 45 s window ended the call.
   DateTime? _iceRestartAttemptedAt;
 
   /// True while the ICE layer is in `disconnected` (v1.6.0): the
@@ -525,6 +535,35 @@ class CallService {
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   List<ConnectivityResult> _lastConnectivity = const [];
   Timer? _handoverTimer;
+
+  /// In-flight ICE-restart guard (v2.7.4): [_tryIceRestartOrEnd]
+  /// is awaited now (it waits up to 15 s for the signaling
+  /// socket), so the two `failed` handlers firing milliseconds
+  /// apart — or a connectivity event landing mid-wait — must
+  /// not start a second restart on top of the first. Set when
+  /// a restart attempt starts, cleared when it finishes (sent
+  /// OR deferred). The 2 s debounce below is the second layer;
+  /// this is the concurrent-call layer.
+  bool _iceRestartInFlight = false;
+
+  /// When the call last lost ALL networks (v2.7.4): the
+  /// handover window must not count down while there is no
+  /// network to recover onto (see [_armHandoverTimeout]).
+  /// Set when connectivity goes all-`none` (or the first time
+  /// a check notices we are offline), cleared on any online
+  /// event. Absolute cap: [_maxOfflineWait] of continuous
+  /// offline still ends the call, so a dead call never hangs
+  /// forever.
+  DateTime? _offlineSince;
+  static const _maxOfflineWait = Duration(seconds: 180);
+
+  /// How long a restart attempt waits for the signaling socket
+  /// to come back (v2.7.4): a fresh mobile-data handshake plus
+  /// a sleeping Render wake-up is far longer than the old 4 s
+  /// signal retry. The wait is bounded and only as long as
+  /// needed — a live socket returns at once, so fast switches
+  /// stay fast.
+  static const _signalSocketWait = Duration(seconds: 15);
 
   /// MEDIA HEALTH POLL — ADAPTIVE QUALITY + WATCHDOG (v1.6.13,
   /// tasks 2 + 7). ONE 5 s timer, shared by both tasks — never
@@ -927,6 +966,8 @@ class CallService {
     _iceRestartTried = false;
     _iceRestartRequested = false;
     _iceRestartAttemptedAt = null;
+    _iceRestartInFlight = false;
+    _offlineSince = null;
     _routeManuallySet = false;
     _lastHeadsetDeviceId = null;
     _routeBeforeHeadset = null;
@@ -1371,6 +1412,8 @@ class CallService {
     _iceRestartTried = false;
     _iceRestartRequested = false;
     _iceRestartAttemptedAt = null;
+    _iceRestartInFlight = false;
+    _offlineSince = null;
     _routeManuallySet = false;
     peerRinging.value = false;
     _mediaError = '';
@@ -3106,9 +3149,18 @@ class CallService {
       // nothing to restart onto. ICE will go disconnected; when
       // a usable network returns this fires again and the
       // handover below runs then.
+      //
+      // v2.7.4: start the offline clock — the handover window
+      // must not count down while there is no network to
+      // recover onto (see _armHandoverTimeout). The clock also
+      // bounds the wait: 180 s of continuous offline still
+      // ends the call.
+      _offlineSince ??= DateTime.now();
       print('Buraq: connectivity lost — waiting for a network');
       return;
     }
+    // v2.7.4: a network is back — the offline clock stops.
+    _offlineSince = null;
     print('Buraq: network handover to $results — fresh ICE restart');
     _onNetworkHandover();
   }
@@ -3161,10 +3213,35 @@ class CallService {
   /// screen says 'Connection lost' instead of the generic ICE
   /// reason. The deadline is cleared the moment inbound media
   /// flows again (see _pollMediaHealth).
+  /// v2.7.4: the window does NOT count down while there is no
+  /// usable network. A power-cut switch (notice it, enable
+  /// data, wait for 4G) easily outlasts 45 s — the old code
+  /// armed the window ~10 s after Wi-Fi died, i.e. with NO
+  /// network at all, and ended the call at ~55 s even though
+  /// the user was still switching. While offline the timer
+  /// re-arms itself and keeps waiting. Absolute cap: 180 s of
+  /// continuous offline still ends the call, so a genuinely
+  /// dead call never hangs forever. The cap clock starts the
+  /// first time offline is observed (connectivity event or this
+  /// check itself).
   void _armHandoverTimeout() {
     _handoverTimer?.cancel();
-    _handoverTimer = Timer(_connectingTimeout, () {
+    _handoverTimer = Timer(_connectingTimeout, () async {
       if (status.value != CallStatus.connected) return;
+      if (!await _hasUsableNetwork()) {
+        _offlineSince ??= DateTime.now();
+        if (DateTime.now().difference(_offlineSince!) >= _maxOfflineWait) {
+          print(
+            'Buraq: handover window expired after '
+            '${_maxOfflineWait.inSeconds}s offline — ending',
+          );
+          _endLocally('Connection lost');
+          return;
+        }
+        print('Buraq: handover window paused — still offline, waiting');
+        _armHandoverTimeout();
+        return;
+      }
       _endLocally(
         _watchdogRecoveryDeadline != null
             ? 'Connection lost'
@@ -3387,7 +3464,17 @@ class CallService {
           // Fresh 10 s stall window for the restart — the old
           // stall count must not re-trigger at the next tick.
           _stallPolls = 0;
-          unawaited(_tryIceRestartOrEnd());
+          final spent = await _tryIceRestartOrEnd();
+          if (!spent) {
+            // v2.7.4: the restart was deferred (no network /
+            // socket never came back) — it spent nothing, so
+            // it must not consume the one watchdog restart.
+            // Refund it and clear the recovery deadline, so
+            // the next stall tick can try again.
+            _watchdogRestarts--;
+            _watchdogRestartAt = null;
+            _watchdogRecoveryDeadline = null;
+          }
           return;
         } else {
           // One watchdog restart spent, 45 s gone, media still
@@ -3477,10 +3564,92 @@ class CallService {
   /// A network handover resets the flags first (see
   /// _onNetworkHandover), so a switch always has a fresh
   /// restart available even if one was spent earlier.
-  Future<void> _tryIceRestartOrEnd({bool peerHadRelay = false}) async {
+  /// Usable network right now (v2.7.4): any interface other
+  /// than `none`. A restart spent while this is false can only
+  /// fail — the TURN allocation and the signal both need a
+  /// route — so callers check this BEFORE spending the one
+  /// restart, and defer instead.
+  Future<bool> _hasUsableNetwork() async {
+    try {
+      final results = await Connectivity().checkConnectivity();
+      if (results.isNotEmpty) {
+        _lastConnectivity = results;
+        return results.any((r) => r != ConnectivityResult.none);
+      }
+    } catch (_) {}
+    // checkConnectivity failed (rare): fall back to the last
+    // connectivity event the listener saw.
+    return _lastConnectivity.any((r) => r != ConnectivityResult.none);
+  }
+
+  /// Wait for the signaling socket to be live (v2.7.4): the
+  /// restart offer / restart-request is only worth sending
+  /// once the socket is actually connected — the old code
+  /// fired it into a dead socket and the 4 s retry in
+  /// ChatService was far shorter than a fresh mobile-data
+  /// handshake plus a sleeping Render wake-up. Nudges
+  /// [ChatService.reconnectIfNeeded] while waiting. Returns
+  /// false on timeout (or if the call ended meanwhile) — the
+  /// caller must then DEFER, not spend the restart.
+  Future<bool> _waitForSignalSocket() async {
+    final deadline = DateTime.now().add(_signalSocketWait);
+    while (DateTime.now().isBefore(deadline)) {
+      if (status.value != CallStatus.calling &&
+          status.value != CallStatus.connected) {
+        return false;
+      }
+      if (ChatService.instance.isConnected) return true;
+      ChatService.instance.reconnectIfNeeded();
+      await Future.delayed(const Duration(milliseconds: 250));
+    }
+    return ChatService.instance.isConnected &&
+        (status.value == CallStatus.calling ||
+            status.value == CallStatus.connected);
+  }
+
+  /// Callee-side restart request (v2.7.4): the request itself
+  /// must reach a live socket — the old fire-and-forget send
+  /// spent the one request on a dead socket. Returns true only
+  /// when the frame was actually handed over.
+  Future<bool> _sendRestartRequest() async {
+    if (peerUsername.isEmpty) return false;
+    if (!await _waitForSignalSocket()) return false;
+    return ChatService.instance.sendSignalAwaitable(
+      toUsername: peerUsername,
+      payload: {
+        'kind': 'ice-restart-request',
+        'from': _myUsername,
+        'hadRelay': _iceRelayCount > 0,
+      },
+    );
+  }
+
+  /// Returns true when a restart was actually spent (offer /
+  /// request handed to a live socket), false when the attempt
+  /// was DEFERRED (no usable network, or the socket never came
+  /// back) — a deferred attempt spends nothing and must not
+  /// end the call; the next trigger (connectivity event,
+  /// watchdog tick) retries. (v2.7.4)
+  Future<bool> _tryIceRestartOrEnd({bool peerHadRelay = false}) async {
     if (status.value != CallStatus.calling &&
         status.value != CallStatus.connected) {
-      return;
+      return false;
+    }
+    // v2.7.4: a restart spent while there is no usable network
+    // can only fail — the TURN allocation and the signal both
+    // need a route. Defer instead of spending: the connectivity
+    // event that brings a network back retries (see
+    // _onNetworkHandover), and the handover window does not
+    // count down while offline (see _armHandoverTimeout). The
+    // window is armed here so the offline wait itself is
+    // bounded (180 s cap, enforced in the window callback).
+    if (!await _hasUsableNetwork()) {
+      print('Buraq: ICE restart deferred — no usable network yet');
+      _offlineSince ??= DateTime.now();
+      if (status.value == CallStatus.connected) {
+        _armHandoverTimeout();
+      }
+      return false;
     }
     // v1.6.6 DOUBLE-FIRE (see _iceRestartAttemptedAt): the
     // failure that spends the one restart arrives twice
@@ -3491,50 +3660,71 @@ class CallService {
     // restart ever ran. Ignore a retry within 2 s of the last
     // attempt; the 45 s connecting timeout still ends a call
     // whose restart genuinely failed.
+    //
+    // v2.7.4: the stamp is only set by a REAL send now (see
+    // _doIceRestart), so a deferred attempt never blocks the
+    // next trigger — and the in-flight guard below covers the
+    // concurrent double-fire while the socket wait is running.
     final now = DateTime.now();
     if (_iceRestartAttemptedAt != null &&
         now.difference(_iceRestartAttemptedAt!) < const Duration(seconds: 2)) {
-      return;
+      return false;
+    }
+    if (_iceRestartInFlight) {
+      // A restart is already waiting on the socket — the same
+      // failure arriving twice, not a second failure.
+      return false;
     }
     if (_iceRestartTried || _iceRestartRequested) {
       _endLocally(_iceFailureReason());
-      return;
+      return false;
     }
-    _iceRestartAttemptedAt = now;
-    // The pre-restart `disconnected` grace timer (10 s) was
-    // armed for the OLD failure — it must not outlive the
-    // restart and end the call inside the fresh 45 s window.
-    // The post-restart ICE state (`checking` / `connected` /
-    // `failed`) re-arms it if ICE disconnects again.
-    _iceDisconnectedTimer?.cancel();
-    _iceDisconnectedTimer = null;
-    _iceDisconnected = false;
-    if (_iAmCaller) {
-      // Relay candidates existed (mine, or the peer's — it
-      // tells me in the restart request) but pairing still
-      // failed: the direct/srflx checks are what failed, so
-      // this retry goes relay-only. No relay at all: a fresh
-      // TURN allocation instead — relay-only cannot conjure a
-      // relay candidate that was never gathered.
-      final relayOnly =
-          peerHadRelay || (_iceRelayCount > 0 && _iceGatheringComplete);
-      await _doIceRestart(relayOnly: relayOnly);
-    } else {
-      _iceRestartRequested = true;
-      _sendSignal({
-        'kind': 'ice-restart-request',
-        'from': _myUsername,
-        'hadRelay': _iceRelayCount > 0,
-      });
-      // Give the caller's restart one more window; if nothing
-      // connects by then, this is a real failure. Connected
-      // calls get the 45 s handover window — _armConnectingTimeout
-      // only acts while `calling`.
-      if (status.value == CallStatus.connected) {
-        _armHandoverTimeout();
+    _iceRestartInFlight = true;
+    try {
+      // The pre-restart `disconnected` grace timer (10 s) was
+      // armed for the OLD failure — it must not outlive the
+      // restart and end the call inside the fresh 45 s window.
+      // The post-restart ICE state (`checking` / `connected` /
+      // `failed`) re-arms it if ICE disconnects again.
+      _iceDisconnectedTimer?.cancel();
+      _iceDisconnectedTimer = null;
+      _iceDisconnected = false;
+      if (_iAmCaller) {
+        // Relay candidates existed (mine, or the peer's — it
+        // tells me in the restart request) but pairing still
+        // failed: the direct/srflx checks are what failed, so
+        // this retry goes relay-only. No relay at all: a fresh
+        // TURN allocation instead — relay-only cannot conjure a
+        // relay candidate that was never gathered.
+        final relayOnly =
+            peerHadRelay || (_iceRelayCount > 0 && _iceGatheringComplete);
+        return await _doIceRestart(relayOnly: relayOnly);
       } else {
-        _armConnectingTimeout();
+        final sent = await _sendRestartRequest();
+        if (!sent) {
+          // Socket never came back: the request was never
+          // seen, so nothing is spent — but arm the window so
+          // the wait stays bounded.
+          if (status.value == CallStatus.connected) {
+            _armHandoverTimeout();
+          }
+          return false;
+        }
+        _iceRestartRequested = true;
+        _iceRestartAttemptedAt = DateTime.now();
+        // Give the caller's restart one more window; if nothing
+        // connects by then, this is a real failure. Connected
+        // calls get the 45 s handover window — _armConnectingTimeout
+        // only acts while `calling`.
+        if (status.value == CallStatus.connected) {
+          _armHandoverTimeout();
+        } else {
+          _armConnectingTimeout();
+        }
+        return true;
       }
+    } finally {
+      _iceRestartInFlight = false;
     }
   }
 
@@ -3564,13 +3754,36 @@ class CallService {
   /// gather. The 24 h static-auth credential itself is not
   /// "stale" inside one call — the fresh setConfiguration is
   /// about a fresh TURN ALLOCATION, not expiry.
-  Future<void> _doIceRestart({bool relayOnly = false}) async {
+  /// Returns true when the restart offer was actually handed
+  /// to a live socket, false when deferred (socket never came
+  /// back / no network) — a deferred offer spends nothing.
+  /// (v2.7.4)
+  Future<bool> _doIceRestart({bool relayOnly = false}) async {
     if (_pc == null ||
         (status.value != CallStatus.calling &&
             status.value != CallStatus.connected)) {
-      return;
+      return false;
     }
-    _iceRestartTried = true;
+    // v2.7.4 ORDERING — signaling FIRST, ICE second. The old
+    // code created the restart offer first and fired it into
+    // whatever socket happened to be there: on a Wi-Fi →
+    // mobile handover the socket is dead for seconds (fresh
+    // data handshake + Render wake-up), the offer vanished —
+    // and worse, the gather had already run on the dead
+    // network, so every trickled candidate (onIceCandidate →
+    // fire-and-forget _sendSignal) was lost too. Waiting for
+    // the socket BEFORE createOffer means the gather runs on
+    // the live network and its candidates trickle over the
+    // live socket. The restart is spent ONLY when the offer
+    // was actually handed over (below) — never before.
+    if (peerUsername.isEmpty) return false;
+    if (!await _waitForSignalSocket()) {
+      print('Buraq: ICE restart deferred — signal socket never came back');
+      if (status.value == CallStatus.connected) {
+        _armHandoverTimeout();
+      }
+      return false;
+    }
     try {
       // Fresh TURN credentials + fresh allocation on the live
       // connection (v1.6.0). Best-effort: if the plugin rejects
@@ -3606,14 +3819,30 @@ class CallService {
         'optional': [],
       });
       await _pc!.setLocalDescription(offer);
-      _sendSignal({
-        'kind': 'offer',
-        'iceRestart': true,
-        'relayOnly': relayOnly,
-        'sdp': offer.toMap(),
-        'from': _myUsername,
-        'isVideo': isVideo,
-      });
+      final sent = await ChatService.instance.sendSignalAwaitable(
+        toUsername: peerUsername,
+        payload: {
+          'kind': 'offer',
+          'iceRestart': true,
+          'relayOnly': relayOnly,
+          'sdp': offer.toMap(),
+          'from': _myUsername,
+          'isVideo': isVideo,
+        },
+      );
+      if (!sent) {
+        // The socket died again between the wait and the send:
+        // the peer never saw this offer, so a fresh offer
+        // later is a clean retry — nothing is spent.
+        print('Buraq: ICE restart offer not delivered — deferring');
+        if (status.value == CallStatus.connected) {
+          _armHandoverTimeout();
+        }
+        return false;
+      }
+      // The offer is on the wire: NOW the restart is spent.
+      _iceRestartTried = true;
+      _iceRestartAttemptedAt = DateTime.now();
       // Connected calls get the 45 s handover window —
       // _armConnectingTimeout only acts while `calling`.
       if (status.value == CallStatus.connected) {
@@ -3621,8 +3850,19 @@ class CallService {
       } else {
         _armConnectingTimeout();
       }
+      return true;
     } catch (_) {
+      // v2.7.4: a local failure (createOffer / setLocal) while
+      // there is no network is a deferral, not a dead call —
+      // ending here is what killed slow manual switches.
+      if (!await _hasUsableNetwork()) {
+        if (status.value == CallStatus.connected) {
+          _armHandoverTimeout();
+        }
+        return false;
+      }
       _endLocally(_iceFailureReason());
+      return false;
     }
   }
 
@@ -4097,6 +4337,8 @@ class CallService {
     _iceRestartTried = false;
     _iceRestartRequested = false;
     _iceRestartAttemptedAt = null;
+    _iceRestartInFlight = false;
+    _offlineSince = null;
     _routeManuallySet = false;
     peerRinging.value = false;
     incoming.value = false;
