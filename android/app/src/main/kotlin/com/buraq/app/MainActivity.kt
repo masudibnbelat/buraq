@@ -1,13 +1,18 @@
 // Location: android/app/src/main/kotlin/com/buraq/app/MainActivity.kt
 package com.buraq.app
 
+import android.app.ActivityManager
 import android.app.PictureInPictureParams
+import android.bluetooth.BluetoothHeadset
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.AssetFileDescriptor
 import android.content.res.Configuration
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.Ringtone
@@ -70,6 +75,24 @@ class MainActivity : FlutterActivity() {
     private var systemRingtonePlayer: MediaPlayer? = null
     private var ringbackPlayer: MediaPlayer? = null
     private var notificationRingtone: Ringtone? = null
+
+    // v2.6.4 — headset / low-RAM channel ("burak/audio"): Dart
+    // asks the OS (AudioManager.getDevices) whether a wired or
+    // Bluetooth headset is REALLY connected, instead of trusting
+    // flutter_webrtc's enumerateDevices list (which often only
+    // lists the active output — a plugged headset the speaker
+    // stole the route from never appears there, so the call kept
+    // blasting on the loudspeaker). A BroadcastReceiver pushes
+    // "headsetChanged" to Dart on every plug/unplug.
+    private var audioChannel: MethodChannel? = null
+    private var headsetReceiver: BroadcastReceiver? = null
+
+    // v2.6.4: true when a ring/ringback forced MODE_IN_COMMUNI-
+    // CATION for a headset (see playSystemRingtone). Restored
+    // to MODE_NORMAL in stopRingtonePlayers — but only when no
+    // call is live (callLive), because a live call's WebRTC
+    // AudioSwitch owns the mode then and its dispose restores it.
+    private var ringForcedCommunicationMode = false
 
     // CACHED FLUTTER ENGINE (v1.4.14) — the Recents-swipe fix for
     // calls AND share. Root cause of "swipe from Recents cuts the
@@ -369,9 +392,80 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    // v2.6.4: has the share service actually
+                    // reached the foreground (startForeground
+                    // done)? startForegroundService() only
+                    // QUEUES the start — Dart used to call
+                    // getDisplayMedia at once, and on Android
+                    // 14+ the capture then failed with "Media
+                    // projections require a foreground service
+                    // of type MEDIA_PROJECTION" because the
+                    // service was not foreground yet (or the
+                    // start had failed and nobody noticed).
+                    // Dart polls this before capturing and
+                    // retries the service when it stays false.
+                    "isShareServiceForeground" -> {
+                        result.success(MediaProjectionService.isForeground)
+                    }
                     else -> result.notImplemented()
                 }
             }
+        // Headset + low-RAM (channel "burak/audio", v2.6.4).
+        // isHeadsetConnected: OS-level truth from
+        // AudioManager.getDevices(GET_DEVICES_OUTPUTS) — wired
+        // headset / wired headphones / USB headset / BT SCO /
+        // BT A2DP. flutter_webrtc's enumerateDevices only lists
+        // what its AudioSwitch sees (often just the active
+        // output), so it missed a plugged headset whenever the
+        // speaker had already stolen the route — and it is also
+        // empty before the first getUserMedia, i.e. exactly
+        // while the phone rings. Answers {"wired": bool,
+        // "bluetooth": bool}; never throws (false on error).
+        // isLowRamDevice: ActivityManager.isLowRamDevice — the
+        // share service caps capture on Go / low-RAM phones.
+        // The receiver pushes "headsetChanged" to Dart on every
+        // plug/unplug (wired + Bluetooth + becoming-noisy), so
+        // Dart does not have to poll; it is registered on the
+        // application context so it survives the activity being
+        // torn down for PiP.
+        audioChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "burak/audio",
+        ).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isHeadsetConnected" -> {
+                        result.success(isHeadsetConnected())
+                    }
+                    "isLowRamDevice" -> {
+                        result.success(isLowRamDevice())
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        if (headsetReceiver == null) {
+            headsetReceiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    try {
+                        audioChannel?.invokeMethod("headsetChanged", null)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            val headsetFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_HEADSET_PLUG)
+                addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+                addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            }
+            try {
+                applicationContext.registerReceiver(
+                    headsetReceiver,
+                    headsetFilter,
+                )
+            } catch (_: Exception) {
+            }
+        }
         // Native ringtones (channel "burak/ringtone", v1.4.14).
         // playSystemRingtone: the DEVICE's own ringtone (what the
         // user picked in the phone's settings) for incoming calls,
@@ -649,15 +743,24 @@ class MainActivity : FlutterActivity() {
         captureDeepLink(intent)
     }
 
-    // -- Native ringtones (v1.4.14) ----------------------------------
-    // The device's selected ringtone, looped, on the speaker —
-    // unless [headset] is true (v1.4.21), when the speaker stays
-    // OFF so the ring is heard in the headphone. Returns false
-    // when there is no ringtone to play (Dart falls back to the
-    // bundled asset). The player lives in the app process, not the
-    // activity, so it keeps ringing while the app is backgrounded
-    // or locked. Silent / DND: the ring stream follows the ringer
-    // mode, so a silenced phone stays silent.
+    // v2.6.4 — HEADSET ROUTING FIX. The old code only set
+    // audioManager.isSpeakerphoneOn = !headset, but that flag
+    // only steers MODE_IN_COMMUNICATION streams — and this
+    // player used USAGE_NOTIFICATION_RINGTONE, which Android
+    // routes to the loudspeaker regardless of the speakerphone
+    // flag. So a plugged-in headphone never heard the ring; the
+    // room did. With a headset connected the player now uses
+    // USAGE_VOICE_COMMUNICATION with the audio mode forced to
+    // MODE_IN_COMMUNICATION and the speakerphone off, so the
+    // ring follows the communication route into the headphone
+    // — the same route the call itself takes. Without a headset
+    // the old behaviour stays: system ringtone, loud, on the
+    // speaker. Returns false when there is no ringtone to play
+    // (Dart falls back to the bundled asset). The player lives
+    // in the app process, not the activity, so it keeps ringing
+    // while the app is backgrounded or locked. Silent / DND:
+    // the ring stream follows the ringer mode, so a silenced
+    // phone stays silent.
     private fun playSystemRingtone(headset: Boolean = false): Boolean {
         stopRingtonePlayers()
         return try {
@@ -665,11 +768,27 @@ class MainActivity : FlutterActivity() {
                 RingtoneManager.TYPE_RINGTONE,
             ) ?: return false
             val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-            audioManager.isSpeakerphoneOn = !headset
+            if (headset) {
+                // v2.6.4: force the communication route so the
+                // ring goes to the headset, not the speaker.
+                // Restored in stopRingtonePlayers (only when no
+                // call is live — a live call's WebRTC owns it).
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                audioManager.isSpeakerphoneOn = false
+                ringForcedCommunicationMode = true
+            } else {
+                audioManager.isSpeakerphoneOn = true
+            }
             val player = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setUsage(
+                            if (headset) {
+                                AudioAttributes.USAGE_VOICE_COMMUNICATION
+                            } else {
+                                AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+                            },
+                        )
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build(),
                 )
@@ -689,13 +808,25 @@ class MainActivity : FlutterActivity() {
     // The bundled ringback.wav (assets/ringback.wav), looped, on
     // the speaker — the caller hears ringing while the call goes
     // out. Same fallback contract as playSystemRingtone, and the
-    // same headset rule (v1.4.21): headset connected = speaker
-    // off, ringback in the headphone.
+    // same headset rule (v2.6.4): headset connected = speaker
+    // off, ringback in the headphone. The ringback already used
+    // USAGE_VOICE_COMMUNICATION, but the mode was NORMAL while
+    // ringing (getUserMedia runs after the ring starts for
+    // incoming calls, and the speakerphone flag alone does not
+    // steer a NORMAL-mode stream) — so it blasted on the speaker
+    // anyway. Forcing MODE_IN_COMMUNICATION here is what makes
+    // the speakerphone-off flag actually take effect.
     private fun playAssetRingback(headset: Boolean = false): Boolean {
         stopRingtonePlayers()
         return try {
             val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
-            audioManager.isSpeakerphoneOn = !headset
+            if (headset) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                audioManager.isSpeakerphoneOn = false
+                ringForcedCommunicationMode = true
+            } else {
+                audioManager.isSpeakerphoneOn = true
+            }
             val fd: AssetFileDescriptor =
                 assets.openFd("flutter_assets/assets/ringback.wav")
             val player = MediaPlayer().apply {
@@ -806,5 +937,74 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
         }
         notificationRingtone = null
+        // v2.6.4: undo the MODE_IN_COMMUNICATION forced for a
+        // headset ring — but ONLY when no call is live. A live
+        // call's WebRTC AudioSwitch owns the mode then (its
+        // peerConnection dispose restores MODE_NORMAL, v1.9.5);
+        // forcing NORMAL here at answer time would fight it and
+        // could drop the call back to the earpiece. When the
+        // call never connected (decline / no answer), restoring
+        // here is what keeps later media out of call mode.
+        if (ringForcedCommunicationMode && !callLive) {
+            ringForcedCommunicationMode = false
+            try {
+                val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+                audioManager.mode = AudioManager.MODE_NORMAL
+            } catch (_: Exception) {
+            }
+        } else if (!callLive) {
+            ringForcedCommunicationMode = false
+        }
+    }
+
+    // -- Headset + low-RAM detection (v2.6.4, "burak/audio") --------
+    // OS-level headset truth (see the channel comment above):
+    // AudioManager.getDevices lists every CONNECTED output
+    // device, whether or not it is the active route — so a wired
+    // headset is seen even while the speaker is forced on, and
+    // an unplug is seen at once (no sticky flag anywhere).
+    // The deprecated isWiredHeadsetOn / isBluetoothScoOn are
+    // only the fallback for a getDevices failure.
+    private fun isHeadsetConnected(): Map<String, Boolean> {
+        var wired = false
+        var bluetooth = false
+        try {
+            val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                for (device in audioManager.getDevices(
+                    AudioManager.GET_DEVICES_OUTPUTS,
+                )) {
+                    when (device.type) {
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_USB_HEADSET -> wired = true
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> bluetooth = true
+                    }
+                }
+            }
+            if (!wired && !bluetooth) {
+                @Suppress("DEPRECATION")
+                wired = audioManager.isWiredHeadsetOn
+                @Suppress("DEPRECATION")
+                bluetooth = audioManager.isBluetoothScoOn
+            }
+        } catch (_: Exception) {
+        }
+        return mapOf("wired" to wired, "bluetooth" to bluetooth)
+    }
+
+    // Low-RAM / Android Go detection for the share service
+    // (v2.6.4): ActivityManager.isLowRamDevice is true on Go
+    // Edition phones (and any other low-memory device) — the
+    // share then caps capture instead of crashing the app.
+    private fun isLowRamDevice(): Boolean {
+        return try {
+            val activityManager =
+                getSystemService(ACTIVITY_SERVICE) as ActivityManager
+            activityManager.isLowRamDevice
+        } catch (_: Exception) {
+            false
+        }
     }
 }

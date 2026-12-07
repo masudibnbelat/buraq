@@ -2164,7 +2164,8 @@ class _ViewersSheetState extends State<_ViewersSheet> {
               ListTile(
                 leading: UserAvatar(
                   name: v.displayName,
-                  color: Colors.teal,
+                  // v2.6.4: theme variable, not a bare Colors.teal.
+                  color: AppColors.storyGradientTeal,
                   imageUrl: v.hasAvatar
                       ? ApiClient().avatarUrl(v.username)
                       : null,
@@ -3267,19 +3268,16 @@ class _TextStorySheetState extends State<_TextStorySheet> {
 
   static const _max = 200;
 
-  // Pastel gradient pairs to rotate through (index by char count).
-  static const _gradients = [
-    [Color(0xFF6C63FF), Color(0xFF48CAE4)],
-    [Color(0xFFf093fb), Color(0xFFf5576c)],
-    [Color(0xFF4facfe), Color(0xFF00f2fe)],
-    [Color(0xFF43e97b), Color(0xFF38f9d7)],
-    [Color(0xFFfa709a), Color(0xFFfee140)],
-  ];
-
-  List<Color> get _gradient {
-    final i = (_len ~/ 40) % _gradients.length;
-    return _gradients[i];
-  }
+  // v2.6.4: NO hardcoded colours here any more. The sheet used
+  // to rotate through five hardcoded pastel pairs (purple/pink/
+  // cyan…) that matched nothing in the theme — the user asked
+  // for colour variables only. The background is now the one
+  // theme pair from AppColors.textStoryGradient (the same pair
+  // the posted card and the full-screen viewer already used),
+  // so the composer previews exactly what gets posted. The
+  // length no longer changes the colour: it only drives the
+  // char counter.
+  List<Color> get _gradient => AppColors.textStoryGradient;
 
   @override
   void initState() {
@@ -3291,7 +3289,9 @@ class _TextStorySheetState extends State<_TextStorySheet> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    // v2.6.4: the unused `scheme` local is gone (it was a
+    // leftover — the sheet paints only in white-on-gradient,
+    // so the theme scheme was never read here).
     final bottom = MediaQuery.of(context).viewInsets.bottom;
 
     return AnimatedContainer(

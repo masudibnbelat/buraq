@@ -85,6 +85,19 @@ class CallService {
       }
       return null;
     });
+    // v2.6.4: native headset plug/unplug pushes (see
+    // [_audioChannel] above). Debounced like the webrtc hook —
+    // one plug fires several events in a row.
+    _audioChannel.setMethodCallHandler((call) async {
+      if (call.method == 'headsetChanged') {
+        _deviceChangeTimer?.cancel();
+        _deviceChangeTimer = Timer(
+          const Duration(milliseconds: 300),
+          () => unawaited(_onAudioDevicesChanged()),
+        );
+      }
+      return null;
+    });
   }
   static final CallService instance = CallService._();
 
@@ -181,6 +194,23 @@ class CallService {
   final ValueNotifier<bool> isInPip = ValueNotifier(false);
 
   static const _pipChannel = MethodChannel('burak/pip');
+
+  /// Native headset truth (v2.6.4, channel "burak/audio"): the
+  /// OS (AudioManager.getDevices) says whether a wired or
+  /// Bluetooth headset is REALLY connected. Installed in the
+  /// constructor: MainActivity pushes "headsetChanged" on every
+  /// plug/unplug (wired + Bluetooth), so Dart hears it even
+  /// while ringing — flutter_webrtc's ondevicechange alone
+  /// missed plugs then, because its AudioSwitch is not started
+  /// until the first getUserMedia.
+  static const _audioChannel = MethodChannel('burak/audio');
+
+  /// The ring sound currently looping ('ringtone.wav' /
+  /// 'ringback.wav'), or null when nothing rings (v2.6.4). A
+  /// headset plug/unplug mid-ring restarts it (see
+  /// [_onAudioDevicesChanged]) so the ring moves to the new
+  /// route instead of staying on the old one.
+  String? _ringAsset;
 
   /// Whether a CallScreen is currently mounted (v1.6.13, task 6).
   /// Set by CallScreen in initState/dispose — the screen is the
@@ -756,6 +786,10 @@ class CallService {
   }
 
   Future<void> _playRing(String asset) async {
+    // v2.6.4: remember what is ringing so a headset plug/unplug
+    // mid-ring can restart it on the new route (see
+    // [_onAudioDevicesChanged]). Cleared in [_stopRing].
+    _ringAsset = asset;
     // Native first (device ringtone / native ringback) — see above.
     if (await _playNativeRing(asset)) return;
     // Fallback path (v1.4.21): the old code forced the speaker on
@@ -786,6 +820,7 @@ class CallService {
   }
 
   Future<void> _stopRing() async {
+    _ringAsset = null;
     // Stop the native player too (v1.4.14) — it loops on its own
     // and would otherwise ring forever after the call ends.
     unawaited(_stopNativeRing());
@@ -1580,20 +1615,61 @@ class CallService {
     }
   }
 
+  /// OS-level headset check (v2.6.4, "burak/audio"): asks
+  /// MainActivity's AudioManager.getDevices, which lists every
+  /// CONNECTED output device whether or not it is the active
+  /// route. Returns (wired, bluetooth), or null when the native
+  /// channel is unavailable (old build) so the caller can fall
+  /// back to the webrtc scan. Never throws.
+  Future<(bool, bool)?> _nativeHeadset() async {
+    try {
+      final result = await _audioChannel
+          .invokeMethod<Map<dynamic, dynamic>>('isHeadsetConnected');
+      if (result == null) return null;
+      return (result['wired'] == true, result['bluetooth'] == true);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Which headset is connected right now (v1.4.21), or null.
   /// Returns the plugin deviceId: 'wired-headset' or 'bluetooth'.
   /// Wired wins when both are connected — it is the physically
   /// attached device. Also refreshes bluetoothAvailable /
   /// wiredAvailable so the audio sheet stays truthful.
   ///
-  /// v2.6.1 BT fix: Android's audiooutputs enumeration often only
-  /// lists the ACTIVE output (earpiece / speaker) even when a BT
-  /// device is fully connected. If the scan comes back empty on BT
-  /// but the bluetoothAvailable flag was already true (set by an
-  /// earlier refreshAudioOutputs scan that happened while ringing),
-  /// we trust that flag and return 'bluetooth' so the call routes
-  /// to the headset instead of falling through to earpiece/speaker.
+  /// v2.6.4 — NATIVE FIRST, NOTHING STICKY. The old code read
+  /// only Helper.audiooutputs and then trusted the sticky
+  /// availability flags (`wiredKnown = wired ||
+  /// wiredAvailable.value`, flags only ever set true, reset on
+  /// call end). That broke BOTH directions, and it is the root
+  /// cause of this report:
+  /// * Missed plug: audiooutputs often lists only the ACTIVE
+  ///   output, and it is empty before the first getUserMedia —
+  ///   i.e. exactly while the phone rings. A headset plugged
+  ///   in while the speaker was forced on (video calls,
+  ///   ringback) never appeared in the list, so the call kept
+  ///   blasting on the loudspeaker.
+  /// * Missed unplug: once a headset had EVER been seen, the
+  ///   sticky flag kept saying "connected" forever, so
+  ///   [_onAudioDevicesChanged] never fired the restore and
+  ///   the call stayed routed to a headset that was gone.
+  /// The native getDevices answer is authoritative and fresh
+  /// on every call, so the flags are now DISPLAY ONLY: they
+  /// are set from the fresh native answer (cleared when the
+  /// native says the headset is gone) and are never used as
+  /// presence evidence. Only the old-build fallback (no native
+  /// channel) still trusts a fresh scan, then the flags.
   Future<String?> _connectedHeadsetDeviceId() async {
+    final native = await _nativeHeadset();
+    if (native != null) {
+      final (wired, bluetooth) = native;
+      wiredAvailable.value = wired;
+      bluetoothAvailable.value = bluetooth;
+      if (wired) return 'wired-headset';
+      if (bluetooth) return 'bluetooth';
+      return null;
+    }
     try {
       final outputs = await Helper.audiooutputs;
       var wired = false;
@@ -1610,13 +1686,8 @@ class CallService {
       // Update availability flags from this fresh scan.
       if (wired) wiredAvailable.value = true;
       if (bt) bluetoothAvailable.value = true;
-      // Fallback: even if the scan shows nothing, trust the flag
-      // that was set when we last enumerated during ringing (Android
-      // commonly hides connected-but-not-active BT from this list).
-      final btKnown = bt || bluetoothAvailable.value;
-      final wiredKnown = wired || wiredAvailable.value;
-      if (wiredKnown) return 'wired-headset';
-      if (btKnown) return 'bluetooth';
+      if (wired) return 'wired-headset';
+      if (bt) return 'bluetooth';
       return null;
     } catch (_) {
       // Scan failed — trust whatever the flags already hold.
@@ -1676,7 +1747,9 @@ class CallService {
       _routeBeforeHeadset ??= audioOutput.value;
       _routeManuallySet = false;
       await _routeToHeadset(headset);
-      return;
+      // Falls through to the ring restart below (v2.6.4) —
+      // the old `return` here left a ringing phone on the
+      // speaker after the headphone was plugged in.
     }
     if (headset == null && _lastHeadsetDeviceId != null) {
       _lastHeadsetDeviceId = null;
@@ -1692,6 +1765,17 @@ class CallService {
         _routeManuallySet = false;
         await _applyCallRoute();
       }
+    }
+    // v2.6.4: a plug/unplug WHILE the phone still rings must
+    // move the RING itself, not just the call route. The native
+    // player was started with the old headset flag (and the
+    // Dart fallback player with the old speakerphone flag), so
+    // without this the ring kept blasting on the speaker after
+    // the headphone was plugged in — and kept playing in a
+    // headphone that was already unplugged. Restarting re-reads
+    // the headset state (native first) and re-routes.
+    if (_nativeRingPlaying && _ringAsset != null) {
+      unawaited(_playRing(_ringAsset!));
     }
   }
 
@@ -3698,6 +3782,16 @@ class CallService {
       await _pc?.dispose();
     } catch (_) {}
     _pc = null;
+    // v2.6.4: clear the communication device the plugin may
+    // have left selected, so later media (voice messages,
+    // music) routes normally instead of staying on the call
+    // route. Best-effort — the dispose above is the real
+    // MODE_NORMAL restore (v1.9.5); this only clears a stale
+    // device selection. (flutter_webrtc 1.7.0 Helper API,
+    // verified in the plugin source.)
+    try {
+      await Helper.clearAndroidCommunicationDevice();
+    } catch (_) {}
     _remoteStream = null;
     await _stopLocalMedia();
     remoteRenderer.srcObject = null;

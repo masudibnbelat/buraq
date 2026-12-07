@@ -365,6 +365,32 @@ class ShareService {
   /// service before v1.4.14 — that was the camera-survival bug.
   static const _shareChannel = MethodChannel('burak/share');
 
+  /// Native audio/low-RAM channel (v2.6.4, "burak/audio" — the
+  /// same channel CallService uses for headset detection).
+  /// ShareService only INVOKES it (never sets a handler), so it
+  /// cannot steal CallService's headsetChanged handler.
+  static const _audioChannel = MethodChannel('burak/audio');
+
+  /// True on low-RAM / Android Go phones (v2.6.4), from
+  /// ActivityManager.isLowRamDevice via [_audioChannel].
+  /// Detected fresh at every share start/join (cached in this
+  /// field for the share's lifetime) — a Go phone caps capture
+  /// instead of crashing (see [_connectWithToken] and
+  /// [toggleMicMute]). Normal phones are untouched.
+  bool _lowRam = false;
+
+  Future<void> _detectLowRam() async {
+    try {
+      final low = await _audioChannel.invokeMethod<bool>('isLowRamDevice');
+      _lowRam = low == true;
+    } catch (_) {
+      _lowRam = false;
+    }
+    if (_lowRam) {
+      print('Tabut share: low-RAM device — capped capture');
+    }
+  }
+
   /// Start the foreground service for [kind] ("screen"/"camera").
   /// v1.7.9: BOTH kinds also capture the mic, so the native
   /// service starts with the microphone type combined in
@@ -373,12 +399,54 @@ class ShareService {
   /// 14 needs the matching type, and the manifest must declare
   /// it; without it the mic stops the moment the app
   /// backgrounds.
-  Future<void> _startShareService() async {
+  /// Returns true when the native side accepted the start
+  /// (v2.6.4 — the old code ignored the answer, so a failed
+  /// start sailed on into the capture and died there).
+  Future<bool> _startShareService() async {
     try {
-      await _shareChannel.invokeMethod<bool>('startShareService', {
-        'kind': kind?.name ?? 'screen',
-      });
-    } catch (_) {}
+      final ok = await _shareChannel.invokeMethod<bool>(
+        'startShareService',
+        {'kind': kind?.name ?? 'screen'},
+      );
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Has the share service actually reached the foreground
+  /// (v2.6.4)? Null = the native method does not exist on this
+  /// build — treat as unknown, not as failure, so an old build
+  /// keeps the previous behaviour.
+  Future<bool?> _isShareServiceForeground() async {
+    try {
+      return await _shareChannel.invokeMethod<bool>(
+        'isShareServiceForeground',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Wait (up to ~3 s) for the foreground service to actually
+  /// be foreground (v2.6.4). startForegroundService() only
+  /// QUEUES the start — on Android 14+ getDisplayMedia throws
+  /// "Media projections require a foreground service of type
+  /// MEDIA_PROJECTION" when the service is not foreground yet,
+  /// which is the exact error in the user's screenshot. The
+  /// old code called the capture at once, so whether it worked
+  /// depended on how fast the service happened to start.
+  /// Returns false when the service is known-not-foreground
+  /// after the wait; true when it is foreground (or when the
+  /// native check does not exist on this build).
+  Future<bool> _waitForShareServiceForeground() async {
+    for (var i = 0; i < 12; i++) {
+      final foreground = await _isShareServiceForeground();
+      if (foreground == null) return true;
+      if (foreground) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    return false;
   }
 
   Future<void> _stopShareService() async {
@@ -388,7 +456,10 @@ class ShareService {
   }
 
   // Back-compat names for the old screen-only calls (v1.1.7).
-  Future<void> _startProjectionService() => _startShareService();
+  Future<void> _startProjectionService() async {
+    await _startShareService();
+  }
+
   Future<void> _stopProjectionService() => _stopShareService();
 
   void ensureListening() {
@@ -441,6 +512,11 @@ class ShareService {
     micMuted.value = true;
     state.value = ShareState.starting;
     try {
+      // v2.6.4: detect a low-RAM / Go phone BEFORE the room is
+      // built, so the capped capture settings apply (see
+      // [_connectWithToken]). Best-effort — a failure just
+      // means normal settings.
+      await _detectLowRam();
       final created = await _createSession(peerUsername ?? '', kind);
       session = created;
       // v2.5.4 — DIAGNOSTICS (print, release-visible): the share
@@ -546,7 +622,31 @@ class ShareService {
     }
     if (_localVideoTrack != null) return;
     if (kind == ShareKind.screen) {
-      await _startProjectionService();
+      // v2.6.4 — ORDER MATTERS (the screenshot bug): the
+      // foreground service must actually BE foreground before
+      // the capture starts. The old code awaited only the
+      // MethodChannel invoke, which returns as soon as
+      // startForegroundService() is called — the service goes
+      // foreground asynchronously afterwards. On Android 14+
+      // getDisplayMedia then threw "Media projections require
+      // a foreground service of type MEDIA_PROJECTION" and the
+      // share died with that raw exception on screen. Now the
+      // start is checked AND waited on; a service that never
+      // reaches the foreground fails here with a plain message
+      // instead of inside the capture.
+      final serviceStarted = await _startShareService();
+      if (!serviceStarted) {
+        throw ShareException(
+          'Screen share could not start — the system did not '
+          'allow it. Please try again.',
+        );
+      }
+      if (!await _waitForShareServiceForeground()) {
+        throw ShareException(
+          'Screen share could not start — the system did not '
+          'allow it. Please try again.',
+        );
+      }
       // LiveKit requires the capture permission up front on
       // Android — without it setScreenShareEnabled fails with
       // no prompt and no usable error.
@@ -559,7 +659,41 @@ class ShareService {
           'Screen capture was not allowed. Try Camera Share instead.',
         );
       }
-      final pub = await local.setScreenShareEnabled(true);
+      lk.LocalTrackPublication? pub;
+      try {
+        pub = await local.setScreenShareEnabled(true);
+      } catch (e) {
+        // v2.6.4 — RETRY ONCE: if the capture still failed
+        // with the foreground-service error (the service was
+        // foreground when checked but dropped, or the check
+        // raced it), restart the service, wait again, and try
+        // once more before giving up. Any other error (user
+        // revoked the capture, no MediaProjection) is not
+        // retryable — it becomes the friendly message below.
+        final msg = e.toString();
+        final isForegroundError =
+            msg.contains('FOREGROUND') ||
+            msg.contains('MediaProjection') ||
+            msg.contains('getDisplayMedia');
+        if (!isForegroundError) {
+          throw ShareException(
+            'Screen capture did not start. Please try again.',
+          );
+        }
+        print('Tabut share: screen capture failed ($msg) — retrying once');
+        await _stopShareService();
+        await _startProjectionService();
+        await _waitForShareServiceForeground();
+        try {
+          pub = await local.setScreenShareEnabled(true);
+        } catch (_) {
+          throw ShareException(
+            'Screen share could not start — the system did not '
+            'allow screen capture on this phone. Please try '
+            'again, and allow the screen-capture prompt.',
+          );
+        }
+      }
       final track = pub?.track;
       if (track is! lk.LocalVideoTrack) {
         throw ShareException('Screen capture did not start. Try again.');
@@ -572,8 +706,38 @@ class ShareService {
       localRenderer.srcObject = track.mediaStream;
       _watchLocalVideoEnded(track);
     } else {
-      await _startShareService();
-      final pub = await local.setCameraEnabled(true);
+      // v2.6.4: camera shares wait for the foreground service
+      // too (camera|microphone type) — on Go / low-RAM phones
+      // the old fire-and-forget start could leave the capture
+      // with no service behind it, and the app died on the
+      // spot instead of failing cleanly. A service that never
+      // reaches the foreground is a clean error now, not a
+      // crash. The capture itself is wrapped so a camera
+      // failure (denied permission, camera busy, Go-device
+      // OOM) ends the share with a message, never a crash.
+      final serviceStarted = await _startShareService();
+      if (!serviceStarted) {
+        throw ShareException(
+          'Camera share could not start — the system did not '
+          'allow it. Please try again.',
+        );
+      }
+      if (!await _waitForShareServiceForeground()) {
+        throw ShareException(
+          'Camera share could not start — the system did not '
+          'allow it. Please try again.',
+        );
+      }
+      lk.LocalTrackPublication? pub;
+      try {
+        pub = await local.setCameraEnabled(true);
+      } catch (e) {
+        print('Tabut share: camera capture failed: $e');
+        throw ShareException(
+          'Could not open the camera. Check the camera '
+          'permission and try again.',
+        );
+      }
       final track = pub?.track;
       if (track is! lk.LocalVideoTrack) {
         throw ShareException(
@@ -700,6 +864,9 @@ class ShareService {
     viewerMicOn.value = false;
     state.value = ShareState.starting;
     try {
+      // v2.6.4: low-RAM detection before the room is built
+      // (capped publish settings), same as the host path.
+      await _detectLowRam();
       // The token endpoint validates the password + who may join
       // AND returns the host name + kind — one call instead of
       // /share/join + a token call.
@@ -726,8 +893,24 @@ class ShareService {
       if (url.isEmpty || token.isEmpty) {
         throw ShareException('Share server did not answer. Try again.');
       }
-      await _connectWithToken(url: url, token: token, password: password);
+      // v2.6.4 — THE VIEWER-STUCK-ON-CONNECTING BUG: the host
+      // name used to be assigned AFTER _connectWithToken, but
+      // _connectWithToken ends with _attachExistingTracks(),
+      // whose _onTrackSubscribed only attaches tracks from
+      // _hostUsername — still '' (or stale from a previous
+      // share) at that point. Tracks the host had ALREADY
+      // published were therefore dropped by the sweep, and if
+      // the live TrackSubscribed events fired during connect
+      // they were dropped the same way: the viewer sat on
+      // "Connecting…" with a spinning "Watching <host>" line
+      // (the 00:10 / 00:24 screenshots) and no video ever
+      // arrived, until the 25 s watchdog gave up. The host is
+      // now set BEFORE connecting, and the sweep runs once
+      // more after the connect, so already-published tracks
+      // attach on both paths.
       _hostUsername = host;
+      await _connectWithToken(url: url, token: token, password: password);
+      _attachExistingTracks();
       state.value = ShareState.live;
       _startElapsedTimer();
       // No video in 25 s = a real error, not a black LIVE box.
@@ -750,22 +933,53 @@ class ShareService {
     required String password,
   }) async {
     final e2ee = await lk.E2EEOptions.sharedKey(password);
+    // v2.6.4 — LOW-RAM CAP (Android Go, e.g. realme C11 2021,
+    // 4 GB): the normal 720p/24fps + 1.2–1.5 Mbps encode plus
+    // LiveKit + E2EE frame encryption is enough to kill the app
+    // on a Go phone (Loading… then a full crash, every time —
+    // no Dart exception, so no catch could save it). On such
+    // phones the room is built capped: 360p camera @ 15 fps /
+    // 450 kbps, screen 800 kbps @ 10 fps, simulcast still off.
+    // (Presets verified in livekit_client 2.15.0:
+    // VideoParametersPresets.h360_169 exists; there is no
+    // h480_169 in 16:9.) Normal phones keep the exact previous
+    // values — nothing changes for them.
     final roomOptions = lk.RoomOptions(
       adaptiveStream: true,
       dynacast: true,
       encryption: e2ee,
-      defaultVideoPublishOptions: const lk.VideoPublishOptions(
-        videoEncoding: lk.VideoEncoding(maxBitrate: 1200000, maxFramerate: 24),
-        screenShareEncoding: lk.VideoEncoding(
-          maxBitrate: 1500000,
-          maxFramerate: 24,
-        ),
-        simulcast: false,
-      ),
-      defaultCameraCaptureOptions: const lk.CameraCaptureOptions(
-        maxFrameRate: 24,
-        params: lk.VideoParametersPresets.h720_169,
-      ),
+      defaultVideoPublishOptions: _lowRam
+          ? const lk.VideoPublishOptions(
+              videoEncoding: lk.VideoEncoding(
+                maxBitrate: 450000,
+                maxFramerate: 15,
+              ),
+              screenShareEncoding: lk.VideoEncoding(
+                maxBitrate: 800000,
+                maxFramerate: 10,
+              ),
+              simulcast: false,
+            )
+          : const lk.VideoPublishOptions(
+              videoEncoding: lk.VideoEncoding(
+                maxBitrate: 1200000,
+                maxFramerate: 24,
+              ),
+              screenShareEncoding: lk.VideoEncoding(
+                maxBitrate: 1500000,
+                maxFramerate: 24,
+              ),
+              simulcast: false,
+            ),
+      defaultCameraCaptureOptions: _lowRam
+          ? const lk.CameraCaptureOptions(
+              maxFrameRate: 15,
+              params: lk.VideoParametersPresets.h360_169,
+            )
+          : const lk.CameraCaptureOptions(
+              maxFrameRate: 24,
+              params: lk.VideoParametersPresets.h720_169,
+            ),
     );
     final room = lk.Room(roomOptions: roomOptions);
     _room = room;
@@ -910,7 +1124,14 @@ class ShareService {
     // v1.9.5 — the mic is really on now (host side): start the
     // passive level meter — it only ever runs while the mic is
     // on, never during a mic-off share. Viewer side has no meter.
-    if (_roleIsHost && turningOn) unawaited(_startMicLevel());
+    // v2.6.4: NOT on low-RAM / Go phones — the meter is a second,
+    // live AudioRecord of its own, and on a Go phone that extra
+    // recorder plus LiveKit + E2EE is load the phone cannot
+    // spare. The mic itself still shares; only the level bars
+    // stay at zero.
+    if (_roleIsHost && turningOn && !_lowRam) {
+      unawaited(_startMicLevel());
+    }
     micMuted.value = !turningOn;
     return true;
   }
@@ -1118,7 +1339,17 @@ class ShareService {
       return;
     }
     if (track is lk.VideoTrack) {
-      if (!_roleIsHost && participant.identity == _hostUsername) {
+      // v2.6.4: viewer side accepts the host's tracks when the
+      // host is known — and, as a safety net, the FIRST remote
+      // video track when the host name is somehow still empty
+      // (an event that fired before joinShare set it). A
+      // viewer-joined share has exactly one remote publisher,
+      // so "first remote video" can only be the host.
+      final isHostTrack =
+          !_roleIsHost &&
+          (participant.identity == _hostUsername || _hostUsername.isEmpty);
+      if (isHostTrack) {
+        if (_hostUsername.isEmpty) _hostUsername = participant.identity;
         _remoteVideoTrack = track;
         _remoteTrackSeen = true;
         _remoteTrackTimer?.cancel();
@@ -1131,7 +1362,14 @@ class ShareService {
         }
       }
     } else if (track is lk.AudioTrack) {
-      if (!_roleIsHost && participant.identity == _hostUsername) {
+      // v2.6.4: same host fallback as the video branch above —
+      // audio can arrive before any video track, while the host
+      // name is still empty.
+      final isHostTrack =
+          !_roleIsHost &&
+          (participant.identity == _hostUsername || _hostUsername.isEmpty);
+      if (isHostTrack) {
+        if (_hostUsername.isEmpty) _hostUsername = participant.identity;
         _remoteAudioTrack = track.mediaStreamTrack;
         _remoteAudioTrack?.enabled = !micMuted.value;
         _remoteTrackSeen = true;

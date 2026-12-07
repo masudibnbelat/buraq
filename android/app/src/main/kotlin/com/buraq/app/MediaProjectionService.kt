@@ -51,6 +51,17 @@ class MediaProjectionService : Service() {
         const val NOTIFICATION_ID = 2001
         const val ACTION_STOP_SHARE = "com.buraq.app.STOP_SHARE"
         const val EXTRA_SHARE_KIND = "share_kind"
+
+        // v2.6.4: true once startForeground() has actually run,
+        // false again in onDestroy / on a failed start. Dart
+        // polls this ("burak/share" isShareServiceForeground)
+        // before capturing: startForegroundService() only queues
+        // the start, so Dart used to call getDisplayMedia while
+        // the service was not foreground yet and Android 14+
+        // refused the capture outright.
+        @Volatile
+        var isForeground = false
+            private set
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -117,15 +128,20 @@ class MediaProjectionService : Service() {
                     @Suppress("DEPRECATION")
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                // v2.6.4: the service IS foreground now — Dart
+                // may start the capture.
+                isForeground = true
             } else {
                 @Suppress("DEPRECATION")
                 startForeground(NOTIFICATION_ID, notification)
+                isForeground = true
             }
         } catch (e: Exception) {
             // Could not go foreground (e.g. permission missing on
             // this build) — stop instead of leaving a half-started
             // service behind. The capture itself reports its own
             // error to Dart; this service never throws to Dart.
+            isForeground = false
             stopSelf()
             return START_NOT_STICKY
         }
@@ -146,6 +162,9 @@ class MediaProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        // v2.6.4: no longer foreground — a later share must
+        // wait for a fresh startForeground, not a stale true.
+        isForeground = false
         try {
             stopForeground(true)
         } catch (_: Exception) {

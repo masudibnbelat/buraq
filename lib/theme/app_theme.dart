@@ -77,6 +77,19 @@ class AppColors {
   /// Story ring gradient, teal end (with [appBlue] as the start).
   static const Color storyGradientTeal = Color(0xFF00897B);
 
+  /// Text-story background (v2.6.4): the ONE gradient every
+  /// text-story surface uses — the composer sheet, the story
+  /// card and the full-screen viewer. The sheet used to rotate
+  /// through five hardcoded pastel pairs (purple/pink/cyan…)
+  /// that matched nothing in the theme; the posted card already
+  /// used this pair, so the composer previewed a colour the
+  /// story never kept. One theme pair everywhere now — no
+  /// hardcoded hex in the story flow.
+  static const List<Color> textStoryGradient = [
+    ownBubble,
+    storyGradientTeal,
+  ];
+
   // -- Chat ----------------------------------------------------------
   /// Other side's bubble in dark mode.
   static const Color otherBubbleDark = Color(0xFF262626);
