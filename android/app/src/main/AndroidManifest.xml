@@ -73,6 +73,17 @@
             android:name=".MediaProjectionService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection|camera|microphone" />
+        <!-- Relay share capture: CalNyx-style JPEG/PCM capture
+             (RelayCaptureService) behind the "tabut/relay"
+             channels — screen (MediaProjection), camera
+             (Camera2) and mic (AudioRecord) with Dart owning
+             the relay socket + E2E encryption. Declares all
+             three types; the service starts foreground with
+             only the subset its current mode needs. -->
+        <service
+            android:name=".RelayCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|camera|microphone" />
         <!-- Ongoing call (v1.4.12): a foreground service of type
              phoneCall keeps the WebRTC audio alive when the user
              leaves the app — without it Android cut the call on
@@ -183,5 +194,11 @@
          declared too or Android 14+ refuses to start it with that
          type. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Relay camera share: RelayCaptureService holds a partial
+         wake lock in camera mode so the Camera2 capture keeps
+         running with the screen off (MediaProjection cannot
+         survive screen-off, camera can). Normal permission,
+         granted at install. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 </manifest>

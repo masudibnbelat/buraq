@@ -1,19 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:http/http.dart' as http;
-import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../config/api_config.dart';
 import 'auth_service.dart';
 import 'chat_service.dart';
-import 'turn_credentials.dart';
-import 'voice_service.dart';
 
 /// v1.7.9: TWO kinds only — screen and camera. The separate
 /// microphone kind (v1.7.6) is REMOVED by the user's call:
@@ -87,55 +86,47 @@ class ShareException implements Exception {
 /// Screen Share + Camera Share from inside an inbox, WITHOUT a
 /// call.
 ///
-/// v2.0.7 — the engine is LiveKit Cloud (an SFU) now, NOT
-/// peer-to-peer WebRTC. The P2P stack was the flaky part: ICE
-/// kept failing mobile-data ↔ Wi-Fi (CGNAT needs a working TURN
-/// relay), shares stalled, and the phone carried the whole
-/// encode/decode + ICE burden. With LiveKit both phones connect
-/// to the SFU and LiveKit forwards the media — no direct P2P path
-/// is needed, and a network handover is LiveKit's reconnect, not
-/// a hand-rolled ICE restart.
+/// v2.8.0 — the engine is Tabut's own CalNyx-style relay now, NOT
+/// LiveKit Cloud. LiveKit's free tier capped share minutes and
+/// participants; the relay has no such limit because it runs on
+/// Tabut's own server. The trade-off is honest: JPEG frames at a
+/// few fps with ~1–2 s latency instead of smooth WebRTC video.
 ///
 /// Flow:
 ///  1. Host creates a server session (POST /share/create) — the
 ///     server mints a room id + password, valid until the host
 ///     stops, WHO may join (the chat peer). The host also sends a
 ///     `share-invite` signal so the peer's app can show a banner.
-///  2. Host AND viewer each ask the server for a LiveKit token
-///     (POST /livekit/share-token, password in the body). The
-///     server checks the password hash + the invited peer, then
-///     mints a short-lived LiveKit access token. The app never
-///     holds the LiveKit API secret — it lives only in the
-///     server's env.
-///  3. Both join the same LiveKit room (`share_<roomId>`) with
-///     E2EE ON: the shared key is the share password itself
-///     (E2EEOptions.sharedKey), so even LiveKit Cloud cannot
-///     decrypt the media. The host publishes screen/camera (+
-///     mic when toggled on); the viewer subscribes. Two-way:
-///     the viewer can publish their own camera/mic back, and
-///     the host sees it in a PiP.
-///  4. Stop (either side) disconnects from the room and the host
-///     revokes the session server-side (POST /share/revoke) —
-///     the link dies at once, even if someone saved it. The
-///     server also pushes `share-bye` on revoke, so a viewer
-///     whose LiveKit disconnect event was missed still ends.
+///  2. Host and viewer each open a WebSocket to /relay/share and
+///     prove the share password (host: `host`, viewer: `join`).
+///     The server checks the password hash + the invited peer,
+///     exactly like /share/join, then answers `ready`.
+///  3. Native Kotlin capture (channel `tabut/relay`) produces
+///     JPEG video frames and PCM16LE 16 kHz mic chunks. Every
+///     frame is AES-256-GCM encrypted HERE, in Dart, with a key
+///     derived from the share password (HKDF-SHA256, salt =
+///     room id, info `tabut-relay-v1`) — the relay server only
+///     forwards ciphertext and never sees the key. Host frames
+///     go to viewers; a viewer's own camera/mic frames go to the
+///     host only (two-way, like before).
+///  4. Stop (either side) closes the socket and stops capture;
+///     the host revokes the session server-side
+///     (POST /share/revoke) — the link dies at once. The server
+///     also pushes `share-bye` on revoke and `ended` on the
+///     relay socket, so a viewer always ends cleanly.
 ///
 /// Calls stay peer-to-peer (CallService) — only the share moved.
-/// The browser viewer page moved too (LiveKit JS client, same
-/// room, same E2EE key from the link password).
+/// The browser viewer page speaks the same relay protocol and
+/// decrypts with the same key from the link password.
 ///
 /// One share at a time. Singleton, like CallService.
 ///
-/// v1.9.1 — MIC BUG root cause (found by reading, not guessing):
-/// the host WAS sending audio, but BOTH viewers started with
-/// audio disabled. Fixed then; with LiveKit the shape is the
-/// same — the viewer joins hearing (micMuted=false on join)
-/// and the host mic is an opt-in toggle (OFF by default).
-/// v1.9.1 — TWO-WAY viewer: the watcher can publish their own
-/// camera/mic back (Camera/Mic pills on the Join tab, off by
-/// default; lazy capture — a watch-only viewer is never asked
-/// for camera/mic permission). The host sees the viewer's video
-/// in a PiP and hears their mic.
+/// Mic semantics are unchanged from the LiveKit era: the host
+/// mic is an opt-in toggle (OFF by default), the viewer joins
+/// HEARING the host (micMuted=false on join) and can mute what
+/// they hear, and the viewer's own camera/mic publish back only
+/// when toggled on (lazy capture — a watch-only viewer is never
+/// asked for camera/mic permission).
 class ShareService {
   ShareService._();
   static final ShareService instance = ShareService._();
@@ -145,8 +136,8 @@ class ShareService {
   /// phone or desktop) and it plays the live share, no Buraq app
   /// needed. The old `buraq://share/…` link only worked inside the
   /// app. The 8-char password in the URL is the only credential —
-  /// and it is also the E2EE shared key (v2.0.7), so the browser
-  /// viewer decrypts with the same password.
+  /// and it is also the E2EE key material, so the browser viewer
+  /// decrypts with the same password.
   static String shareLink(String roomId, String password) =>
       '${ApiConfig.baseUrl}/share/$roomId?p=$password';
 
@@ -170,75 +161,70 @@ class ShareService {
   final ValueNotifier<ShareState> state = ValueNotifier(ShareState.idle);
   final ValueNotifier<Duration> elapsed = ValueNotifier(Duration.zero);
 
-  /// v1.7.6 — host microphone level, 0.0 (silent) … 1.0 (loud),
-  /// ~10x/second while a camera share is live. Driven by the
-  /// REAL mic amplitude (see [_startMicLevel]). The host screen
-  /// draws its level bars from this; nothing else reads it.
+  /// Host microphone level, 0.0 (silent) … 1.0 (loud), fed by
+  /// the native capture's `micLevel` events while the mic is on.
+  /// The host screen draws its level bars from this.
   final ValueNotifier<double> micLevel = ValueNotifier(0);
 
-  /// v1.7.8 — microphone MUTE (host + viewer) for camera shares
-  /// (v1.7.9: mic lives inside camera share now). The host mutes
-  /// what they SEND (their local mic track disabled — the viewer
-  /// hears silence, the level meter falls to zero); the viewer
-  /// mutes what they HEAR (their remote audio track disabled —
-  /// the host keeps sharing, only this phone goes quiet). One
-  /// notifier drives both screens' Mute/Unmute button. Toggled
-  /// by [toggleMicMute]; cleared in [_cleanup] / [reset].
-  final ValueNotifier<bool> micMuted = ValueNotifier(false);
+  /// Microphone MUTE (host + viewer). The host mutes what they
+  /// SEND (native mic capture off — the viewer hears silence,
+  /// the level meter falls to zero); the viewer mutes what they
+  /// HEAR (incoming audio frames are dropped and playback is
+  /// flushed — the host keeps sharing, only this phone goes
+  /// quiet). One notifier drives both screens' Mute/Unmute
+  /// button. Toggled by [toggleMicMute]; cleared in [_cleanup]
+  /// / [reset]. Starts true (host mic off) and is set false on
+  /// join (viewer hears).
+  final ValueNotifier<bool> micMuted = ValueNotifier(true);
 
-  /// v1.7.9 — CAMERA on/off (host, camera shares only). True =
-  /// the camera is sending; false = the host turned the camera
-  /// off (video track disabled, audio keeps flowing — the share
-  /// becomes audio-only until they turn it back on). Toggled by
+  /// CAMERA on/off (host, camera shares only). True = the camera
+  /// is sending; false = the host turned the camera off (native
+  /// capture stopped, audio keeps flowing — the share becomes
+  /// audio-only until they turn it back on). Toggled by
   /// [toggleCamera]; cleared in [_cleanup] / [reset]. The
-  /// capture watchdog never fires while this is false (see
-  /// [_armCaptureWatchdog]).
+  /// capture watchdog never fires while this is false.
   final ValueNotifier<bool> cameraEnabled = ValueNotifier(true);
 
-  /// v1.9.1 — the VIEWER's own published camera/mic (two-way):
-  /// off by default, like the host mic — the viewer turns them
-  /// on when they want to be seen/heard. Toggled by
-  /// [toggleJoinCamera] / [toggleJoinMic]; cleared in [_cleanup]
-  /// / [reset]. The host learns the state from LiveKit track
-  /// events ([viewerVideoOn]/[viewerMicOn]) — no signal needed.
+  /// The VIEWER's own published camera/mic (two-way): off by
+  /// default, like the host mic — the viewer turns them on when
+  /// they want to be seen/heard. Toggled by [toggleJoinCamera]
+  /// / [toggleJoinMic]; cleared in [_cleanup] / [reset]. The
+  /// host learns the state from relay `peer-media` frames
+  /// ([viewerVideoOn]/[viewerMicOn]).
   final ValueNotifier<bool> joinCameraEnabled = ValueNotifier(false);
   final ValueNotifier<bool> joinMicEnabled = ValueNotifier(false);
 
-  /// v1.9.1 — HOST side: what the watching viewer is publishing
-  /// right now (from LiveKit TrackSubscribed/TrackMuted events).
-  /// The host screen shows the viewer PiP while [viewerVideoOn]
-  /// is true and a mic dot while [viewerMicOn] is true. Cleared
-  /// when the viewer leaves and in [_cleanup].
+  /// HOST side: what the watching viewer is publishing right
+  /// now (from relay `peer-media` frames). The host screen
+  /// shows the viewer PiP while [viewerVideoOn] is true and a
+  /// mic dot while [viewerMicOn] is true. Cleared when the
+  /// viewer leaves and in [_cleanup].
   final ValueNotifier<bool> viewerVideoOn = ValueNotifier(false);
   final ValueNotifier<bool> viewerMicOn = ValueNotifier(false);
 
-  /// The remote audio track (viewer side) — kept so
-  /// [toggleMicMute] can disable what the viewer hears. LiveKit
-  /// plays remote audio automatically, so there is no element to
-  /// mute: disabling the track is the mute. Null for the host.
-  MediaStreamTrack? _remoteAudioTrack;
-
-  /// v1.7.6 — the viewer currently watching (host side, '' =
-  /// nobody). Set when a viewer joins the LiveKit room, cleared
-  /// when they leave. The host screen animates a "viewer joined
-  /// / left" chip from this.
+  /// The viewer currently watching (host side, '' = nobody).
+  /// Set on relay `peer-joined`, cleared on `peer-left`. The
+  /// host screen animates a "viewer joined / left" chip from
+  /// this.
   final ValueNotifier<String> viewerUsername = ValueNotifier('');
 
-  /// Set when a `share-invite` arrives from a peer. Cleared when the
-  /// viewer joins, declines, or the share ends. (Home can watch this
-  /// to show an incoming-share banner — not wired yet.)
+  /// Set when a `share-invite` arrives from a peer. Cleared when
+  /// the viewer joins, declines, or the share ends. Home watches
+  /// this to show an incoming-share banner.
   final ValueNotifier<ShareInvite?> incomingInvite =
       ValueNotifier<ShareInvite?>(null);
 
-  final RTCVideoRenderer localRenderer = RTCVideoRenderer();
-  final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
-
-  /// v1.9.1 — two-way viewer: the HOST shows the watching
-  /// viewer's camera here (small PiP), the VIEWER shows their
-  /// own camera here (small self preview). Both initialised in
-  /// [_ensureRenderers] like the other two.
-  final RTCVideoRenderer viewerRenderer = RTCVideoRenderer();
-  final RTCVideoRenderer guestRenderer = RTCVideoRenderer();
+  /// Latest JPEG frames for the UI (v2.8.0 relay — these replace
+  /// the old RTCVideoRenderers). [localFrame] is my own capture
+  /// (host preview; also mirrors the viewer's self preview),
+  /// [remoteFrame] is the host's video on the viewer,
+  /// [viewerFrame] is the viewer's camera on the host (PiP),
+  /// [guestFrame] is the viewer's own camera (self PiP). Null =
+  /// nothing to show yet; the UI draws its placeholder.
+  final ValueNotifier<Uint8List?> localFrame = ValueNotifier(null);
+  final ValueNotifier<Uint8List?> remoteFrame = ValueNotifier(null);
+  final ValueNotifier<Uint8List?> viewerFrame = ValueNotifier(null);
+  final ValueNotifier<Uint8List?> guestFrame = ValueNotifier(null);
 
   ShareSession? session;
   ShareKind? kind;
@@ -248,282 +234,114 @@ class ShareService {
   bool _roleIsHost = false;
   String lastError = '';
 
-  /// v2.0.7 — the LiveKit room. One room per share, named
-  /// `share_<roomId>` by the server. Null when not in a share.
-  lk.Room? _room;
-  lk.CancelListenFunc? _roomEventsSub;
-
-  /// The host's username in THIS room (from the token answer).
-  /// Viewer side: the participant whose tracks go to the main
-  /// remote renderer. Host side: my own username.
+  /// The host's username in THIS share (from /share/join or the
+  /// relay `ready` frame). Host side: my own username.
   String _hostUsername = '';
 
-  /// The local video track I published (screen or camera, host;
-  /// camera, viewer two-way). Kept for the capture watchdog +
-  /// [switchCamera]. Null when not publishing video.
-  lk.LocalVideoTrack? _localVideoTrack;
-
-  /// The viewer's camera track (two-way) on the host side, and
-  /// the host's video track on the viewer side — kept so
-  /// TrackUnsubscribed can clear exactly the renderer it filled.
-  lk.VideoTrack? _remoteVideoTrack;
-  lk.VideoTrack? _viewerVideoTrack;
-
-  /// v2.0.7 — LiveKit handles reconnects itself (ICE restart +
-  /// re-join inside the SDK). [reconnecting] only drives the
-  /// "Reconnecting…" UI, from RoomReconnecting/Reconnected
-  /// events — there is no hand-rolled ICE restart any more.
+  /// True while the relay socket dropped and a reconnect is in
+  /// flight — drives the "Reconnecting…" UI.
   final ValueNotifier<bool> reconnecting = ValueNotifier(false);
 
   StreamSubscription<Map<String, dynamic>>? _signalSub;
   Timer? _elapsedTimer;
-  bool _renderersReady = false;
 
-  /// v1.7.9: true when this share carries mic audio — BOTH
-  /// kinds now (screen + camera), off by default.
+  /// Both kinds carry mic audio (screen + camera), off by
+  /// default. Kept for compatibility with older UI checks.
   bool get hasAudio => kind == ShareKind.camera || kind == ShareKind.screen;
 
-  /// v1.7.6 — the mic level meter. A second, passive AudioRecord
-  /// (the `record` package's `startStream`: PCM only, NO file, NO
-  /// encoder running) whose amplitude is the meter. LiveKit owns
-  /// the real capture; this one only listens. It is best-effort:
-  /// if it cannot start (mic busy, another recorder holding it)
-  /// the share still works and the meter just sits at zero.
-  /// Started when the host mic actually turns on, stopped when
-  /// it turns off; [_cleanup] still stops it as the safety net.
-  AudioRecorder? _levelRecorder;
-  StreamSubscription<Amplitude>? _levelSub;
-
-  /// v1.7.6 — [stopShare] dedupe: Stop can be tapped twice, and
-  /// a LiveKit disconnect + a share-bye can both fire at once.
-  /// Without this the session was revoked twice and [_cleanup]
-  /// ran concurrently with itself. A second call now just awaits
-  /// the first one.
+  /// [stopShare] dedupe: Stop can be tapped twice, and a relay
+  /// `ended` + a share-bye can both fire at once. A second call
+  /// just awaits the first one.
   Future<void>? _stopInFlight;
 
-  /// v1.4.14 — viewer-side watchdog: joining "succeeds" (server
-  /// session + LiveKit connect) but no media track ever arrives
-  /// = a black LIVE box. After 25 s, say so plainly instead of
-  /// leaving it.
+  /// Viewer-side watchdog: joining "succeeds" (server session +
+  /// relay ready) but no host video frame ever arrives = a
+  /// black LIVE box. After 25 s, say so plainly instead.
   Timer? _remoteTrackTimer;
   bool _remoteTrackSeen = false;
 
-  /// v1.4.14 — host capture watchdog: the local screen/camera
-  /// track going muted means the OS killed the capture (the
-  /// user stopped it from the system UI, or the activity died).
-  /// Polled every 2 s while live; 2 consecutive muted polls
-  /// (~4 s) act — camera re-captures silently, screen ends the
-  /// share cleanly (viewers see "Share ended" instead of a
+  /// Host capture watchdog: no local video frame for ~6 s while
+  /// live means the OS killed the capture (the user stopped it
+  /// from the system UI, or the activity died). Camera
+  /// re-captures silently (twice, then gives up); screen ends
+  /// the share cleanly (viewers see "Share ended" instead of a
   /// frozen frame). Never fires while stopping, and never while
-  /// the host turned the camera OFF on purpose (track disabled
-  /// by the toggle, not by the OS).
+  /// the host turned the camera OFF on purpose.
   Timer? _captureWatchdog;
-  int _mutedPolls = 0;
+  DateTime? _lastLocalFrameAt;
+  int _recaptureAttempts = 0;
   bool _recapturing = false;
 
-  /// v1.4.14 — a live HOST share, persisted so a relaunch can
-  /// tell the user their share died with the app (the capture
-  /// itself cannot be re-created without the user — screen share
-  /// needs the system prompt again). Cleared on every real stop.
+  /// A live HOST share, persisted so a relaunch can tell the
+  /// user their share died with the app (the capture itself
+  /// cannot be re-created without the user — screen share needs
+  /// the system prompt again). Cleared on every real stop.
   static const _persistedShareKey = 'active_share_v1';
 
-  /// True once both video renderers are initialised. ShareScreen
-  /// only builds an RTCVideoView when this is true — showing one
-  /// earlier (uninitialised renderer) crashed/closed the app.
-  bool get renderersReady => _renderersReady;
+  /// Frame notifiers need no initialisation, so this is always
+  /// true. Kept so older UI gating keeps compiling/working.
+  bool get renderersReady => true;
 
-  /// v1.7.6: true once a remote track arrived (video or audio).
-  /// ShareScreen's "Connecting…" state reads this instead of
-  /// guessing from `remoteRenderer.srcObject`.
+  /// True once a remote video frame was decrypted (viewer
+  /// side). ShareScreen's "Connecting…" state reads this.
   bool get remoteTrackSeen => _remoteTrackSeen;
 
   String get _myUsername => AuthService.instance.username ?? '';
   String? get _token => AuthService.instance.token;
 
-  /// Native share foreground service (MainActivity, channel
-  /// "burak/share"). Started BEFORE the capture for BOTH kinds —
-  /// screen share needs the mediaProjection service on Android
-  /// 14+ (and on 12/13 the capture dies when the app leaves the
-  /// foreground), and camera share needs the camera service or
-  /// Android stops the camera when the app is backgrounded.
-  ///
-  /// v1.4.14: the old code only started it for screen share, and
-  /// the service was START_NOT_STICKY with no onTaskRemoved —
-  /// swiping the app from Recents killed the process AND the
-  /// service, so the share froze on the viewer's side at once.
-  /// The service is now START_STICKY with an explicit no-op
-  /// onTaskRemoved and a Stop action in its notification, so
-  /// Home / Recents swipe keeps the capture + LiveKit sending
-  /// alive (the Dart isolate itself survives the swipe because
-  /// MainActivity now uses a cached FlutterEngine — see
-  /// MainActivity.kt). A true Force Stop still kills the process;
-  /// then the server's 10 s dead-host grace ends the viewers
-  /// cleanly instead of freezing them.
-  ///
-  /// Both calls are best-effort and never throw: an old build
-  /// without the channel must not block the capture, which
-  /// reports its own error. Camera share never started the
-  /// service before v1.4.14 — that was the camera-survival bug.
+  /// Legacy native share channel (MainActivity, "burak/share").
+  /// v2.8.0 uses it only for the CAMERA permission request and
+  /// for stopping the legacy foreground service in cleanup —
+  /// the relay capture runs in RelayCaptureService, its own
+  /// foreground service (see [_relayChannel]). All calls are
+  /// best-effort and never throw.
   static const _shareChannel = MethodChannel('burak/share');
 
-  /// Native audio/low-RAM channel (v2.6.4, "burak/audio" — the
-  /// same channel CallService uses for headset detection).
-  /// ShareService only INVOKES it (never sets a handler), so it
-  /// cannot steal CallService's headsetChanged handler.
-  static const _audioChannel = MethodChannel('burak/audio');
+  /// Native relay capture (v2.8.0): JPEG video + PCM mic in,
+  /// PCM playback out. See the Kotlin side for the contract:
+  /// startScreen/startCamera/stopScreen/stopCamera/switchCamera/
+  /// setMicEnabled/playAudio/stopAudio/stopAll.
+  static const _relayChannel = MethodChannel('tabut/relay');
+  static const _relayFrames = EventChannel('tabut/relay_frames');
 
-  /// True on low-RAM / Android Go phones (v2.6.4), from
-  /// ActivityManager.isLowRamDevice via [_audioChannel].
-  /// Detected fresh at every share start/join (cached in this
-  /// field for the share's lifetime) — a Go phone caps capture
-  /// instead of crashing (see [_connectWithToken] and
-  /// [toggleMicMute]). Normal phones are untouched.
-  ///
-  /// v2.6.6 — FAIL-SAFE IS CAPPED: the old catch set
-  /// `_lowRam = false`, so a phone that could not even answer
-  /// the channel (the exact phone this crash is about) got
-  /// FULL 720p / 1.2–1.5 Mbps capture. An unanswered channel
-  /// now means capped mode — full quality is the risky choice,
-  /// never the default.
-  bool _lowRam = false;
-
-  Future<void> _detectLowRam() async {
-    try {
-      final low = await _audioChannel.invokeMethod<bool>('isLowRamDevice');
-      _lowRam = low == true;
-    } catch (_) {
-      _lowRam = true;
-    }
-    if (_lowRam) {
-      print('Tabut share: low-RAM device — capped capture');
-    }
-  }
-
-  /// Android SDK level (v2.6.6, "burak/share" getSdkInt).
-  /// Decides whether the CAMERA foreground service must start
-  /// BEFORE the capture (Android 14+) or can start right after
-  /// the track is published (below 14 — see [_publishLocal]).
-  /// Screen shares always start the service first, on every
-  /// SDK (v2.6.7 regression fix). Unknown (channel missing)
-  /// fails safe to 34, i.e. the strict pre-capture service,
-  /// never the deferred one.
-  int _sdkInt = 34;
-
-  Future<void> _detectSdkInt() async {
-    try {
-      final sdk = await _shareChannel.invokeMethod<int>('getSdkInt');
-      if (sdk != null && sdk > 0) _sdkInt = sdk;
-    } catch (_) {
-      _sdkInt = 34;
-    }
-  }
-
-  /// Camera shares only (v2.6.7): Android 14+ needs the
-  /// foreground service BEFORE the capture (getDisplayMedia
-  /// refuses without it). Below 14 the camera capture works
-  /// from the foreground app, so the service can start
-  /// right after the track is published (v2.6.6 — on the Go
-  /// phone the pre-capture service start was pure load
-  /// inside the window where the app died; camera share
-  /// proves it works deferred on both test phones).
-  /// SCREEN shares do NOT use this gate any more: 2.6.6
-  /// gated the screen pre-capture start the same way and
-  /// it broke screen share on the realme 7 Pro (SDK 31) —
-  /// getDisplayMedia failed twice with a MediaProjection-
-  /// flavoured error. The screen branch always starts the
-  /// service before the capture now (see _publishLocal).
-  bool get _needsServiceFirst => _sdkInt >= 34;
-
-  /// The screen-capture grant from [startShare]'s up-front
-  /// permission step (v2.6.6). The flutter_webrtc plugin
-  /// caches the grant natively (mediaProjectionData), so the
-  /// later getDisplayMedia reuses it without a second prompt —
-  /// [_publishLocal] skips asking again when this is true.
-  /// Reset on every start and in [_cleanup]: a stale grant
-  /// must never skip the prompt on a later share.
-  bool _captureGranted = false;
-
-  /// CAMERA permission before a camera share (v2.6.6, native
+  /// CAMERA permission before a camera share (native
   /// "burak/share" requestCameraPermission). The dialog lands
-  /// BEFORE any room, renderer or service work — the Go-phone
-  /// crash happened during that heavy start, before any OS
-  /// dialog ever appeared. Already granted answers at once.
-  /// A channel error proceeds (true): the old flow's
-  /// getUserMedia prompt is the fallback, so a missing channel
-  /// must never block camera share outright. The 60 s timeout
-  /// is only a stuck-dialog guard — a user-paced dialog is
-  /// normally answered in seconds, and on timeout the old flow
-  /// takes over.
+  /// BEFORE any session or socket work. Already granted answers
+  /// at once. A channel error proceeds (true): the native
+  /// capture reports its own denial, so a missing channel must
+  /// never block camera share outright.
   Future<bool> _requestCameraPermission() async {
     try {
       final ok = await _shareChannel
           .invokeMethod<bool>('requestCameraPermission')
-          .timeout(
-            const Duration(seconds: 60),
-            onTimeout: () => true,
-          );
+          .timeout(const Duration(seconds: 60), onTimeout: () => true);
       return ok == true;
     } catch (_) {
       return true;
     }
   }
 
-  /// Start the foreground service for [kind] ("screen"/"camera").
-  /// v1.7.9: BOTH kinds also capture the mic, so the native
-  /// service starts with the microphone type combined in
-  /// (screen = mediaProjection|microphone, camera =
-  /// camera|microphone — see MediaProjectionService.kt). Android
-  /// 14 needs the matching type, and the manifest must declare
-  /// it; without it the mic stops the moment the app
-  /// backgrounds.
-  /// Returns true when the native side accepted the start
-  /// (v2.6.4 — the old code ignored the answer, so a failed
-  /// start sailed on into the capture and died there).
-  Future<bool> _startShareService() async {
+  /// RECORD_AUDIO permission before the native mic capture
+  /// starts (v2.8.0 — the relay's AudioRecord needs the grant
+  /// first, or setMicEnabled fails). Uses the `record`
+  /// package's hasPermission, the same pattern VoiceService
+  /// uses for voice messages: it answers at once when already
+  /// granted and shows the system dialog otherwise. The mic is
+  /// off by default, so this prompt lands on the first Mic-on
+  /// toggle, never at share start. A failure here is a denial
+  /// (false) — the toggle reports it and the share continues
+  /// without audio.
+  Future<bool> _requestMicPermission() async {
+    final recorder = AudioRecorder();
     try {
-      final ok = await _shareChannel.invokeMethod<bool>(
-        'startShareService',
-        {'kind': kind?.name ?? 'screen'},
-      );
-      return ok == true;
+      return await recorder.hasPermission();
     } catch (_) {
       return false;
+    } finally {
+      try {
+        await recorder.dispose();
+      } catch (_) {}
     }
-  }
-
-  /// Has the share service actually reached the foreground
-  /// (v2.6.4)? Null = the native method does not exist on this
-  /// build — treat as unknown, not as failure, so an old build
-  /// keeps the previous behaviour.
-  Future<bool?> _isShareServiceForeground() async {
-    try {
-      return await _shareChannel.invokeMethod<bool>(
-        'isShareServiceForeground',
-      );
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// Wait (up to ~3 s) for the foreground service to actually
-  /// be foreground (v2.6.4). startForegroundService() only
-  /// QUEUES the start — on Android 14+ getDisplayMedia throws
-  /// "Media projections require a foreground service of type
-  /// MEDIA_PROJECTION" when the service is not foreground yet,
-  /// which is the exact error in the user's screenshot. The
-  /// old code called the capture at once, so whether it worked
-  /// depended on how fast the service happened to start.
-  /// Returns false when the service is known-not-foreground
-  /// after the wait; true when it is foreground (or when the
-  /// native check does not exist on this build).
-  Future<bool> _waitForShareServiceForeground() async {
-    for (var i = 0; i < 12; i++) {
-      final foreground = await _isShareServiceForeground();
-      if (foreground == null) return true;
-      if (foreground) return true;
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-    }
-    return false;
   }
 
   Future<void> _stopShareService() async {
@@ -532,15 +350,629 @@ class ShareService {
     } catch (_) {}
   }
 
-  // Back-compat names for the old screen-only calls (v1.1.7).
-  Future<void> _startProjectionService() async {
-    await _startShareService();
-  }
-
-  Future<void> _stopProjectionService() => _stopShareService();
-
   void ensureListening() {
     _signalSub ??= ChatService.instance.signals.listen(_onSignal);
+  }
+
+  // -- relay crypto ---------------------------------------------------
+
+  // Same primitives as E2eeService (package:cryptography):
+  // HKDF-SHA256 with a 32-byte output, AES-256-GCM with a
+  // 12-byte random nonce and a 16-byte tag.
+  static final _aesGcm = AesGcm.with256bits();
+  static final _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+
+  /// The per-share media key. Derived from the share password
+  /// only — never sent anywhere. In HKDF terms the room id is
+  /// the salt (the cryptography package calls it `nonce`).
+  SecretKey? _mediaKey;
+
+  /// Separate sequence counters for video and audio (per
+  /// sender). The seq rides in the frame header and in the
+  /// AES-GCM AAD, so a frame cannot be replayed as another
+  /// kind or position.
+  int _videoSeq = 0;
+  int _audioSeq = 0;
+
+  Future<void> _deriveMediaKey(String roomId, String password) async {
+    _mediaKey = await _hkdf.deriveKey(
+      secretKey: SecretKey(utf8.encode(password)),
+      nonce: utf8.encode(roomId),
+      info: utf8.encode('tabut-relay-v1'),
+    );
+    _videoSeq = 0;
+    _audioSeq = 0;
+  }
+
+  List<int> _aad(String roomId, int kindByte, int seq) =>
+      utf8.encode('$roomId|$kindByte|$seq');
+
+  /// Encrypt one media payload into a relay binary frame:
+  /// [kind u8][seq u32 BE][nonce 12][ciphertext+tag].
+  /// kind 1 = video JPEG, 2 = audio PCM16LE.
+  Future<Uint8List?> _encryptFrame(int kindByte, List<int> payload) async {
+    final key = _mediaKey;
+    final roomId = session?.roomId;
+    if (key == null || roomId == null) return null;
+    final seq = kindByte == 1 ? _videoSeq++ : _audioSeq++;
+    final box = await _aesGcm.encrypt(
+      payload,
+      secretKey: key,
+      aad: _aad(roomId, kindByte, seq),
+    );
+    final seqBytes = ByteData(4)..setUint32(0, seq, Endian.big);
+    final out = BytesBuilder(copy: false)
+      ..addByte(kindByte)
+      ..add(seqBytes.buffer.asUint8List())
+      ..add(box.nonce)
+      ..add(box.cipherText)
+      ..add(box.mac.bytes);
+    return out.toBytes();
+  }
+
+  /// Decrypt one relay frame body (without the server's role
+  /// byte). Returns (kindByte, plaintext), or null when the
+  /// frame is malformed or fails authentication — a bad frame
+  /// is dropped silently, never fatal.
+  Future<(int, Uint8List)?> _decryptFrame(Uint8List frame) async {
+    final key = _mediaKey;
+    final roomId = session?.roomId;
+    if (key == null || roomId == null) return null;
+    // kind(1) + seq(4) + nonce(12) + tag(16) minimum.
+    if (frame.length < 1 + 4 + 12 + 16) return null;
+    final kindByte = frame[0];
+    if (kindByte != 1 && kindByte != 2) return null;
+    final seq = ByteData.sublistView(frame, 1, 5).getUint32(0, Endian.big);
+    final nonce = frame.sublist(5, 17);
+    final cipherText = frame.sublist(17, frame.length - 16);
+    final mac = frame.sublist(frame.length - 16);
+    try {
+      final clear = await _aesGcm.decrypt(
+        SecretBox(cipherText, nonce: nonce, mac: Mac(mac)),
+        secretKey: key,
+        aad: _aad(roomId, kindByte, seq),
+      );
+      return (kindByte, Uint8List.fromList(clear));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // -- relay socket ---------------------------------------------------
+
+  WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _wsSub;
+  StreamSubscription<dynamic>? _frameSub;
+  Completer<void>? _readyCompleter;
+  bool _wsReady = false;
+  bool _stopping = false;
+  bool _reconnectInFlight = false;
+  String? _relayServerError;
+  String _relayRoomId = '';
+  String _relayPassword = '';
+  bool _videoSendBusy = false;
+  bool _viewerServiceStarted = false;
+  String _facing = 'front';
+
+  String get _relayUrl {
+    final token = _token ?? '';
+    return '${ApiConfig.wsBaseUrl}/relay/share'
+        '?token=${Uri.encodeComponent(token)}';
+  }
+
+  /// Open the relay socket and prove the share password. On
+  /// success the server has answered `ready` and [_wsReady] is
+  /// true. Throws [ShareException] with the server's message on
+  /// an `error` frame, or a plain connect message otherwise.
+  Future<void> _connectRelay({
+    required bool host,
+    Duration readyTimeout = const Duration(seconds: 75),
+  }) async {
+    final token = _token;
+    if (token == null || token.isEmpty) {
+      throw ShareException('Log in first.');
+    }
+    _relayServerError = null;
+    _wsReady = false;
+    final ready = Completer<void>();
+    _readyCompleter = ready;
+    final channel = WebSocketChannel.connect(Uri.parse(_relayUrl));
+    _channel = channel;
+    _wsSub = channel.stream.listen(
+      _onWsData,
+      onError: _onWsError,
+      onDone: _onWsDone,
+    );
+    try {
+      await channel.ready.timeout(
+        readyTimeout,
+        onTimeout: () => throw ShareException(
+          'Could not connect to the share. Try again.',
+        ),
+      );
+      channel.sink.add(
+        jsonEncode({
+          'type': host ? 'host' : 'join',
+          'room_id': _relayRoomId,
+          'password': _relayPassword,
+        }),
+      );
+      await ready.future.timeout(
+        readyTimeout,
+        onTimeout: () => throw ShareException(
+          'Could not connect to the share. Try again.',
+        ),
+      );
+    } catch (e) {
+      _wsReady = false;
+      if (e is ShareException) rethrow;
+      throw ShareException('Could not connect to the share. Try again.');
+    }
+    _wsReady = true;
+    print('Tabut share: relay ready host=$host room=$_relayRoomId');
+  }
+
+  void _sendJson(Map<String, dynamic> msg) {
+    if (!_wsReady) return;
+    try {
+      _channel?.sink.add(jsonEncode(msg));
+    } catch (_) {}
+  }
+
+  /// Tell the relay (and through it, the other side) what I am
+  /// publishing right now. Sent after `ready` and on every
+  /// toggle.
+  void _sendMediaState() {
+    if (_roleIsHost) {
+      _sendJson({
+        'type': 'media-state',
+        'video': kind == ShareKind.screen || cameraEnabled.value,
+        'mic': !micMuted.value,
+      });
+    } else {
+      _sendJson({
+        'type': 'media-state',
+        'video': joinCameraEnabled.value,
+        'mic': joinMicEnabled.value,
+      });
+    }
+  }
+
+  void _onWsData(dynamic data) {
+    if (data is String) {
+      _onWsText(data);
+      return;
+    }
+    if (data is List<int>) {
+      unawaited(
+        _onWsBinary(data is Uint8List ? data : Uint8List.fromList(data)),
+      );
+    }
+  }
+
+  void _onWsText(String text) {
+    Map<String, dynamic> msg;
+    try {
+      msg = Map<String, dynamic>.from(jsonDecode(text) as Map);
+    } catch (_) {
+      return;
+    }
+    switch (msg['type'] as String? ?? '') {
+      case 'ready':
+        final readyKind = msg['kind'] as String?;
+        if (readyKind != null) kind = shareKindFromName(readyKind);
+        final host = msg['host_username'] as String? ?? '';
+        if (host.isNotEmpty) {
+          _hostUsername = host;
+          if (!_roleIsHost) {
+            peerUsername = host;
+            peerDisplayName = host;
+          }
+        }
+        final ready = _readyCompleter;
+        if (ready != null && !ready.isCompleted) ready.complete();
+      case 'error':
+        final message =
+            msg['message'] as String? ?? 'Share server error. Try again.';
+        _relayServerError = message;
+        final pending = _readyCompleter;
+        if (pending != null && !pending.isCompleted) {
+          pending.completeError(ShareException(message));
+        } else if (state.value == ShareState.live) {
+          // A fatal relay error mid-share (e.g. room revoked).
+          lastError = message;
+          unawaited(_endFromRelayError(message));
+        }
+      case 'viewers':
+        // Host side: the count dropping to zero means nobody is
+        // watching any more (peer-left normally says who).
+        final count = (msg['count'] as num?)?.toInt() ?? 0;
+        if (_roleIsHost && count == 0) _clearViewerPresence();
+      case 'peer-joined':
+        if (_roleIsHost) {
+          final username = msg['username'] as String? ?? '';
+          if (username.isNotEmpty) {
+            peerUsername = username;
+            viewerUsername.value = username;
+          }
+        }
+      case 'peer-left':
+        if (_roleIsHost) _clearViewerPresence();
+      case 'peer-media':
+        // Host side: the viewer's camera/mic pills follow it.
+        // Viewer side needs nothing — the host muting their mic
+        // just means silence, and a camera-off host keeps its
+        // last frame on screen rather than a placeholder.
+        if (_roleIsHost) {
+          viewerVideoOn.value = msg['video'] == true;
+          viewerMicOn.value = msg['mic'] == true;
+          if (!viewerVideoOn.value) viewerFrame.value = null;
+        }
+      case 'ended':
+        if (_stopping) return;
+        unawaited(_endFromRelayEnded());
+    }
+  }
+
+  void _clearViewerPresence() {
+    viewerUsername.value = '';
+    viewerFrame.value = null;
+    viewerVideoOn.value = false;
+    viewerMicOn.value = false;
+  }
+
+  /// A binary frame from the relay: [role u8][frame…] where
+  /// role 0 = host, 1 = viewer. The viewer only accepts host
+  /// frames; the host only accepts viewer frames.
+  Future<void> _onWsBinary(Uint8List data) async {
+    if (data.isEmpty) return;
+    if (state.value != ShareState.live && state.value != ShareState.starting) {
+      return;
+    }
+    final role = data[0];
+    if (_roleIsHost && role != 1) return;
+    if (!_roleIsHost && role != 0) return;
+    final decrypted = await _decryptFrame(Uint8List.sublistView(data, 1));
+    if (decrypted == null) return;
+    final (kindByte, payload) = decrypted;
+    if (kindByte == 1) {
+      if (_roleIsHost) {
+        viewerFrame.value = payload;
+        viewerVideoOn.value = true;
+      } else {
+        remoteFrame.value = payload;
+        if (!_remoteTrackSeen) {
+          _remoteTrackSeen = true;
+          _remoteTrackTimer?.cancel();
+        }
+      }
+    } else {
+      // Audio: the host always hears the viewer; the viewer
+      // hears the host unless they muted (micMuted).
+      if (_roleIsHost || !micMuted.value) {
+        unawaited(_playAudio(payload));
+      }
+    }
+  }
+
+  void _onWsError(Object error) {
+    print('Tabut share: relay socket error: $error');
+    _onWsDropped();
+  }
+
+  void _onWsDone() {
+    print('Tabut share: relay socket closed');
+    _onWsDropped();
+  }
+
+  void _onWsDropped() {
+    _wsReady = false;
+    if (_stopping) return;
+    final ready = _readyCompleter;
+    if (ready != null && !ready.isCompleted) {
+      ready.completeError(
+        ShareException('Could not connect to the share. Try again.'),
+      );
+      return;
+    }
+    if (state.value == ShareState.live) {
+      unawaited(_reconnectRelay());
+    }
+  }
+
+  /// The relay socket dropped mid-share: reconnect up to 3
+  /// times, 3 s apart, re-proving the password each time.
+  /// Capture keeps running natively; frames produced while
+  /// disconnected are dropped (the next frame is fresher
+  /// anyway). A server `error` (room gone / revoked) ends the
+  /// share with that message instead of retrying forever.
+  Future<void> _reconnectRelay() async {
+    if (_reconnectInFlight || _stopping) return;
+    _reconnectInFlight = true;
+    reconnecting.value = true;
+    try {
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        if (_stopping || state.value != ShareState.live) return;
+        await Future<void>.delayed(const Duration(seconds: 3));
+        if (_stopping || state.value != ShareState.live) return;
+        print('Tabut share: relay reconnect attempt $attempt/3');
+        await _closeSocketOnly();
+        try {
+          await _connectRelay(
+            host: _roleIsHost,
+            readyTimeout: const Duration(seconds: 20),
+          );
+          reconnecting.value = false;
+          _sendMediaState();
+          print('Tabut share: relay reconnected');
+          return;
+        } on ShareException catch (e) {
+          if (_relayServerError != null) {
+            await _endFromRelayError(_relayServerError!);
+            return;
+          }
+          print('Tabut share: reconnect attempt $attempt failed: $e');
+        }
+      }
+      await _endFromRelayError(
+        'Connection lost. Check your connection and try again.',
+      );
+    } finally {
+      _reconnectInFlight = false;
+      reconnecting.value = false;
+    }
+  }
+
+  Future<void> _closeSocketOnly() async {
+    _wsReady = false;
+    final sub = _wsSub;
+    _wsSub = null;
+    try {
+      await sub?.cancel();
+    } catch (_) {}
+    try {
+      await _channel?.sink.close();
+    } catch (_) {}
+    _channel = null;
+  }
+
+  /// The relay ended the room under us (host stopped, session
+  /// revoked). Viewer: end quietly. Host: the share is dead —
+  /// end with an error and revoke the link.
+  Future<void> _endFromRelayEnded() async {
+    if (_roleIsHost) {
+      await _endFromRelayError(
+        'Connection lost. Check your connection and try again.',
+      );
+      return;
+    }
+    await _cleanup();
+    state.value = ShareState.ended;
+    session = null;
+    incomingInvite.value = null;
+  }
+
+  Future<void> _endFromRelayError(String message) async {
+    print('Tabut share: ending from relay (host=$_roleIsHost): $message');
+    lastError = message;
+    if (_roleIsHost) {
+      unawaited(_revokeSession());
+      await _cleanup();
+      state.value = ShareState.error;
+      session = null;
+      unawaited(_clearPersistedShare());
+      return;
+    }
+    await _cleanup();
+    state.value = ShareState.ended;
+    session = null;
+    incomingInvite.value = null;
+  }
+
+  // -- native capture -------------------------------------------------
+
+  void _subscribeFrames() {
+    _frameSub ??= _relayFrames.receiveBroadcastStream().listen(
+      _onRelayEvent,
+      onError: (_) {},
+    );
+  }
+
+  void _onRelayEvent(dynamic event) {
+    if (event is! Map) return;
+    if (state.value != ShareState.live && state.value != ShareState.starting) {
+      return;
+    }
+    switch (event['kind'] as String? ?? '') {
+      case 'video':
+        final data = event['data'];
+        if (data is! List<int> || data.isEmpty) return;
+        unawaited(
+          _onLocalVideoFrame(
+            data is Uint8List ? data : Uint8List.fromList(data),
+          ),
+        );
+      case 'audio':
+        final audioData = event['data'];
+        if (audioData is! List<int> || audioData.isEmpty) return;
+        unawaited(
+          _onLocalAudioFrame(
+            audioData is Uint8List
+                ? audioData
+                : Uint8List.fromList(audioData),
+          ),
+        );
+      case 'micLevel':
+        final level = (event['level'] as num?)?.toDouble() ?? 0;
+        micLevel.value = level.clamp(0.0, 1.0).toDouble();
+      case 'error':
+        final message = event['message'] as String? ?? 'Capture failed.';
+        unawaited(_onCaptureError(message));
+    }
+  }
+
+  bool get _publishingVideo {
+    if (_roleIsHost) {
+      return kind == ShareKind.screen || cameraEnabled.value;
+    }
+    return joinCameraEnabled.value;
+  }
+
+  bool get _publishingAudio {
+    if (_roleIsHost) return !micMuted.value;
+    return joinMicEnabled.value;
+  }
+
+  Future<void> _onLocalVideoFrame(Uint8List jpeg) async {
+    if (!_publishingVideo) return;
+    _lastLocalFrameAt = DateTime.now();
+    _recaptureAttempts = 0;
+    if (_roleIsHost) {
+      localFrame.value = jpeg;
+    } else {
+      guestFrame.value = jpeg;
+      localFrame.value = jpeg;
+    }
+    if (!_wsReady || _videoSendBusy) return;
+    _videoSendBusy = true;
+    try {
+      final frame = await _encryptFrame(1, jpeg);
+      if (frame != null && _wsReady) {
+        try {
+          _channel?.sink.add(frame);
+        } catch (_) {}
+      }
+    } finally {
+      _videoSendBusy = false;
+    }
+  }
+
+  Future<void> _onLocalAudioFrame(Uint8List pcm) async {
+    if (!_publishingAudio || !_wsReady) return;
+    final frame = await _encryptFrame(2, pcm);
+    if (frame != null && _wsReady) {
+      try {
+        _channel?.sink.add(frame);
+      } catch (_) {}
+    }
+  }
+
+  /// The native capture reported a failure (permission denied,
+  /// projection stopped by the system, camera disconnected…).
+  /// Host screen: the capture cannot come back without the
+  /// system prompt, so end cleanly. Host camera: one silent
+  /// re-capture, then end. Viewer publishing: turn the publish
+  /// toggles off and keep watching.
+  Future<void> _onCaptureError(String message) async {
+    print('Tabut share: capture error: $message');
+    if (state.value == ShareState.starting) {
+      // startShare/joinShare surface their own failure from the
+      // start call's result; just remember the message.
+      lastError = message;
+      return;
+    }
+    if (state.value != ShareState.live) return;
+    lastError = message;
+    // A mic failure (setMicEnabled answers optimistically;
+    // the AudioRecord failure arrives here) must not kill the
+    // video share: turn the mic side off and keep sharing.
+    final lower = message.toLowerCase();
+    if (lower.contains('mic') ||
+        lower.contains('audio') ||
+        lower.contains('record')) {
+      micLevel.value = 0;
+      if (_roleIsHost) {
+        micMuted.value = true;
+      } else {
+        joinMicEnabled.value = false;
+      }
+      _sendMediaState();
+      return;
+    }
+    if (!_roleIsHost) {
+      joinCameraEnabled.value = false;
+      joinMicEnabled.value = false;
+      guestFrame.value = null;
+      localFrame.value = null;
+      micLevel.value = 0;
+      _sendMediaState();
+      return;
+    }
+    if (kind == ShareKind.camera && cameraEnabled.value) {
+      await _recaptureCamera();
+      return;
+    }
+    unawaited(stopShare());
+  }
+
+  Future<bool> _relayStartScreen() async {
+    try {
+      final ok = await _relayChannel.invokeMethod<dynamic>('startScreen', {
+        'quality': '720',
+      });
+      return ok != false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _relayStartCamera() async {
+    try {
+      final ok = await _relayChannel.invokeMethod<dynamic>('startCamera', {
+        'facing': _facing,
+        'quality': '480',
+      });
+      return ok != false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _relayStopCamera() async {
+    try {
+      await _relayChannel.invokeMethod<dynamic>('stopCamera');
+    } catch (_) {}
+  }
+
+  Future<bool> _relaySetMic(bool enabled) async {
+    try {
+      final ok = await _relayChannel.invokeMethod<dynamic>('setMicEnabled', {
+        'enabled': enabled,
+      });
+      return ok != false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _playAudio(Uint8List pcm) async {
+    try {
+      await _relayChannel.invokeMethod<dynamic>('playAudio', {'data': pcm});
+    } catch (_) {}
+  }
+
+  Future<void> _stopAudio() async {
+    try {
+      await _relayChannel.invokeMethod<dynamic>('stopAudio');
+    } catch (_) {}
+  }
+
+  Future<void> _relayStopAll() async {
+    try {
+      await _relayChannel
+          .invokeMethod<dynamic>('stopAll')
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {}
+  }
+
+  /// The viewer's publish capture (camera/mic) runs inside
+  /// RelayCaptureService, which is its own foreground service
+  /// — so there is no separate service to start here any more
+  /// (v2.8.0). Kept as the single gate the toggles call before
+  /// capturing, in case a future build needs one again.
+  Future<bool> _ensureViewerService() async {
+    _viewerServiceStarted = true;
+    return true;
   }
 
   // -- host -----------------------------------------------------------
@@ -552,23 +984,18 @@ class ShareService {
   /// (inbox 3-dot menu): LINK MODE — the server creates an open
   /// session (viewer "*") and ANYONE with the link can join, no
   /// chat needed. The link dies on stop — it has no time expiry.
-  /// Returns the session (room + password + link) on success, null
-  /// when the server session, the LiveKit connect or the media
-  /// capture failed.
+  /// Returns the session (room + password + link) on success,
+  /// null when the server session, the relay connect or the
+  /// media capture failed.
   ///
-  /// Capture happens BEFORE going live (v1.1.7): the renderers are
-  /// initialised and the screen/camera is captured + published
-  /// first, and only then is state set to live. Previously state
-  /// went live with no capture at all, and the screen showed an
-  /// uninitialised renderer — which closed the app.
+  /// Order matters: camera permission first (a denial is a
+  /// clean error with nothing created), then the session, then
+  /// the relay `ready`, and only then the native capture
+  /// (screen consent included) — state goes live last, so the
+  /// UI never shows a preview that does not exist.
   ///
-  /// v1.7.9: camera shares capture video + mic audio together
-  /// (both on by default — the host turns either off with the
-  /// Camera / Mic toggles). Screen shares stay video-only.
-  /// v2.0.7: the mic is NOT published at start (mic off by
-  /// default) — [toggleMicMute] publishes it lazily. No
-  /// renegotiation is ever needed for that: LiveKit publishes a
-  /// new track without touching the video.
+  /// The mic is OFF by default in both shares — [toggleMicMute]
+  /// turns it on lazily.
   Future<ShareSession?> startShare({
     String? peerUsername,
     required String peerDisplayName,
@@ -582,52 +1009,28 @@ class ShareService {
     this.peerDisplayName = peerDisplayName;
     this.kind = kind;
     _roleIsHost = true;
+    _stopping = false;
     lastError = '';
-    _captureGranted = false;
-    // v1.7.9: a fresh share starts with camera on + MIC OFF
-    // (user's call — mic is an opt-in toggle in both shares).
+    _facing = 'front';
+    _remoteTrackSeen = false;
+    _recaptureAttempts = 0;
+    _viewerServiceStarted = false;
+    localFrame.value = null;
+    remoteFrame.value = null;
+    viewerFrame.value = null;
+    guestFrame.value = null;
+    // A fresh share starts with camera on + MIC OFF (user's
+    // call — mic is an opt-in toggle in both shares).
     cameraEnabled.value = true;
     micMuted.value = true;
+    joinCameraEnabled.value = false;
+    joinMicEnabled.value = false;
+    viewerVideoOn.value = false;
+    viewerMicOn.value = false;
+    viewerUsername.value = '';
     state.value = ShareState.starting;
     try {
-      // v2.6.4: detect a low-RAM / Go phone BEFORE the room is
-      // built, so the capped capture settings apply (see
-      // [_connectWithToken]). Best-effort — a failure just
-      // means normal settings.
-      await _detectLowRam();
-      await _detectSdkInt();
-      print(
-        'Tabut share: starting kind=$kind lowRam=$_lowRam sdk=$_sdkInt',
-      );
-      // v2.6.6 — PERMISSION FIRST. The Go-phone video proves
-      // the old order died BEFORE any OS dialog: "Starting…"
-      // for ~2 s, no capture/camera prompt ever appeared, then
-      // the app vanished to the launcher. The old order did
-      // the heavy native work first (session + LiveKit room
-      // connect + 4 renderers + foreground service) and only
-      // asked the permission at the end — so a native death
-      // anywhere in that pile looked exactly like this. The
-      // cheapest step now runs first, while the phone is still
-      // idle: a denial is a clean error here, with no session
-      // created and no room joined. (Screen: the plugin caches
-      // the grant natively, so the later getDisplayMedia
-      // reuses it without a second prompt. Camera: the native
-      // request, because getUserMedia — the old prompt point —
-      // is itself one of the heavy steps.)
-      if (kind == ShareKind.screen) {
-        print('Tabut share: requesting capture permission first');
-        bool granted = false;
-        try {
-          granted = await Helper.requestCapturePermission();
-        } catch (_) {}
-        print('Tabut share: capture permission granted=$granted');
-        if (!granted) {
-          throw ShareException(
-            'Screen capture was not allowed. Try Camera Share instead.',
-          );
-        }
-        _captureGranted = true;
-      } else {
+      if (kind == ShareKind.camera) {
         final granted = await _requestCameraPermission();
         print('Tabut share: camera permission granted=$granted');
         if (!granted) {
@@ -639,27 +1042,37 @@ class ShareService {
       }
       final created = await _createSession(peerUsername ?? '', kind);
       session = created;
-      // v2.5.4 — DIAGNOSTICS (print, release-visible): the share
-      // failed on the phone with no log line saying which hop —
-      // the viewer just waited. Each hop now prints once, so one
-      // logcat names the failing step.
+      _relayRoomId = created.roomId;
+      _relayPassword = created.password;
       print('Tabut share: session created room=${created.roomId} kind=$kind');
-      // Join the LiveKit room FIRST (token + E2EE from the share
-      // password), then publish — a viewer joining a second
-      // later already finds the host's tracks waiting.
-      await _connectRoom(roomId: created.roomId, password: created.password);
+      await _deriveMediaKey(created.roomId, created.password);
+      _subscribeFrames();
+      await _connectRelay(host: true);
       _hostUsername = _myUsername;
-      // Capture now — throws ShareException on denial, before any
-      // video view is shown.
-      await _publishLocal();
-      // v1.9.5 — the passive level meter does NOT start here any
-      // more: it is a second, live AudioRecord of its own, so
-      // starting it on every share lit the mic privacy indicator
-      // for the whole share even with the mic OFF (its bars sit
-      // at zero while the mic is off anyway). It now starts in
-      // [toggleMicMute] when the host mic actually turns on, and
-      // stops when it turns off; [_cleanup] still stops it as
-      // the safety net.
+      _sendMediaState();
+      // v2.8.0: no legacy burak/share foreground-service anchor
+      // here — RelayCaptureService is its own foreground
+      // service and starts itself with the right type
+      // (mediaProjection / camera / microphone) inside
+      // startScreen/startCamera, consent included. Starting
+      // the legacy anchor too would stack a second "sharing"
+      // notification on the same capture.
+      print('Tabut share: capture starting kind=${kind.name}');
+      final captureOk = kind == ShareKind.screen
+          ? await _relayStartScreen()
+          : await _relayStartCamera();
+      if (!captureOk) {
+        throw ShareException(
+          lastError.isNotEmpty
+              ? lastError
+              : kind == ShareKind.screen
+              ? 'Screen capture was not allowed. Try Camera Share instead.'
+              : 'Could not open the camera. Check the camera '
+                    'permission and try again.',
+        );
+      }
+      await _relaySetMic(false);
+      _sendMediaState();
       if (peerUsername != null && peerUsername.isNotEmpty) {
         // Tell the peer a share is waiting (no password in the signal).
         ChatService.instance.sendSignal(
@@ -673,14 +1086,15 @@ class ShareService {
         );
       }
       state.value = ShareState.live;
+      _lastLocalFrameAt = DateTime.now();
       _startElapsedTimer();
       _armCaptureWatchdog();
       unawaited(_persistShareSession());
       return created;
     } catch (e) {
       lastError = e is ShareException ? e.message : e.toString();
-      // The server session was already created — revoke it so the
-      // link never goes live without a capture behind it.
+      // The server session was already created — revoke it so
+      // the link never goes live without a capture behind it.
       if (session != null) {
         await _revokeSession();
         session = null;
@@ -691,351 +1105,44 @@ class ShareService {
     }
   }
 
-  /// Join the LiveKit room for a share session: ask the server
-  /// for a token (it checks the share password + who may join),
-  /// then connect with E2EE on — the shared key IS the share
-  /// password, so both sides derive the same key and LiveKit
-  /// itself cannot decrypt the media. Throws ShareException
-  /// when the server refuses (wrong password / link dead /
-  /// LiveKit not configured) or the connect fails.
-  Future<void> _connectRoom({
-    required String roomId,
-    required String password,
-  }) async {
-    final data = await _postJson('/livekit/share-token', {
-      'room_id': roomId,
-      'password': password,
-    });
-    final url = data['url'] as String? ?? '';
-    final token = data['token'] as String? ?? '';
-    final host = data['host_username'] as String? ?? '';
-    if (url.isEmpty || token.isEmpty) {
-      throw ShareException('Share server did not answer. Try again.');
-    }
-    print('Tabut share: token ok room=${data['room']} url=$url');
-    _hostUsername = host;
-    await _connectWithToken(url: url, token: token, password: password);
-  }
-
-  /// Publish the local screen / camera to the LiveKit room (host
-  /// only). Called by [startShare] BEFORE going live, so the
-  /// preview renderer is never shown uninitialised. Safe to call
-  /// twice — the second call reuses the published track.
-  ///
-  /// v1.7.9 — BOTH kinds carry a mic track, OFF by default. With
-  /// LiveKit the mic is published lazily by [toggleMicMute], so
-  /// this only publishes video here.
-  /// * Screen: the system capture prompt first
-  ///   (Helper.requestCapturePermission — required before the
-  ///   SDK starts its MediaProjection foreground service), then
-  ///   setScreenShareEnabled. A denial throws ShareException.
-  /// * Camera: setCameraEnabled (720p @ 24 fps, RoomOptions
-  ///   default). A denial throws ShareException.
-  /// The foreground service starts BEFORE the capture in both
-  /// cases (see [_startShareService]).
-  Future<void> _publishLocal() async {
-    // v2.6.6 — RENDERERS AFTER THE CAPTURE, not before.
-    // _ensureRenderers() used to run first here: 4 EGL /
-    // texture inits back-to-back, before any permission dialog
-    // had even appeared — inside the exact window where the
-    // Go phone died (video: "Starting…" ~2 s, no dialog, app
-    // gone). The host preview only needs localRenderer, and
-    // ShareScreen gates it on renderersReady anyway (state
-    // goes live only after publish), so the renderers now
-    // initialise once the track exists, right before
-    // srcObject is set — after the capture, never before it.
-    final room = _room;
-    final local = room?.localParticipant;
-    if (room == null || local == null) {
-      throw ShareException('Share room is not connected.');
-    }
-    if (_localVideoTrack != null) return;
-    if (kind == ShareKind.screen) {
-      // v2.6.4 — ORDER MATTERS (the screenshot bug): on
-      // Android 14+ the foreground service must actually BE
-      // foreground before the capture starts. The old code
-      // awaited only the MethodChannel invoke, which returns
-      // as soon as startForegroundService() is called — the
-      // service goes foreground asynchronously afterwards.
-      // On Android 14+ getDisplayMedia then threw "Media
-      // projections require a foreground service of type
-      // MEDIA_PROJECTION" and the share died with that raw
-      // exception on screen. Now the start is checked AND
-      // waited on; a service that never reaches the
-      // foreground fails here with a plain message instead
-      // of inside the capture.
-      // v2.6.7 — REGRESSION FIX: 2.6.6 gated this start to
-      // SDK >= 34, assuming below 14 the capture works from
-      // the foreground app with no service behind it. It
-      // does NOT on the user's realme 7 Pro (SDK 31): with
-      // the service skipped, getDisplayMedia failed TWICE
-      // with a MediaProjection-flavoured error (the retry
-      // path's message is the proof — it is only reached
-      // after a FOREGROUND/MediaProjection/getDisplayMedia
-      // first failure). Screen share worked on that phone
-      // in <= 2.6.5 with the service running first, so the
-      // service starts before the capture on ALL SDKs
-      // again. This does NOT reopen the Go crash: the Go
-      // death window was the PRE-DIALOG pile-up (session +
-      // room + renderers + service before any dialog), and
-      // 2.6.6's permission-first order + renderers-after-
-      // capture stay in place — the dialog still comes
-      // first, renderers still initialise after the track
-      // exists. This is one lightweight native step, after
-      // the permission, not the old pile-up.
-      final serviceStarted = await _startShareService();
-      if (!serviceStarted) {
-        throw ShareException(
-          'Screen share could not start — the system did not '
-          'allow it. Please try again.',
-        );
-      }
-      if (!await _waitForShareServiceForeground()) {
-        throw ShareException(
-          'Screen share could not start — the system did not '
-          'allow it. Please try again.',
-        );
-      }
-      // The capture permission was already asked up front in
-      // [startShare] (v2.6.6) — the plugin caches the grant
-      // natively, so this only runs when the share started
-      // another way. Without a grant setScreenShareEnabled
-      // fails with no prompt and no usable error.
-      if (!_captureGranted) {
-        bool granted = false;
-        try {
-          granted = await Helper.requestCapturePermission();
-        } catch (_) {}
-        if (!granted) {
-          throw ShareException(
-            'Screen capture was not allowed. Try Camera Share instead.',
-          );
-        }
-        _captureGranted = true;
-      }
-      print('Tabut share: capture starting kind=screen');
-      lk.LocalTrackPublication? pub;
-      try {
-        pub = await local.setScreenShareEnabled(true);
-      } catch (e) {
-        // v2.6.4 — RETRY ONCE: if the capture still failed
-        // with the foreground-service error (the service was
-        // foreground when checked but dropped, or the check
-        // raced it), restart the service, wait again, and try
-        // once more before giving up. Any other error (user
-        // revoked the capture, no MediaProjection) is not
-        // retryable — it becomes the friendly message below.
-        // v2.6.7 — the service restart runs on ALL SDKs
-        // again (2.6.6 gated it to SDK >= 34; the 7 Pro
-        // regression above is exactly a below-34 capture
-        // failing for want of the service).
-        final msg = e.toString();
-        final isForegroundError =
-            msg.contains('FOREGROUND') ||
-            msg.contains('MediaProjection') ||
-            msg.contains('getDisplayMedia');
-        if (!isForegroundError) {
-          throw ShareException(
-            'Screen capture did not start. Please try again.',
-          );
-        }
-        print('Tabut share: screen capture failed ($msg) — retrying once');
-        await _stopShareService();
-        await _startProjectionService();
-        await _waitForShareServiceForeground();
-        try {
-          pub = await local.setScreenShareEnabled(true);
-        } catch (_) {
-          throw ShareException(
-            'Screen share could not start — the system did not '
-            'allow screen capture on this phone. Please try '
-            'again, and allow the screen-capture prompt.',
-          );
-        }
-      }
-      final track = pub?.track;
-      if (track is! lk.LocalVideoTrack) {
-        throw ShareException('Screen capture did not start. Try again.');
-      }
-      print(
-        'Tabut share: published screen track '
-        'muted=${track.mediaStreamTrack.muted}',
-      );
-      _localVideoTrack = track;
-      await _ensureRenderers();
-      print('Tabut share: renderers initialised');
-      localRenderer.srcObject = track.mediaStream;
-      _watchLocalVideoEnded(track);
-      // v2.6.7 — no deferred service start here any more:
-      // the service already started (and was waited on)
-      // before the capture, on every SDK, so a second
-      // fire-and-forget start after publish is redundant.
-    } else {
-      // v2.6.4: camera shares wait for the foreground service
-      // too (camera|microphone type) — on Go / low-RAM phones
-      // the old fire-and-forget start could leave the capture
-      // with no service behind it, and the app died on the
-      // spot instead of failing cleanly. A service that never
-      // reaches the foreground is a clean error now, not a
-      // crash. The capture itself is wrapped so a camera
-      // failure (denied permission, camera busy, Go-device
-      // OOM) ends the share with a message, never a crash.
-      // v2.6.6: that wait only runs where the service is
-      // required first (SDK 14+). Below 14 the service
-      // starts after the track is published instead — same
-      // deferral as the screen branch above.
-      if (_needsServiceFirst) {
-        final serviceStarted = await _startShareService();
-        if (!serviceStarted) {
-          throw ShareException(
-            'Camera share could not start — the system did not '
-            'allow it. Please try again.',
-          );
-        }
-        if (!await _waitForShareServiceForeground()) {
-          throw ShareException(
-            'Camera share could not start — the system did not '
-            'allow it. Please try again.',
-          );
-        }
-      }
-      print('Tabut share: capture starting kind=camera');
-      lk.LocalTrackPublication? pub;
-      try {
-        pub = await local.setCameraEnabled(true);
-      } catch (e) {
-        print('Tabut share: camera capture failed: $e');
-        throw ShareException(
-          'Could not open the camera. Check the camera '
-          'permission and try again.',
-        );
-      }
-      final track = pub?.track;
-      if (track is! lk.LocalVideoTrack) {
-        throw ShareException(
-          'Could not open the camera. Check the camera permission.',
-        );
-      }
-      print(
-        'Tabut share: published camera track '
-        'muted=${track.mediaStreamTrack.muted}',
-      );
-      _localVideoTrack = track;
-      await _ensureRenderers();
-      print('Tabut share: renderers initialised');
-      localRenderer.srcObject = track.mediaStream;
-      _watchLocalVideoEnded(track);
-      if (!_needsServiceFirst) {
-        // v2.6.6 — deferred service (SDK < 14), same as the
-        // screen branch: fire-and-forget after publish.
-        unawaited(_startShareService());
-      }
-    }
-  }
-
-  /// The OS ended the local capture out from under us (user
-  /// stopped it from the system UI): screen ends the share
-  /// cleanly, camera re-captures (see [_armCaptureWatchdog] —
-  /// this is the immediate trigger, the watchdog is the backup).
-  void _watchLocalVideoEnded(lk.LocalVideoTrack track) {
-    try {
-      track.mediaStreamTrack.onEnded = () {
-        print('Tabut share: local video track ended by OS');
-        if (!_roleIsHost || state.value != ShareState.live) return;
-        if (kind == ShareKind.screen) {
-          unawaited(stopShare());
-        } else {
-          unawaited(_recaptureCamera());
-        }
-      };
-    } catch (_) {}
-  }
-
-  /// v1.7.6 — host mic level meter (see [_levelRecorder]).
-  /// The LiveKit capture already owns the mic; this second,
-  /// passive AudioRecord only feeds the level bars. PCM stream,
-  /// no file, no encoder — the PCM bytes themselves are never
-  /// read, only the amplitude. Any failure here is swallowed:
-  /// the meter falls back to zero and the share is unaffected.
-  ///
-  /// v1.9.5 — runs ONLY while the host mic is on (started from
-  /// [toggleMicMute], stopped there and in [_cleanup]): a live
-  /// AudioRecord of its own, it must never hold the mic open
-  /// during a mic-off share.
-  Future<void> _startMicLevel() async {
-    try {
-      await _stopMicLevel();
-      final recorder = _levelRecorder ??= AudioRecorder();
-      // The returned PCM stream is intentionally never listened
-      // to — the mixin drops the bytes when there is no listener,
-      // so this costs one AudioRecord and nothing else.
-      await recorder.startStream(
-        const RecordConfig(
-          encoder: AudioEncoder.pcm16bits,
-          sampleRate: 16000,
-          numChannels: 1,
-          autoGain: false,
-          echoCancel: false,
-          noiseSuppress: false,
-        ),
-      );
-      micLevel.value = 0;
-      _levelSub = recorder
-          .onAmplitudeChanged(const Duration(milliseconds: 100))
-          .listen(
-            (a) => micLevel.value = VoiceService.normaliseLevel(a.current),
-            onError: (_) => micLevel.value = 0,
-          );
-    } catch (_) {
-      micLevel.value = 0;
-    }
-  }
-
-  Future<void> _stopMicLevel() async {
-    await _levelSub?.cancel();
-    _levelSub = null;
-    micLevel.value = 0;
-    final recorder = _levelRecorder;
-    if (recorder != null) {
-      try {
-        await recorder.cancel();
-      } catch (_) {}
-    }
-  }
-
   // -- viewer -----------------------------------------------------------
 
   /// Join a share from a pasted link (or a room id + password).
-  /// Returns true once the LiveKit room is joined — the host's
-  /// video arrives via TrackSubscribedEvent right after.
+  /// Returns true once the relay answers `ready` — the host's
+  /// video frames arrive right after.
   ///
-  /// [hostUsername] may be empty: the token answer carries
-  /// `host_username`, and that is whose tracks go to the main
-  /// remote renderer — so a link works for ANYONE who has it,
-  /// even a stranger with no chat to the host.
+  /// [hostUsername] may be empty: /share/join (and the relay
+  /// `ready` frame) carries `host_username`, so a link works
+  /// for ANYONE who has it, even a stranger with no chat to
+  /// the host.
   Future<bool> joinShare({
     required String roomId,
     required String password,
     String hostUsername = '',
   }) async {
     if (state.value == ShareState.live || state.value == ShareState.starting) {
-      // v2.0.6: already joined to THIS room — nothing to do.
+      // Already joined to THIS room — nothing to do.
       if (session?.roomId == roomId) return true;
-      // Joined to a DIFFERENT (possibly stuck, never-connected)
-      // share: leave it first. The old code returned false here,
-      // so tapping a second share link showed the misleading
-      // "Could not join. The link may have been stopped." while
-      // the old share's timer kept running on screen.
+      // Joined to a DIFFERENT (possibly stuck) share: leave it
+      // first, or the second Join tap fails misleadingly while
+      // the old share's timer keeps running.
       await stopShare();
     }
     ensureListening();
     _roleIsHost = false;
+    _stopping = false;
     lastError = '';
-    // v1.9.1 — FIX (mic bug): the viewer joins HEARING the host.
-    // micMuted defaults to true (host mic off) and nothing ever
-    // reset it on join, so the arriving remote audio track was
-    // disabled and the viewer heard nothing out of the box.
-    // The viewer can still tap Mute to silence the host.
+    _facing = 'front';
+    _remoteTrackSeen = false;
+    _viewerServiceStarted = false;
+    localFrame.value = null;
+    remoteFrame.value = null;
+    viewerFrame.value = null;
+    guestFrame.value = null;
+    // The viewer joins HEARING the host. micMuted defaults to
+    // true (host mic off), so reset it here or the viewer
+    // hears nothing out of the box. The viewer can still tap
+    // Mute to silence the host.
     micMuted.value = false;
     joinCameraEnabled.value = false;
     joinMicEnabled.value = false;
@@ -1043,13 +1150,7 @@ class ShareService {
     viewerMicOn.value = false;
     state.value = ShareState.starting;
     try {
-      // v2.6.4: low-RAM detection before the room is built
-      // (capped publish settings), same as the host path.
-      await _detectLowRam();
-      // The token endpoint validates the password + who may join
-      // AND returns the host name + kind — one call instead of
-      // /share/join + a token call.
-      final data = await _postJson('/livekit/share-token', {
+      final data = await _postJson('/share/join', {
         'room_id': roomId,
         'password': password,
       });
@@ -1061,47 +1162,19 @@ class ShareService {
       }
       peerUsername = host;
       peerDisplayName = host;
-      kind = shareKindFromName(data['kind'] as String?);
-      session = ShareSession(roomId: roomId, password: password, expiresAt: 0);
-      // Connect with E2EE (key = the link password). The token
-      // call above already validated the password, so a second
-      // validation inside _connectRoom would be redundant —
-      // connect directly with the token we already hold.
-      final url = data['url'] as String? ?? '';
-      final token = data['token'] as String? ?? '';
-      if (url.isEmpty || token.isEmpty) {
-        throw ShareException('Share server did not answer. Try again.');
-      }
-      // v2.6.4 — THE VIEWER-STUCK-ON-CONNECTING BUG: the host
-      // name used to be assigned AFTER _connectWithToken, but
-      // _connectWithToken ends with _attachExistingTracks(),
-      // whose _onTrackSubscribed only attaches tracks from
-      // _hostUsername — still '' (or stale from a previous
-      // share) at that point. Tracks the host had ALREADY
-      // published were therefore dropped by the sweep, and if
-      // the live TrackSubscribed events fired during connect
-      // they were dropped the same way: the viewer sat on
-      // "Connecting…" with a spinning "Watching <host>" line
-      // (the 00:10 / 00:24 screenshots) and no video ever
-      // arrived, until the 25 s watchdog gave up. The host is
-      // now set BEFORE connecting, and the sweep runs once
-      // more after the connect, so already-published tracks
-      // attach on both paths.
-      // v2.6.6 — RENDERERS BEFORE THE SWEEP: _connectWithToken
-      // ends with _attachExistingTracks(), which sets
-      // remoteRenderer.srcObject — and that setter throws
-      // ('Call initialize before setting the stream') when the
-      // renderer was never initialised. The viewer path never
-      // called _ensureRenderers (only the host publish did),
-      // so a fresh process that only ever JOINED as viewer
-      // failed the join outright (or lost the track in the
-      // event listener) — it only worked in testing because
-      // the phone had hosted before in the same run, leaving
-      // the renderers warm. Initialise here, before connecting.
-      await _ensureRenderers();
       _hostUsername = host;
-      await _connectWithToken(url: url, token: token, password: password);
-      _attachExistingTracks();
+      kind = shareKindFromName(data['kind'] as String?);
+      session = ShareSession(
+        roomId: roomId,
+        password: password,
+        expiresAt: (data['expires_at'] as num?)?.toInt() ?? 0,
+      );
+      _relayRoomId = roomId;
+      _relayPassword = password;
+      await _deriveMediaKey(roomId, password);
+      _subscribeFrames();
+      await _connectRelay(host: false);
+      _sendMediaState();
       state.value = ShareState.live;
       _startElapsedTimer();
       // No video in 25 s = a real error, not a black LIVE box.
@@ -1115,152 +1188,17 @@ class ShareService {
     }
   }
 
-  /// Connect to the LiveKit room with a token already in hand
-  /// (see [_connectRoom] for the token-fetching variant used by
-  /// the host). Shared by [joinShare].
-  Future<void> _connectWithToken({
-    required String url,
-    required String token,
-    required String password,
-  }) async {
-    final e2ee = await lk.E2EEOptions.sharedKey(password);
-    // v2.6.4 — LOW-RAM CAP (Android Go, e.g. realme C11 2021,
-    // 4 GB): the normal 720p/24fps + 1.2–1.5 Mbps encode plus
-    // LiveKit + E2EE frame encryption is enough to kill the app
-    // on a Go phone (Loading… then a full crash, every time —
-    // no Dart exception, so no catch could save it). On such
-    // phones the room is built capped: 360p camera @ 15 fps /
-    // 450 kbps, screen 800 kbps @ 10 fps, simulcast still off.
-    // (Presets verified in livekit_client 2.15.0:
-    // VideoParametersPresets.h360_169 exists; there is no
-    // h480_169 in 16:9.) Normal phones keep the exact previous
-    // values — nothing changes for them.
-    final roomOptions = lk.RoomOptions(
-      adaptiveStream: true,
-      dynacast: true,
-      encryption: e2ee,
-      defaultVideoPublishOptions: _lowRam
-          ? const lk.VideoPublishOptions(
-              videoEncoding: lk.VideoEncoding(
-                maxBitrate: 450000,
-                maxFramerate: 15,
-              ),
-              screenShareEncoding: lk.VideoEncoding(
-                maxBitrate: 800000,
-                maxFramerate: 10,
-              ),
-              simulcast: false,
-            )
-          : const lk.VideoPublishOptions(
-              videoEncoding: lk.VideoEncoding(
-                maxBitrate: 1200000,
-                maxFramerate: 24,
-              ),
-              screenShareEncoding: lk.VideoEncoding(
-                maxBitrate: 1500000,
-                maxFramerate: 24,
-              ),
-              simulcast: false,
-            ),
-      defaultCameraCaptureOptions: _lowRam
-          ? const lk.CameraCaptureOptions(
-              maxFrameRate: 15,
-              params: lk.VideoParametersPresets.h360_169,
-            )
-          : const lk.CameraCaptureOptions(
-              maxFrameRate: 24,
-              params: lk.VideoParametersPresets.h720_169,
-            ),
-    );
-    // v2.7.5 — MOBILE-DATA FIX: screen/camera share worked on
-    // Wi-Fi / PC but failed on mobile data — the viewer joined
-    // Asif's share, LiveKit connected, the timer ran, but no
-    // video track ever arrived (38 s, then 24 s+, ending in the
-    // 25 s watchdog "Connected, but no video arrived"). Both
-    // phones were on 4G. Signalling (wss) worked; media did
-    // not. Cause: room.connect() was called with no
-    // ConnectOptions, so the SDK used only LiveKit Cloud's
-    // server-provided ICE (UDP), which mobile carriers block /
-    // shape. Calls survive mobile data because they pass the
-    // Metered TURN list (TCP/TLS on 443, which looks like web
-    // traffic) — the share now uses that same list.
-    //
-    // SDK finding (livekit_client 2.15.0, checked in the pub
-    // cache before writing this — the brief's "RoomOptions.
-    // rtcConfiguration" does not exist): rtcConfiguration lives
-    // on ConnectOptions, NOT RoomOptions (options.dart:
-    // ConnectOptions.rtcConfiguration; RoomOptions has no such
-    // field), and it is passed to room.connect(url, token,
-    // connectOptions: ...). Engine._buildRtcConfiguration
-    // (engine.dart) uses the server-provided ICE servers ONLY
-    // when the client's iceServers is null — setting ours
-    // REPLACES LiveKit Cloud's servers, it does NOT merge them.
-    // That is fine here because this list is self-sufficient:
-    // STUN + Metered TURN (turns:443?transport=tcp and
-    // turn:443/80?transport=tcp first) + static-auth / freeturn
-    // / legacy fallbacks — the same list verified for calls on
-    // mobile data. iceTransportPolicy is deliberately left
-    // unset (default: all, NOT relay-only), so Wi-Fi UDP still
-    // works fast. This is the ONLY lk.Room( creation in the
-    // file — host [_connectRoom] and viewer [joinShare] both go
-    // through [_connectWithToken] — so both sides get the relay.
-    final connectOptions = lk.ConnectOptions(
-      rtcConfiguration: lk.RTCConfiguration(
-        iceServers: TurnCredentials.iceServers()
-            .map(
-              (server) => lk.RTCIceServer(
-                urls: [server['urls'] as String],
-                username: server['username'] as String?,
-                credential: server['credential'] as String?,
-              ),
-            )
-            .toList(),
-      ),
-    );
-    final room = lk.Room(roomOptions: roomOptions);
-    _room = room;
-    _roomEventsSub = room.events.listen(_onRoomEvent);
-    try {
-      // v2.6.6 — DIAGNOSTIC: the Go-phone death sits somewhere
-      // between "token ok" and "LiveKit connected" (or later).
-      // This line names the hop in logcat — if it is the last
-      // share line before the process dies, the room connect
-      // is the killing hop.
-      print('Tabut share: LiveKit connecting…');
-      await room.connect(url, token, connectOptions: connectOptions);
-      print('Tabut share: LiveKit connected');
-    } catch (e) {
-      print('Tabut share: LiveKit connect failed: $e');
-      await _roomEventsSub?.call();
-      _roomEventsSub = null;
-      _room = null;
-      if (e is lk.LiveKitE2EEException) {
-        throw ShareException(
-          'End-to-end encryption is not supported on this phone.',
-        );
-      }
-      throw ShareException('Could not connect to the share ($e).');
-    }
-    _attachExistingTracks();
-  }
-
-  /// Stop sharing (host revokes the server session so the link dies)
-  /// or leave a share (viewer). Safe to call when idle.
+  /// Stop sharing (host revokes the server session so the link
+  /// dies) or leave a share (viewer). Safe to call when idle.
   ///
-  /// v1.7.6: idempotent — a second call while a stop is already
-  /// running just awaits the first one instead of revoking twice
-  /// and cleaning up concurrently.
+  /// Idempotent — a second call while a stop is already
+  /// running just awaits the first one.
   ///
-  /// v1.7.8 — STOP MUST BE INSTANT (the reported "Stop button
-  /// doesn't work"). The old code AWAITED the /share/revoke
-  /// POST (60 s timeout, Render free tier often asleep) AND a
-  /// delay BEFORE cleaning up or setting state=ended — so the
-  /// Stop button sat disabled for up to a minute and looked dead.
-  /// Now: the revoke is fire-and-forget (unawaited — it reads
-  /// session?.roomId synchronously on entry, before session is
-  /// cleared below), and the local cleanup + ended state happen
-  /// at once. The LiveKit disconnect tells the viewer at once,
-  /// and the server pushes share-bye on revoke too.
+  /// STOP IS INSTANT: the revoke is fire-and-forget (the
+  /// server can take up to a minute to wake) and the local
+  /// cleanup + ended state happen at once. Closing the relay
+  /// socket tells the other side at once, and the server
+  /// pushes share-bye on revoke too.
   Future<void> stopShare() async {
     final inFlight = _stopInFlight;
     if (inFlight != null) return inFlight;
@@ -1274,16 +1212,13 @@ class ShareService {
   }
 
   Future<void> _stopShareNow() async {
+    _stopping = true;
     final roomId = session?.roomId;
     final wasHost = _roleIsHost;
     if (wasHost && roomId != null) {
       unawaited(_revokeSession());
     }
     await _cleanup();
-    // The foreground service goes away with the share — _cleanup
-    // already stops it; this is the same call again for the stop
-    // path, and it is idempotent.
-    await _stopShareService();
     state.value = ShareState.ended;
     session = null;
     peerUsername = '';
@@ -1306,7 +1241,6 @@ class ShareService {
       cameraEnabled.value = true;
       viewerUsername.value = '';
       reconnecting.value = false;
-      // v1.9.1 — two-way viewer state (see [_cleanup]).
       joinCameraEnabled.value = false;
       joinMicEnabled.value = false;
       viewerVideoOn.value = false;
@@ -1316,179 +1250,161 @@ class ShareService {
 
   // -- toggles ----------------------------------------------------------
 
-  /// v1.7.8/1.7.9 — mic on/off, BOTH shares, BOTH sides.
-  /// Host: publishes/unpublishes the local mic track (LiveKit
-  /// mute/unmute — no renegotiation, the video never glitches).
-  /// The mic starts OFF — the first "on" publishes it (the
-  /// permission prompt lands here, not at share start). Viewer:
-  /// disables the remote audio track (hearing stops, the host
-  /// is unaffected).
+  /// Mic on/off, BOTH shares, BOTH sides.
+  /// Host: starts/stops the native mic capture (the mic starts
+  /// OFF — the first "on" captures it, permission prompt then).
+  /// Viewer: mutes/unmutes what they HEAR (incoming audio is
+  /// dropped and playback flushed; the host is unaffected).
   ///
   /// Returns true when the requested change took effect, false
   /// when turning on failed (mic denied / no mic). Never throws.
-  /// The old P2P version needed an enable-first-then-re-offer
-  /// dance (v1.9.6) because a disabled track froze its audio
-  /// m-line as a=inactive — LiveKit has no such trap: muting is
-  /// a server signal, not SDP.
   Future<bool> toggleMicMute() async {
     if (state.value != ShareState.live) return false;
     final turningOn = micMuted.value;
-    try {
-      if (_roleIsHost) {
-        final local = _room?.localParticipant;
-        if (local == null) return false;
-        if (turningOn) {
-          var pub = local.getTrackPublicationBySource(
-            lk.TrackSource.microphone,
-          );
-          pub ??= await local.setMicrophoneEnabled(true);
-          if (pub == null) {
-            lastError = 'Mic could not be shared. Tap Mic again.';
-            return false;
-          }
-          await pub.unmute();
-        } else {
-          final pub = local.getTrackPublicationBySource(
-            lk.TrackSource.microphone,
-          );
-          if (pub != null) await pub.mute();
-          micLevel.value = 0;
-          unawaited(_stopMicLevel());
-          micMuted.value = true;
-          return true;
-        }
-      } else {
-        _remoteAudioTrack?.enabled = turningOn;
+    if (_roleIsHost) {
+      if (turningOn && !await _requestMicPermission()) {
+        lastError =
+            'Microphone permission was not allowed. Allow it in '
+            'the app settings and tap Mic again.';
+        return false;
       }
-    } catch (_) {
-      return false;
-    }
-    // v1.9.5 — the mic is really on now (host side): start the
-    // passive level meter — it only ever runs while the mic is
-    // on, never during a mic-off share. Viewer side has no meter.
-    // v2.6.4: NOT on low-RAM / Go phones — the meter is a second,
-    // live AudioRecord of its own, and on a Go phone that extra
-    // recorder plus LiveKit + E2EE is load the phone cannot
-    // spare. The mic itself still shares; only the level bars
-    // stay at zero.
-    if (_roleIsHost && turningOn && !_lowRam) {
-      unawaited(_startMicLevel());
+      final ok = await _relaySetMic(turningOn);
+      if (!ok) {
+        if (turningOn) {
+          lastError = 'Mic could not be shared. Tap Mic again.';
+        }
+        return false;
+      }
+      if (!turningOn) micLevel.value = 0;
+    } else {
+      if (!turningOn) {
+        // Muting what I hear: flush anything already queued.
+        unawaited(_stopAudio());
+      }
     }
     micMuted.value = !turningOn;
+    _sendMediaState();
     return true;
   }
 
-  /// v1.7.9 — camera on/off (host, camera shares only). Turns
-  /// the video track off (audio keeps flowing — the share
-  /// becomes audio-only until the camera comes back on). The
-  /// capture watchdog never fires while the camera is off (see
-  /// [_armCaptureWatchdog]). Never throws.
+  /// Camera on/off (host, camera shares only). Stops/starts
+  /// the native camera capture (audio keeps flowing — the
+  /// share becomes audio-only until the camera comes back on).
+  /// The capture watchdog never fires while the camera is off.
+  /// Never throws.
   Future<void> toggleCamera() async {
     if (kind != ShareKind.camera) return;
     if (state.value != ShareState.live || !_roleIsHost) return;
-    final local = _room?.localParticipant;
-    if (local == null) return;
     final turningOn = !cameraEnabled.value;
-    try {
-      final pub = await local.setCameraEnabled(turningOn);
-      if (turningOn) {
-        final track = pub?.track;
-        if (track is lk.LocalVideoTrack) {
-          _localVideoTrack = track;
-          localRenderer.srcObject = track.mediaStream;
-          _watchLocalVideoEnded(track);
-        }
+    if (turningOn) {
+      final ok = await _relayStartCamera();
+      if (!ok) {
+        lastError = 'Could not open the camera. Tap Camera again.';
+        return;
       }
-      cameraEnabled.value = turningOn;
-    } catch (_) {}
+      _lastLocalFrameAt = DateTime.now();
+    } else {
+      await _relayStopCamera();
+      localFrame.value = null;
+    }
+    cameraEnabled.value = turningOn;
+    _sendMediaState();
   }
 
-  /// v1.9.1 — the VIEWER's own published camera (two-way).
-  /// First "on" captures + publishes the camera (permission
-  /// prompt then, not at join); later toggles just mute/unmute
-  /// the publication. The host learns the state from LiveKit
-  /// track events — no signal is sent.
+  /// The VIEWER's own published camera (two-way). First "on"
+  /// starts the foreground service + native capture
+  /// (permission prompt then, not at join); turning off stops
+  /// the capture. The host learns the state from relay
+  /// `peer-media` frames.
   Future<void> toggleJoinCamera() async {
     if (_roleIsHost || state.value != ShareState.live) return;
-    final local = _room?.localParticipant;
-    if (local == null) return;
     final turningOn = !joinCameraEnabled.value;
-    try {
-      final pub = await local.setCameraEnabled(turningOn);
-      if (turningOn) {
-        final track = pub?.track;
-        if (track is! lk.LocalVideoTrack) return;
-        _localVideoTrack = track;
-        guestRenderer.srcObject = track.mediaStream;
-      } else {
-        guestRenderer.srcObject = null;
+    if (turningOn) {
+      final granted = await _requestCameraPermission();
+      if (!granted) {
+        lastError = 'Camera permission was not allowed.';
+        return;
       }
-      joinCameraEnabled.value = turningOn;
-    } catch (_) {}
+      if (!await _ensureViewerService()) {
+        lastError = 'Camera could not start. Tap Camera again.';
+        return;
+      }
+      final ok = await _relayStartCamera();
+      if (!ok) {
+        lastError = 'Could not open the camera. Tap Camera again.';
+        return;
+      }
+    } else {
+      await _relayStopCamera();
+      guestFrame.value = null;
+      localFrame.value = null;
+    }
+    joinCameraEnabled.value = turningOn;
+    _sendMediaState();
   }
 
-  /// v1.9.1 — viewer Mic on/off (two-way). Same shape as
-  /// [toggleJoinCamera]: first "on" publishes the mic, later
-  /// toggles mute/unmute it.
+  /// Viewer Mic on/off (two-way). Same shape as
+  /// [toggleJoinCamera]: first "on" starts the service + mic
+  /// capture, turning off stops the mic.
   Future<void> toggleJoinMic() async {
     if (_roleIsHost || state.value != ShareState.live) return;
-    final local = _room?.localParticipant;
-    if (local == null) return;
     final turningOn = !joinMicEnabled.value;
-    try {
-      await local.setMicrophoneEnabled(turningOn);
-      joinMicEnabled.value = turningOn;
-    } catch (_) {}
+    if (turningOn) {
+      if (!await _requestMicPermission()) {
+        lastError =
+            'Microphone permission was not allowed. Allow it in '
+            'the app settings and tap Mic again.';
+        return;
+      }
+      if (!await _ensureViewerService()) {
+        lastError = 'Mic could not start. Tap Mic again.';
+        return;
+      }
+    }
+    final ok = await _relaySetMic(turningOn);
+    if (!ok) {
+      if (turningOn) lastError = 'Mic could not be shared. Tap Mic again.';
+      return;
+    }
+    if (!turningOn) micLevel.value = 0;
+    joinMicEnabled.value = turningOn;
+    _sendMediaState();
   }
 
-  /// The camera device currently in use (front/back), for
-  /// [switchCamera]. Null until the first switch — the SDK
-  /// starts on the front camera by default.
-  String? _cameraDeviceId;
-
+  /// Flip between front and back camera. Screen shares have
+  /// no camera to switch.
   Future<void> switchCamera() async {
-    // Screen has no camera track — nothing to switch.
     if (kind != ShareKind.camera) return;
-    final track = _localVideoTrack;
-    if (track == null || state.value != ShareState.live) return;
+    if (state.value != ShareState.live) return;
+    if (_roleIsHost && !cameraEnabled.value) return;
+    if (!_roleIsHost && !joinCameraEnabled.value) return;
     try {
-      final devices = await lk.Hardware.instance.enumerateDevices();
-      final cameras = devices.where((d) => d.kind == 'videoinput').toList();
-      if (cameras.length < 2) return;
-      final front = cameras.firstWhere(
-        (d) => d.label.toLowerCase().contains('front'),
-        orElse: () => cameras.first,
-      );
-      final back = cameras.firstWhere(
-        (d) => d.deviceId != front.deviceId,
-        orElse: () => cameras.first,
-      );
-      final target = _cameraDeviceId == front.deviceId ? back : front;
-      await track.switchCamera(target.deviceId);
-      _cameraDeviceId = target.deviceId;
+      final ok = await _relayChannel.invokeMethod<dynamic>('switchCamera');
+      // The native side answers false outside camera mode —
+      // only flip the tracked facing when it really switched.
+      if (ok != false) {
+        _facing = _facing == 'front' ? 'back' : 'front';
+      }
     } catch (_) {}
   }
 
-  /// Re-capture the host camera after the OS killed it (capture
-  /// watchdog / onEnded). Stops the dead publication, then
-  /// publishes a fresh capture and re-attaches the preview. A
-  /// failure ends the share cleanly instead of streaming a dead
-  /// track.
+  /// Re-capture the host camera after the OS killed it
+  /// (capture watchdog / native error). A failure ends the
+  /// share cleanly instead of streaming a dead capture.
   Future<void> _recaptureCamera() async {
     if (!_roleIsHost || state.value != ShareState.live || _recapturing) {
       return;
     }
     _recapturing = true;
     try {
-      final local = _room?.localParticipant;
-      if (local == null) return;
-      await local.setCameraEnabled(false);
-      final pub = await local.setCameraEnabled(true);
-      final track = pub?.track;
-      if (track is lk.LocalVideoTrack) {
-        _localVideoTrack = track;
-        localRenderer.srcObject = track.mediaStream;
-        _watchLocalVideoEnded(track);
+      _recaptureAttempts++;
+      await _relayStopCamera();
+      final ok = await _relayStartCamera();
+      if (ok) {
+        _lastLocalFrameAt = DateTime.now();
+        print('Tabut share: camera re-captured (attempt $_recaptureAttempts)');
+      } else {
+        unawaited(stopShare());
       }
     } catch (_) {
       unawaited(stopShare());
@@ -1497,195 +1413,10 @@ class ShareService {
     }
   }
 
-  // -- LiveKit room events ----------------------------------------------
-
-  void _onRoomEvent(lk.RoomEvent event) {
-    if (event is lk.TrackSubscribedEvent) {
-      _onTrackSubscribed(event.participant, event.publication, event.track);
-    } else if (event is lk.TrackUnsubscribedEvent) {
-      _onTrackUnsubscribed(event.participant, event.publication, event.track);
-    } else if (event is lk.TrackMutedEvent) {
-      _onTrackMuted(event.participant, event.publication);
-    } else if (event is lk.ParticipantConnectedEvent) {
-      // Host side: a viewer just joined — the "viewer joined"
-      // chip + who the (now unneeded) bye would go to.
-      if (_roleIsHost) {
-        peerUsername = event.participant.identity;
-        viewerUsername.value = event.participant.identity;
-      }
-    } else if (event is lk.ParticipantDisconnectedEvent) {
-      _onParticipantLeft(event.participant);
-    } else if (event is lk.RoomDisconnectedEvent) {
-      print('Tabut share: LiveKit room disconnected');
-      if (state.value == ShareState.live ||
-          state.value == ShareState.starting) {
-        unawaited(_endFromRoom());
-      }
-    } else if (event is lk.RoomReconnectingEvent) {
-      print('Tabut share: LiveKit reconnecting…');
-      reconnecting.value = true;
-    } else if (event is lk.RoomReconnectedEvent) {
-      print('Tabut share: LiveKit reconnected');
-      reconnecting.value = false;
-    }
-  }
-
-  /// A participant left the room. Viewer side + the leaver is the
-  /// host = the share is over. Host side = a viewer left: clear
-  /// their PiP + mic dot + the joined chip. (Web viewers leave
-  /// the same way — their identity starts with `web-`.)
-  void _onParticipantLeft(lk.RemoteParticipant participant) {
-    if (!_roleIsHost && participant.identity == _hostUsername) {
-      unawaited(_endFromRoom());
-      return;
-    }
-    if (_roleIsHost) {
-      if (participant.identity == peerUsername) {
-        peerUsername = '';
-        viewerUsername.value = '';
-      }
-      viewerRenderer.srcObject = null;
-      _viewerVideoTrack = null;
-      viewerVideoOn.value = false;
-      viewerMicOn.value = false;
-    }
-  }
-
-  /// The room went away under us (host stopped, network gave up
-  /// after reconnects). Viewer: end quietly. Host: the share is
-  /// dead — end with an error and revoke the link.
-  Future<void> _endFromRoom() async {
-    print('Tabut share: ending from room (host=$_roleIsHost state=${state.value})');
-    if (_roleIsHost) {
-      lastError = 'Connection lost. Check your connection and try again.';
-      state.value = ShareState.error;
-      await stopShare();
-      return;
-    }
-    await _cleanup();
-    state.value = ShareState.ended;
-    session = null;
-    incomingInvite.value = null;
-  }
-
-  /// A track was subscribed (auto-subscribe is on): attach it to
-  /// the right renderer. Viewer side: the HOST's tracks go to the
-  /// main remote renderer. Host side: the VIEWER's camera goes to
-  /// the PiP, their mic sets the mic dot.
-  void _onTrackSubscribed(
-    lk.RemoteParticipant participant,
-    lk.RemoteTrackPublication publication,
-    lk.Track track,
-  ) {
-    if (state.value != ShareState.live && state.value != ShareState.starting) {
-      return;
-    }
-    if (track is lk.VideoTrack) {
-      // v2.6.4: viewer side accepts the host's tracks when the
-      // host is known — and, as a safety net, the FIRST remote
-      // video track when the host name is somehow still empty
-      // (an event that fired before joinShare set it). A
-      // viewer-joined share has exactly one remote publisher,
-      // so "first remote video" can only be the host.
-      final isHostTrack =
-          !_roleIsHost &&
-          (participant.identity == _hostUsername || _hostUsername.isEmpty);
-      if (isHostTrack) {
-        if (_hostUsername.isEmpty) _hostUsername = participant.identity;
-        _remoteVideoTrack = track;
-        _remoteTrackSeen = true;
-        _remoteTrackTimer?.cancel();
-        remoteRenderer.srcObject = track.mediaStream;
-      } else if (_roleIsHost && participant.identity != _myUsername) {
-        if (track.source == lk.TrackSource.camera) {
-          _viewerVideoTrack = track;
-          viewerRenderer.srcObject = track.mediaStream;
-          viewerVideoOn.value = true;
-        }
-      }
-    } else if (track is lk.AudioTrack) {
-      // v2.6.4: same host fallback as the video branch above —
-      // audio can arrive before any video track, while the host
-      // name is still empty.
-      final isHostTrack =
-          !_roleIsHost &&
-          (participant.identity == _hostUsername || _hostUsername.isEmpty);
-      if (isHostTrack) {
-        if (_hostUsername.isEmpty) _hostUsername = participant.identity;
-        _remoteAudioTrack = track.mediaStreamTrack;
-        _remoteAudioTrack?.enabled = !micMuted.value;
-        _remoteTrackSeen = true;
-        _remoteTrackTimer?.cancel();
-      } else if (_roleIsHost && participant.identity != _myUsername) {
-        if (track.source == lk.TrackSource.microphone) {
-          viewerMicOn.value = !publication.muted;
-        }
-      }
-    }
-  }
-
-  void _onTrackUnsubscribed(
-    lk.RemoteParticipant participant,
-    lk.RemoteTrackPublication publication,
-    lk.Track track,
-  ) {
-    if (track is lk.VideoTrack) {
-      if (track == _remoteVideoTrack) {
-        _remoteVideoTrack = null;
-        remoteRenderer.srcObject = null;
-      }
-      if (track == _viewerVideoTrack) {
-        _viewerVideoTrack = null;
-        viewerRenderer.srcObject = null;
-        viewerVideoOn.value = false;
-      }
-    } else if (track is lk.AudioTrack) {
-      if (track.mediaStreamTrack == _remoteAudioTrack) {
-        _remoteAudioTrack = null;
-      }
-      if (_roleIsHost && participant.identity != _myUsername) {
-        viewerMicOn.value = false;
-      }
-    }
-  }
-
-  /// A remote track was muted/unmuted. Host side only: the
-  /// viewer's camera/mic pills follow it. (Viewer side needs
-  /// nothing — the host muting their mic just means silence.)
-  void _onTrackMuted(
-    lk.Participant participant,
-    lk.TrackPublication publication,
-  ) {
-    if (!_roleIsHost || participant.identity == _myUsername) return;
-    if (publication.source == lk.TrackSource.camera) {
-      viewerVideoOn.value = !publication.muted;
-    } else if (publication.source == lk.TrackSource.microphone) {
-      viewerMicOn.value = !publication.muted;
-    }
-  }
-
-  /// Attach tracks that are already published in the room (host
-  /// publishing before the viewer connected). The SDK also fires
-  /// TrackSubscribed for them, but the sweep covers the race
-  /// where the event fired before our listener attached.
-  void _attachExistingTracks() {
-    final room = _room;
-    if (room == null) return;
-    for (final participant in room.remoteParticipants.values) {
-      for (final pub in participant.videoTrackPublications) {
-        final track = pub.track;
-        if (track != null) _onTrackSubscribed(participant, pub, track);
-      }
-      for (final pub in participant.audioTrackPublications) {
-        final track = pub.track;
-        if (track != null) _onTrackSubscribed(participant, pub, track);
-      }
-    }
-  }
-
   /// Viewer-side watchdog: joining "succeeds" (server session +
-  /// LiveKit connect) but no media track ever arrives = a black
-  /// LIVE box. After 25 s, say so plainly instead of leaving it.
+  /// relay ready) but no host video frame ever arrives = a
+  /// black LIVE box. After 25 s, say so plainly instead of
+  /// leaving it.
   void _armRemoteTrackWatchdog() {
     _remoteTrackTimer?.cancel();
     _remoteTrackSeen = false;
@@ -1699,20 +1430,13 @@ class ShareService {
     });
   }
 
-  /// Host capture watchdog (see [_captureWatchdog]). A muted local
-  /// video track means the OS ended the capture. Camera: silently
-  /// re-capture and swap the track. Screen: the capture cannot
-  /// come back without the system prompt, so end the share
-  /// cleanly (viewers see "Share ended" instead of a frozen
-  /// frame).
-  ///
-  /// v1.7.9: the watchdog never fires while the host turned the
-  /// camera OFF on purpose (track muted by the toggle, not by
-  /// the OS) — otherwise a deliberate camera-off would look like
-  /// a dead capture and re-capture/end the share.
+  /// Host capture watchdog (see [_captureWatchdog]). No local
+  /// frame for ~6 s means the OS ended the capture. Camera:
+  /// silently re-capture (twice, then stop). Screen: the
+  /// capture cannot come back without the system prompt, so
+  /// end the share cleanly.
   void _armCaptureWatchdog() {
     _captureWatchdog?.cancel();
-    _mutedPolls = 0;
     _captureWatchdog = Timer.periodic(const Duration(seconds: 2), (_) async {
       if (!_roleIsHost || state.value != ShareState.live || _recapturing) {
         return;
@@ -1720,34 +1444,18 @@ class ShareService {
       // Host turned the camera off on purpose — not a dead
       // capture, leave it alone.
       if (kind == ShareKind.camera && !cameraEnabled.value) return;
-      final track = _localVideoTrack?.mediaStreamTrack;
-      if (track == null) return;
-      final muted = track.muted == true;
-      if (!muted) {
-        if (_mutedPolls > 0) {
-          print(
-            'Tabut share: watchdog — track unmuted after '
-            '$_mutedPolls muted polls',
-          );
-        }
-        _mutedPolls = 0;
+      final last = _lastLocalFrameAt;
+      if (last == null) return;
+      if (DateTime.now().difference(last) < const Duration(seconds: 6)) {
         return;
       }
-      _mutedPolls++;
-      if (_mutedPolls == 1) {
-        print('Tabut share: watchdog — track muted (poll 1/2)');
-      }
-      if (_mutedPolls < 2) return;
       print(
-        'Tabut share: watchdog — track muted twice, '
+        'Tabut share: watchdog — no local frame for 6s, '
         '${kind == ShareKind.camera ? 're-capturing camera' : 'stopping screen share'}',
       );
-      _mutedPolls = 0;
-      if (kind == ShareKind.camera) {
+      if (kind == ShareKind.camera && _recaptureAttempts < 2) {
         await _recaptureCamera();
       } else {
-        // Screen capture is gone and cannot return without the
-        // system prompt — end it for everyone, cleanly.
         unawaited(stopShare());
       }
     });
@@ -1755,12 +1463,10 @@ class ShareService {
 
   // -- socket signals (invite + bye only) --------------------------------
 
-  /// v2.0.7: the live socket now carries only TWO share signals.
-  /// Everything else (offer/answer/ICE/viewer-media) is LiveKit
-  /// now. `share-invite` still tells the peer a share is
-  /// waiting; `share-bye` is the server's revoke push (and an old
-  /// build's goodbye) — a redundant end path next to the LiveKit
-  /// participant-disconnected event.
+  /// The live chat socket carries only TWO share signals.
+  /// `share-invite` tells the peer a share is waiting;
+  /// `share-bye` is the server's revoke push — a redundant end
+  /// path next to the relay `ended` frame.
   Future<void> _onSignal(Map<String, dynamic> frame) async {
     final payload = frame['payload'] as Map<String, dynamic>;
     final signalKind = payload['kind'] as String? ?? '';
@@ -1776,8 +1482,8 @@ class ShareService {
         );
       case 'share-bye':
         if (roomId != session?.roomId) return;
-        // A viewer leaving tells the host nothing new — LiveKit
-        // already fired ParticipantDisconnected for them.
+        // A viewer leaving tells the host nothing new — the
+        // relay already sent peer-left for them.
         if (_roleIsHost) return;
         await _cleanup();
         state.value = ShareState.ended;
@@ -1786,23 +1492,7 @@ class ShareService {
     }
   }
 
-  // -- renderers + persistence -------------------------------------------
-
-  /// Both kinds have video now, so the renderers are always
-  /// initialised. An uninitialised renderer must never be handed
-  /// to RTCVideoView (ShareScreen checks [_renderersReady]).
-  Future<void> _ensureRenderers() async {
-    if (!_renderersReady) {
-      await localRenderer.initialize();
-      await remoteRenderer.initialize();
-      // v1.9.1 — two-way viewer renderers (host PiP + viewer self
-      // preview), initialised with the other two so a viewer
-      // track can never land on an uninitialised renderer.
-      await viewerRenderer.initialize();
-      await guestRenderer.initialize();
-      _renderersReady = true;
-    }
-  }
+  // -- persistence -------------------------------------------------------
 
   /// Persist / clear the live host share (see [_persistedShareKey]).
   Future<void> _persistShareSession() async {
@@ -1828,12 +1518,11 @@ class ShareService {
     } catch (_) {}
   }
 
-  /// A host share that was live when the app process died (or was
-  /// swiped away and the OS killed it anyway). Returns its kind,
-  /// or null when there is none / it is stale (> 2 min — the
-  /// server's dead-host grace already ended it for the viewers
-  /// by then). The capture cannot be resumed without the user, so
-  /// the caller just tells them the share ended. Consumes the
+  /// A host share that was live when the app process died (or
+  /// was swiped away and the OS killed it anyway). Returns its
+  /// kind, or null when there is none / it is stale (> 2 min).
+  /// The capture cannot be resumed without the user, so the
+  /// caller just tells them the share ended. Consumes the
   /// record either way.
   Future<String?> consumeStaleHostShare() async {
     try {
@@ -1864,27 +1553,39 @@ class ShareService {
   }
 
   Future<void> _cleanup() async {
+    _stopping = true;
     _elapsedTimer?.cancel();
     _remoteTrackTimer?.cancel();
     _captureWatchdog?.cancel();
     reconnecting.value = false;
     _remoteTrackSeen = false;
-    _remoteVideoTrack = null;
-    _viewerVideoTrack = null;
-    _localVideoTrack = null;
-    _cameraDeviceId = null;
-    // v1.7.6: the mic level meter stops with the share — a
-    // leaked AudioRecord would keep the mic open (and the
-    // privacy dot lit) after the share ended.
-    // v1.7.8: bounded — a stuck recorder cancel must never
-    // hold Stop up (same instant-stop rule as the revoke).
+    _lastLocalFrameAt = null;
+    _recaptureAttempts = 0;
+    _videoSendBusy = false;
+    micLevel.value = 0;
+    // Stop native capture + playback first (bounded — a stuck
+    // native call must never hold Stop up).
+    await _relayStopAll();
+    await _stopAudio();
+    final frameSub = _frameSub;
+    _frameSub = null;
     try {
-      await _stopMicLevel().timeout(const Duration(seconds: 2));
+      await frameSub?.cancel();
     } catch (_) {}
-    _remoteAudioTrack = null;
-    // v1.9.1 — two-way: clear both PiP renderers + all viewer state.
-    viewerRenderer.srcObject = null;
-    guestRenderer.srcObject = null;
+    await _closeSocketOnly();
+    _readyCompleter = null;
+    _mediaKey = null;
+    _videoSeq = 0;
+    _audioSeq = 0;
+    _relayRoomId = '';
+    _relayPassword = '';
+    _relayServerError = null;
+    _hostUsername = '';
+    _viewerServiceStarted = false;
+    localFrame.value = null;
+    remoteFrame.value = null;
+    viewerFrame.value = null;
+    guestFrame.value = null;
     joinCameraEnabled.value = false;
     joinMicEnabled.value = false;
     viewerVideoOn.value = false;
@@ -1892,28 +1593,10 @@ class ShareService {
     micMuted.value = true;
     cameraEnabled.value = true;
     viewerUsername.value = '';
-    // Leave the LiveKit room — disconnect stops the local tracks
-    // and unpublishes; the renderers are cleared after it.
-    await _roomEventsSub?.call();
-    _roomEventsSub = null;
-    try {
-      await _room?.disconnect();
-    } catch (_) {}
-    try {
-      _room?.dispose();
-    } catch (_) {}
-    _room = null;
-    _hostUsername = '';
-    // v2.6.6: a stale capture grant must never skip the
-    // prompt on a later share.
-    _captureGranted = false;
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
     elapsed.value = Duration.zero;
-    // Screen share's foreground service ends with the share (also
-    // on capture failure — the service was started before the
-    // capture attempt). Best-effort; a viewer never started it.
-    await _stopProjectionService();
+    // The foreground service ends with the share. Best-effort;
+    // a watch-only viewer never started it.
+    await _stopShareService();
   }
 
   // -- server session ---------------------------------------------------
@@ -1941,8 +1624,7 @@ class ShareService {
     } catch (_) {}
   }
 
-  /// Minimal POST helper (ApiClient is owned by the coordinator — see
-  /// the Phase 3 report for the exact methods to move here).
+  /// Minimal POST helper with the auth token attached.
   Future<Map<String, dynamic>> _postJson(
     String path,
     Map<String, dynamic> body,

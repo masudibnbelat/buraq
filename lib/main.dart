@@ -7,7 +7,6 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:livekit_client/livekit_client.dart' hide Priority;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models/models.dart';
@@ -259,7 +258,7 @@ Future<void> main() async {
     // Firebase absent (no google-services.json / no Play services):
     // the app still works — socket + local notifications as before.
   }
-  // v2.6.8 — LiveKit init now runs after runApp below (see there).
+  // v2.8.0 — no LiveKit any more: share rides Tabut's own relay.
   // v1.6.24: the saved theme loads BEFORE the loading screen, so
   // the splash follows it — dark = dark bg + white logo, light =
   // white bg + black logo. Same store ThemeController.load() uses
@@ -274,23 +273,10 @@ Future<void> main() async {
           WidgetsBinding.instance.platformDispatcher.platformBrightness ==
               Brightness.dark);
   runApp(_LoadingApp(isDark: loadingIsDark));
-  // v2.0.7 — LiveKit once at startup, before any share room is
-  // opened: it wires the native WebRTC audio session. Calls still
-  // use raw flutter_webrtc.
-  // v2.6.8 — AFTER runApp, not before it: the init builds the
-  // native WebRTC factory (first load of the native library),
-  // which used to delay the loading screen itself. It still runs
-  // before auth init, so it always finishes long before any share
-  // room can start — same ordering guarantee, just off the
-  // first-frame path. Without it the first Room.connect pays the
-  // setup cost (or fails on some devices), so it stays awaited,
-  // never dropped.
-  try {
-    await LiveKitClient.initialize();
-  } catch (_) {
-    // A failed init must not block the app — share will report
-    // its own error when opened, everything else works.
-  }
+  // v2.8.0 — LiveKit is gone: screen/camera share rides
+  // Tabut's own encrypted relay (ShareService + native capture),
+  // which needs no SDK init at startup. Calls still use raw
+  // flutter_webrtc, initialised by CallService on demand.
   await Future.wait([
     AuthService.instance.init(),
     AppLockService.instance.init(),

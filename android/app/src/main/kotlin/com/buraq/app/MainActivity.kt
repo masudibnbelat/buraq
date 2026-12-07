@@ -2,6 +2,7 @@
 package com.buraq.app
 
 import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
 import android.app.PictureInPictureParams
 import android.bluetooth.BluetoothHeadset
@@ -19,9 +20,12 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Rational
@@ -33,6 +37,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.embedding.engine.dart.DartExecutor
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
@@ -109,6 +114,108 @@ class MainActivity : FlutterActivity() {
     // the receiver on its own).
     private val bluetoothPermissionRequestCode = 9002
     private var bluetoothPermissionAsked = false
+
+    // Relay share (channels "tabut/relay" + "tabut/relay_frames"):
+    // the CalNyx-style JPEG/PCM capture that replaces LiveKit
+    // share capture. Dart owns the relay WebSocket and the E2E
+    // encryption; Kotlin (RelayCaptureService) only captures raw
+    // frames and plays raw PCM (RelayAudioPlayer).
+    // startScreen runs the MediaProjection consent dialog here:
+    // the pending MethodChannel result is held until
+    // onActivityResult hands the consent token to the service,
+    // and completed only when the service reports capture
+    // actually started (or failed / timed out). startCamera
+    // completes the same way from the camera-session callback.
+    private val relayProjectionRequestCode = 9101
+    private var pendingVideoStartResult: MethodChannel.Result? = null
+
+    // @Volatile: read from the service's capture thread in
+    // relayFrameListener.onVideoStarted, written on main.
+    @Volatile
+    private var pendingVideoStartKind: String? = null
+    private var pendingScreenQuality: String = "720"
+    private var pendingVideoTimeout: Runnable? = null
+    private var relayEventSink: EventChannel.EventSink? = null
+    private val relayMainHandler = Handler(Looper.getMainLooper())
+
+    // Service -> Dart frame bridge. Capture callbacks arrive on
+    // the service's capture/mic threads; every EventChannel
+    // success is posted to the main thread (the sink requires
+    // it). Maps match the Dart contract exactly:
+    // video {kind,data,width,height}, audio {kind,data},
+    // micLevel {kind,level}, error {kind,message}.
+    private val relayFrameListener = object : RelayFrameListener {
+        override fun onVideo(jpeg: ByteArray, width: Int, height: Int) {
+            relayMainHandler.post {
+                try {
+                    relayEventSink?.success(
+                        hashMapOf<String, Any>(
+                            "kind" to "video",
+                            "data" to jpeg,
+                            "width" to width,
+                            "height" to height,
+                        ),
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        override fun onAudio(pcm: ByteArray) {
+            relayMainHandler.post {
+                try {
+                    relayEventSink?.success(
+                        hashMapOf<String, Any>(
+                            "kind" to "audio",
+                            "data" to pcm,
+                        ),
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        override fun onMicLevel(level: Double) {
+            relayMainHandler.post {
+                try {
+                    relayEventSink?.success(
+                        hashMapOf<String, Any>(
+                            "kind" to "micLevel",
+                            "level" to level,
+                        ),
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        override fun onError(message: String) {
+            relayMainHandler.post {
+                try {
+                    relayEventSink?.success(
+                        hashMapOf<String, Any>(
+                            "kind" to "error",
+                            "message" to message,
+                        ),
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        override fun onVideoStarted(kind: String) {
+            if (pendingVideoStartKind == kind) {
+                completePendingVideoStart(true)
+            }
+        }
+
+        override fun onVideoStartFailed(kind: String, message: String) {
+            onError(message)
+            if (pendingVideoStartKind == kind) {
+                completePendingVideoStart(false)
+            }
+        }
+    }
 
     // v2.6.4: true when a ring/ringback forced MODE_IN_COMMUNI-
     // CATION for a headset (see playSystemRingtone). Restored
@@ -346,6 +453,58 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // Relay share: settle a pending startScreen/startCamera
+    // result exactly once, on the main thread. The 15 s timeout
+    // is armed only after consent / service start (never while
+    // the consent dialog is up — the user may take their time
+    // reading it), so a service that dies silently can never
+    // leave Dart hanging forever.
+    private fun completePendingVideoStart(success: Boolean) {
+        relayMainHandler.post {
+            pendingVideoTimeout?.let { relayMainHandler.removeCallbacks(it) }
+            pendingVideoTimeout = null
+            val pending = pendingVideoStartResult
+            pendingVideoStartResult = null
+            pendingVideoStartKind = null
+            try {
+                pending?.success(success)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun armPendingVideoTimeout() {
+        pendingVideoTimeout?.let { relayMainHandler.removeCallbacks(it) }
+        val runnable = Runnable { completePendingVideoStart(false) }
+        pendingVideoTimeout = runnable
+        relayMainHandler.postDelayed(runnable, 15000)
+    }
+
+    // Relay share: MediaProjection consent result. super FIRST
+    // so Flutter plugins keep receiving their activity results
+    // (image_picker and friends depend on it) — only our own
+    // request code is handled here. On consent, the token goes
+    // to RelayCaptureService (which goes foreground before
+    // getMediaProjection) and the pending Dart result completes
+    // from the service's started/failed callback; on denial it
+    // completes false at once.
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != relayProjectionRequestCode) return
+        if (resultCode == Activity.RESULT_OK && data != null) {
+            armPendingVideoTimeout()
+            val started = RelayCaptureService.startScreen(
+                this,
+                resultCode,
+                data,
+                pendingScreenQuality,
+            )
+            if (!started) completePendingVideoStart(false)
+        } else {
+            completePendingVideoStart(false)
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Picture-in-picture (channel "burak/pip", v1.4.13).
@@ -557,6 +716,108 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        // Relay share capture (channels "tabut/relay" +
+        // "tabut/relay_frames"). Dart owns the relay WebSocket
+        // and E2E encryption; this side only captures raw
+        // JPEG/PCM frames (RelayCaptureService) and plays raw
+        // PCM (RelayAudioPlayer). startScreen shows the system
+        // MediaProjection consent dialog and completes true
+        // only when capture actually starts (see
+        // onActivityResult + relayFrameListener); denial,
+        // failure and timeout all complete false. Every other
+        // method answers true/false and never throws to Dart.
+        RelayCaptureService.listener = relayFrameListener
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "tabut/relay")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startScreen" -> {
+                        val quality = call.argument<String>("quality") ?: "720"
+                        when {
+                            RelayCaptureService.isScreenRunning -> result.success(true)
+                            pendingVideoStartResult != null -> result.success(false)
+                            else -> {
+                                pendingVideoStartResult = result
+                                pendingVideoStartKind = "screen"
+                                pendingScreenQuality = quality
+                                try {
+                                    val projectionManager = getSystemService(
+                                        Context.MEDIA_PROJECTION_SERVICE,
+                                    ) as MediaProjectionManager
+                                    startActivityForResult(
+                                        projectionManager.createScreenCaptureIntent(),
+                                        relayProjectionRequestCode,
+                                    )
+                                } catch (_: Exception) {
+                                    completePendingVideoStart(false)
+                                }
+                            }
+                        }
+                    }
+                    "stopScreen" -> {
+                        result.success(RelayCaptureService.stopScreen())
+                    }
+                    "startCamera" -> {
+                        val facing = call.argument<String>("facing") ?: "front"
+                        val quality = call.argument<String>("quality") ?: "480"
+                        when {
+                            RelayCaptureService.isCameraRunning -> result.success(true)
+                            pendingVideoStartResult != null -> result.success(false)
+                            else -> {
+                                pendingVideoStartResult = result
+                                pendingVideoStartKind = "camera"
+                                armPendingVideoTimeout()
+                                val started = RelayCaptureService.startCamera(
+                                    this,
+                                    facing,
+                                    quality,
+                                )
+                                if (!started) completePendingVideoStart(false)
+                            }
+                        }
+                    }
+                    "stopCamera" -> {
+                        result.success(RelayCaptureService.stopCamera())
+                    }
+                    "switchCamera" -> {
+                        result.success(RelayCaptureService.switchCamera())
+                    }
+                    "setMicEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        result.success(
+                            RelayCaptureService.setMicEnabled(this, enabled),
+                        )
+                    }
+                    "playAudio" -> {
+                        val data = call.argument<ByteArray>("data")
+                        result.success(
+                            if (data == null) false else RelayAudioPlayer.play(data),
+                        )
+                    }
+                    "stopAudio" -> {
+                        result.success(RelayAudioPlayer.stop())
+                    }
+                    "stopAll" -> {
+                        RelayAudioPlayer.stop()
+                        result.success(RelayCaptureService.stopAll())
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "tabut/relay_frames")
+            .setStreamHandler(
+                object : EventChannel.StreamHandler {
+                    override fun onListen(
+                        arguments: Any?,
+                        events: EventChannel.EventSink?,
+                    ) {
+                        relayEventSink = events
+                    }
+
+                    override fun onCancel(arguments: Any?) {
+                        relayEventSink = null
+                    }
+                },
+            )
         // Headset + low-RAM (channel "burak/audio", v2.6.4).
         // isHeadsetConnected: OS-level truth from
         // AudioManager.getDevices(GET_DEVICES_OUTPUTS) — wired

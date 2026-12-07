@@ -1,10 +1,10 @@
 // Location: lib/screens/share_screen.dart
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../services/chat_service.dart';
@@ -17,7 +17,8 @@ import '../widgets/responsive.dart';
 /// Screen Share + Camera Share from inside an inbox, WITHOUT a
 /// call.
 ///
-/// Real WebRTC (ShareService). v1.7.9: BOTH shares carry a mic
+/// Relay share (ShareService, v2.8.0 — encrypted JPEG frames
+/// over Tabut's own relay, no LiveKit). v1.7.9: BOTH shares carry a mic
 /// audio track as well as video — the mic is an opt-in toggle
 /// (OFF by default) on both shares, for host and viewer. The
 /// old separate Microphone kind (v1.7.6) is gone: it lives
@@ -45,7 +46,7 @@ import '../widgets/responsive.dart';
 /// v1.7.6:
 /// * No more 1 s whole-screen rebuild: the old `_clock` called
 ///   setState() every second, rebuilding the entire ListView AND
-///   the RTCVideoView on every elapsed tick. Only the timer text
+///   the video view on every elapsed tick. Only the timer text
 ///   rebuilds now (ValueListenableBuilder on ShareService.elapsed).
 /// * Animated: fade+slide entry (see [route]), a pulsing LIVE
 ///   dot, a viewer-joined/left chip that slides in and out, and
@@ -172,7 +173,7 @@ class _ShareScreenState extends State<ShareScreen> {
 
   bool get _isCamera => _effectiveKind == ShareKind.camera;
 
-  /// Viewer is live but no remote track has arrived yet — the old
+  /// Viewer is live but no remote frame has arrived yet — the old
   /// black box. Shows "Connecting…" instead of pretending it works.
   bool get _waitingForMedia => _live && _isViewer && !_service.remoteTrackSeen;
 
@@ -413,6 +414,21 @@ class _ShareScreenState extends State<ShareScreen> {
     );
   }
 
+  /// One relay JPEG frame as an image (v2.8.0 — replaces
+  /// RTCVideoView). [mirror] flips my own camera preview like
+  /// a selfie mirror; the other side always sees the true
+  /// frame. gaplessPlayback keeps the previous frame on screen
+  /// while the next JPEG decodes, so the picture never blinks.
+  Widget _frameImage(Uint8List frame, {bool mirror = false}) {
+    final image = Image.memory(
+      frame,
+      fit: BoxFit.contain,
+      gaplessPlayback: true,
+    );
+    if (!mirror) return image;
+    return Transform.scale(scaleX: -1, child: image);
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -426,21 +442,25 @@ class _ShareScreenState extends State<ShareScreen> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              if (_service.renderersReady &&
-                  ((!_isViewer && _service.localRenderer.srcObject != null) ||
-                      (_isViewer && _service.remoteRenderer.srcObject != null)))
-                RTCVideoView(
-                  _isViewer ? _service.remoteRenderer : _service.localRenderer,
-                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-                  mirror: !_isViewer && widget.kind == ShareKind.camera,
-                )
-              else
-                const Center(
-                  child: Text(
-                    'Connecting…',
-                    style: TextStyle(color: Colors.white54),
-                  ),
-                ),
+              ValueListenableBuilder<Uint8List?>(
+                valueListenable: _isViewer
+                    ? _service.remoteFrame
+                    : _service.localFrame,
+                builder: (context, frame, _) {
+                  if (frame == null) {
+                    return const Center(
+                      child: Text(
+                        'Connecting…',
+                        style: TextStyle(color: Colors.white54),
+                      ),
+                    );
+                  }
+                  return _frameImage(
+                    frame,
+                    mirror: !_isViewer && widget.kind == ShareKind.camera,
+                  );
+                },
+              ),
               Positioned(
                 top: 12,
                 left: 12,
@@ -511,8 +531,8 @@ class _ShareScreenState extends State<ShareScreen> {
               // One short status line per state — only this line
               // rebuilds on the elapsed tick (v1.7.6).
               Center(child: _statusLine()),
-              // v1.9.2 — auto-reconnect: "Reconnecting…" while ICE
-              // restarts after a network drop (Wi-Fi → mobile data).
+              // v1.9.2 — auto-reconnect: "Reconnecting…" while the
+              // relay socket reconnects after a network drop.
               _reconnectBanner(),
               // v1.7.6 — viewer-joined / viewer-left transition
               // (host only): the chip slides + fades in when a
@@ -905,14 +925,13 @@ class _ShareScreenState extends State<ShareScreen> {
 
   /// v1.9.1 — two-way viewer: small picture-in-picture for the
   /// other side's camera (host: the watching viewer's video;
-  /// viewer: my own camera). The renderer rebuilds itself when
-  /// its stream attaches (RTCVideoRenderer is a ValueNotifier),
-  /// so a track arriving after the PiP appears still shows.
-  /// [mirror] is true for my own camera (selfie), false for the
-  /// other side (like a call). [showMic] adds the viewer's mic
-  /// dot on the host PiP.
+  /// viewer: my own camera). The frame notifier rebuilds the
+  /// PiP on every relay frame, so video arriving after the PiP
+  /// appears still shows. [mirror] is true for my own camera
+  /// (selfie), false for the other side (like a call).
+  /// [showMic] adds the viewer's mic dot on the host PiP.
   Widget _pip(
-    RTCVideoRenderer renderer, {
+    ValueNotifier<Uint8List?> frameNotifier, {
     bool mirror = false,
     bool showMic = false,
   }) {
@@ -928,10 +947,10 @@ class _ShareScreenState extends State<ShareScreen> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          ValueListenableBuilder<RTCVideoValue>(
-            valueListenable: renderer,
-            builder: (context, _, _) {
-              if (renderer.srcObject == null) {
+          ValueListenableBuilder<Uint8List?>(
+            valueListenable: frameNotifier,
+            builder: (context, frame, _) {
+              if (frame == null) {
                 return const Center(
                   child: Icon(
                     Icons.videocam_rounded,
@@ -940,11 +959,7 @@ class _ShareScreenState extends State<ShareScreen> {
                   ),
                 );
               }
-              return RTCVideoView(
-                renderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-                mirror: mirror,
-              );
+              return _frameImage(frame, mirror: mirror);
             },
           ),
           if (showMic)
@@ -975,13 +990,13 @@ class _ShareScreenState extends State<ShareScreen> {
   }
 
   Widget _previewBox(ColorScheme scheme, bool isScreen) {
-    // Only build a video view once its renderer is initialised —
-    // an uninitialised renderer in RTCVideoView closed the app.
+    // v2.8.0 relay: the preview is the latest JPEG frame from
+    // ShareService (localFrame on the host, remoteFrame on the
+    // viewer), rebuilt per frame by ValueListenableBuilder.
     // v1.4.18: contain fit (whole frame visible, no crop) +
     // tap to go fullscreen + an explicit fullscreen button.
-    final showLocal = _live && !_isViewer && _service.renderersReady;
-    final showRemote =
-        _live && _isViewer && _service.renderersReady && !_waitingForMedia;
+    final showLocal = _live && !_isViewer;
+    final showRemote = _live && _isViewer && !_waitingForMedia;
     return GestureDetector(
       onTap: (_live && (showLocal || showRemote)) ? _toggleFullscreen : null,
       child: Container(
@@ -995,15 +1010,37 @@ class _ShareScreenState extends State<ShareScreen> {
           fit: StackFit.expand,
           children: [
             if (showLocal)
-              RTCVideoView(
-                _service.localRenderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-                mirror: widget.kind == ShareKind.camera,
+              ValueListenableBuilder<Uint8List?>(
+                valueListenable: _service.localFrame,
+                builder: (context, frame, _) {
+                  if (frame == null) {
+                    return const Center(
+                      child: Text(
+                        'Connecting…',
+                        style: TextStyle(color: Colors.white54),
+                      ),
+                    );
+                  }
+                  return _frameImage(
+                    frame,
+                    mirror: widget.kind == ShareKind.camera,
+                  );
+                },
               )
             else if (showRemote)
-              RTCVideoView(
-                _service.remoteRenderer,
-                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+              ValueListenableBuilder<Uint8List?>(
+                valueListenable: _service.remoteFrame,
+                builder: (context, frame, _) {
+                  if (frame == null) {
+                    return const Center(
+                      child: Text(
+                        'Connecting…',
+                        style: TextStyle(color: Colors.white54),
+                      ),
+                    );
+                  }
+                  return _frameImage(frame);
+                },
               )
             else
               Center(
@@ -1041,9 +1078,9 @@ class _ShareScreenState extends State<ShareScreen> {
                   ],
                 ),
               ),
-            // v1.7.9: host turned the camera off — the video
-            // track is disabled (black frame), so say so plainly
-            // instead of looking broken. Audio keeps flowing.
+            // v1.7.9: host turned the camera off — no frames
+            // arrive, so say so plainly instead of looking
+            // broken. Audio keeps flowing.
             if (_live && !_isViewer && _isCamera)
               ValueListenableBuilder<bool>(
                 valueListenable: _service.cameraEnabled,
@@ -1099,7 +1136,7 @@ class _ShareScreenState extends State<ShareScreen> {
                   valueListenable: _service.viewerVideoOn,
                   builder: (context, videoOn, _) {
                     if (!videoOn) return const SizedBox.shrink();
-                    return _pip(_service.viewerRenderer, showMic: true);
+                    return _pip(_service.viewerFrame, showMic: true);
                   },
                 ),
               ),
@@ -1111,7 +1148,7 @@ class _ShareScreenState extends State<ShareScreen> {
                   valueListenable: _service.joinCameraEnabled,
                   builder: (context, camOn, _) {
                     if (!camOn) return const SizedBox.shrink();
-                    return _pip(_service.guestRenderer, mirror: true);
+                    return _pip(_service.guestFrame, mirror: true);
                   },
                 ),
               ),
