@@ -46,14 +46,20 @@ class CallForegroundService : Service() {
                 // to keep using the camera. Without the camera type
                 // the video sender could lose camera access when
                 // PiP closed, so the peer saw a frozen / black frame
-                // while the audio kept going. CAMERA needs API 29+,
-                // MICROPHONE API 30+ — both are guarded, and the
-                // manifest declares phoneCall|camera|microphone plus
-                // the FOREGROUND_SERVICE_MICROPHONE permission.
+                // while the audio kept going. v2.6.8: CAMERA and
+                // MICROPHONE types BOTH appeared in API 30 (R) — the
+                // old code OR'd CAMERA in unguarded inside this
+                // API 29+ branch while the comment claimed both
+                // were guarded. On API 29 only phoneCall exists, so
+                // both bits are added only on R+ (camera/mic
+                // access is not FGS-type-gated on Q, so dropping
+                // them there loses nothing). The manifest declares
+                // phoneCall|camera|microphone plus the
+                // FOREGROUND_SERVICE_MICROPHONE permission.
                 var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
                 startForeground(
                     NOTIFICATION_ID,

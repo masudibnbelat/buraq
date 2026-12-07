@@ -139,6 +139,22 @@
          at install — without it the native calls throw and the
          call falls back to the plugin's speakerphone default. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Bluetooth headsets (v2.6.8): MainActivity's headset
+         receiver listens for BluetoothHeadset.ACTION_CONNECTION_
+         STATE_CHANGED. For apps targeting API 31+ that broadcast
+         requires BLUETOOTH_CONNECT (a runtime permission on 31+ —
+         declaring it here only makes the grant possible; the
+         runtime request itself is still owed), and on API 30 and
+         below it requires the legacy BLUETOOTH permission
+         (normal, granted at install). The AudioManager calls
+         themselves (getDevices, setCommunicationDevice,
+         startBluetoothSco) need only MODIFY_AUDIO_SETTINGS, and
+         nothing here scans or advertises, so BLUETOOTH_SCAN /
+         BLUETOOTH_ADVERTISE are deliberately NOT declared. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- In-app update: install the downloaded APK (sideloaded app).
          Android asks once to allow "Install unknown apps" for Tabut. -->

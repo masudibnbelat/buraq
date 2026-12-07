@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
@@ -256,16 +258,7 @@ Future<void> main() async {
     // Firebase absent (no google-services.json / no Play services):
     // the app still works — socket + local notifications as before.
   }
-  // v2.0.7 — LiveKit once at startup, before any share room is
-  // opened: it wires the native WebRTC audio session. Cheap, and
-  // without it the first Room.connect pays the setup cost (or
-  // fails on some devices). Calls still use raw flutter_webrtc.
-  try {
-    await LiveKitClient.initialize();
-  } catch (_) {
-    // A failed init must not block the app — share will report
-    // its own error when opened, everything else works.
-  }
+  // v2.6.8 — LiveKit init now runs after runApp below (see there).
   // v1.6.24: the saved theme loads BEFORE the loading screen, so
   // the splash follows it — dark = dark bg + white logo, light =
   // white bg + black logo. Same store ThemeController.load() uses
@@ -280,6 +273,23 @@ Future<void> main() async {
           WidgetsBinding.instance.platformDispatcher.platformBrightness ==
               Brightness.dark);
   runApp(_LoadingApp(isDark: loadingIsDark));
+  // v2.0.7 — LiveKit once at startup, before any share room is
+  // opened: it wires the native WebRTC audio session. Calls still
+  // use raw flutter_webrtc.
+  // v2.6.8 — AFTER runApp, not before it: the init builds the
+  // native WebRTC factory (first load of the native library),
+  // which used to delay the loading screen itself. It still runs
+  // before auth init, so it always finishes long before any share
+  // room can start — same ordering guarantee, just off the
+  // first-frame path. Without it the first Room.connect pays the
+  // setup cost (or fails on some devices), so it stays awaited,
+  // never dropped.
+  try {
+    await LiveKitClient.initialize();
+  } catch (_) {
+    // A failed init must not block the app — share will report
+    // its own error when opened, everything else works.
+  }
   await Future.wait([
     AuthService.instance.init(),
     AppLockService.instance.init(),
@@ -847,6 +857,21 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     });
   }
 
+  /// True when this phone has the Android 14+ full-screen-intent
+  /// permission to ask for (v2.6.8, API 34). Fail-open (true) when
+  /// the version cannot be read, so the prompt is never silently
+  /// skipped on a phone that has the permission; false only on a
+  /// known pre-14 Android or a non-Android platform.
+  Future<bool> _supportsFullScreenIntentPermission() async {
+    try {
+      if (!Platform.isAndroid) return false;
+      final info = await DeviceInfoPlugin().androidInfo;
+      return info.version.sdkInt >= 34;
+    } catch (_) {
+      return true;
+    }
+  }
+
   /// Notification permissions + the one-time full-screen-intent
   /// prompt (v1.6.0, item 9). On Android 14+ a closed-app call
   /// only rings full-screen when the user granted the
@@ -863,6 +888,21 @@ class _SignalCloneAppState extends State<SignalCloneApp>
     _fsiPromptRunning = true;
     try {
       if (!_loggedIn) {
+        unawaited(
+          NotificationService.instance.requestPermissions(
+            includeFullScreenIntent: false,
+          ),
+        );
+        return;
+      }
+      // v2.6.8: the full-screen-intent permission exists only on
+      // Android 14+ (API 34) — below that the plugin's request is
+      // a no-op and there is no Settings page to open, so showing
+      // the "On Android 14 and newer..." dialog would send the
+      // user to a dead end ("Open Settings" does nothing). Skip
+      // the dialog AND leave the one-time flag unset, so a user
+      // who later upgrades to Android 14 still gets asked.
+      if (!await _supportsFullScreenIntentPermission()) {
         unawaited(
           NotificationService.instance.requestPermissions(
             includeFullScreenIntent: false,

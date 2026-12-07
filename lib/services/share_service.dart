@@ -399,11 +399,13 @@ class ShareService {
   }
 
   /// Android SDK level (v2.6.6, "burak/share" getSdkInt).
-  /// Decides whether the foreground service must start BEFORE
-  /// the capture (Android 14+) or can start right after the
-  /// track is published (below 14 — see [_publishLocal]).
-  /// Unknown (channel missing) fails safe to 34, i.e. the
-  /// strict pre-capture service, never the deferred one.
+  /// Decides whether the CAMERA foreground service must start
+  /// BEFORE the capture (Android 14+) or can start right after
+  /// the track is published (below 14 — see [_publishLocal]).
+  /// Screen shares always start the service first, on every
+  /// SDK (v2.6.7 regression fix). Unknown (channel missing)
+  /// fails safe to 34, i.e. the strict pre-capture service,
+  /// never the deferred one.
   int _sdkInt = 34;
 
   Future<void> _detectSdkInt() async {
@@ -415,13 +417,20 @@ class ShareService {
     }
   }
 
-  /// Android 14+ needs the foreground service BEFORE the
-  /// capture (getDisplayMedia refuses without it). Below 14
-  /// the service is only for background survival: the capture
-  /// works from the foreground app, so the service can start
+  /// Camera shares only (v2.6.7): Android 14+ needs the
+  /// foreground service BEFORE the capture (getDisplayMedia
+  /// refuses without it). Below 14 the camera capture works
+  /// from the foreground app, so the service can start
   /// right after the track is published (v2.6.6 — on the Go
-  /// phone the pre-capture service start was pure load inside
-  /// the window where the app died).
+  /// phone the pre-capture service start was pure load
+  /// inside the window where the app died; camera share
+  /// proves it works deferred on both test phones).
+  /// SCREEN shares do NOT use this gate any more: 2.6.6
+  /// gated the screen pre-capture start the same way and
+  /// it broke screen share on the realme 7 Pro (SDK 31) —
+  /// getDisplayMedia failed twice with a MediaProjection-
+  /// flavoured error. The screen branch always starts the
+  /// service before the capture now (see _publishLocal).
   bool get _needsServiceFirst => _sdkInt >= 34;
 
   /// The screen-capture grant from [startShare]'s up-front
@@ -754,25 +763,37 @@ class ShareService {
       // waited on; a service that never reaches the
       // foreground fails here with a plain message instead
       // of inside the capture.
-      // v2.6.6 — BELOW 14 the service is NOT needed before
-      // the capture at all (it only guards backgrounding),
-      // so on the Go phone (SDK 30) it starts AFTER the
-      // track is published instead — one less heavy native
-      // step inside the death window. See [_needsServiceFirst].
-      if (_needsServiceFirst) {
-        final serviceStarted = await _startShareService();
-        if (!serviceStarted) {
-          throw ShareException(
-            'Screen share could not start — the system did not '
-            'allow it. Please try again.',
-          );
-        }
-        if (!await _waitForShareServiceForeground()) {
-          throw ShareException(
-            'Screen share could not start — the system did not '
-            'allow it. Please try again.',
-          );
-        }
+      // v2.6.7 — REGRESSION FIX: 2.6.6 gated this start to
+      // SDK >= 34, assuming below 14 the capture works from
+      // the foreground app with no service behind it. It
+      // does NOT on the user's realme 7 Pro (SDK 31): with
+      // the service skipped, getDisplayMedia failed TWICE
+      // with a MediaProjection-flavoured error (the retry
+      // path's message is the proof — it is only reached
+      // after a FOREGROUND/MediaProjection/getDisplayMedia
+      // first failure). Screen share worked on that phone
+      // in <= 2.6.5 with the service running first, so the
+      // service starts before the capture on ALL SDKs
+      // again. This does NOT reopen the Go crash: the Go
+      // death window was the PRE-DIALOG pile-up (session +
+      // room + renderers + service before any dialog), and
+      // 2.6.6's permission-first order + renderers-after-
+      // capture stay in place — the dialog still comes
+      // first, renderers still initialise after the track
+      // exists. This is one lightweight native step, after
+      // the permission, not the old pile-up.
+      final serviceStarted = await _startShareService();
+      if (!serviceStarted) {
+        throw ShareException(
+          'Screen share could not start — the system did not '
+          'allow it. Please try again.',
+        );
+      }
+      if (!await _waitForShareServiceForeground()) {
+        throw ShareException(
+          'Screen share could not start — the system did not '
+          'allow it. Please try again.',
+        );
       }
       // The capture permission was already asked up front in
       // [startShare] (v2.6.6) — the plugin caches the grant
@@ -803,10 +824,10 @@ class ShareService {
         // once more before giving up. Any other error (user
         // revoked the capture, no MediaProjection) is not
         // retryable — it becomes the friendly message below.
-        // v2.6.6: the service restart only runs where a
-        // service is required first (SDK 14+) — below 14
-        // there is no service to restart yet, so the retry
-        // is just a second capture attempt.
+        // v2.6.7 — the service restart runs on ALL SDKs
+        // again (2.6.6 gated it to SDK >= 34; the 7 Pro
+        // regression above is exactly a below-34 capture
+        // failing for want of the service).
         final msg = e.toString();
         final isForegroundError =
             msg.contains('FOREGROUND') ||
@@ -818,11 +839,9 @@ class ShareService {
           );
         }
         print('Tabut share: screen capture failed ($msg) — retrying once');
-        if (_needsServiceFirst) {
-          await _stopShareService();
-          await _startProjectionService();
-          await _waitForShareServiceForeground();
-        }
+        await _stopShareService();
+        await _startProjectionService();
+        await _waitForShareServiceForeground();
         try {
           pub = await local.setScreenShareEnabled(true);
         } catch (_) {
@@ -846,13 +865,10 @@ class ShareService {
       print('Tabut share: renderers initialised');
       localRenderer.srcObject = track.mediaStream;
       _watchLocalVideoEnded(track);
-      if (!_needsServiceFirst) {
-        // v2.6.6 — deferred service (SDK < 14): starts now
-        // that the capture is live. Fire-and-forget — a
-        // failed start must never kill a working share; the
-        // only cost is background survival, as before v1.4.14.
-        unawaited(_startShareService());
-      }
+      // v2.6.7 — no deferred service start here any more:
+      // the service already started (and was waited on)
+      // before the capture, on every SDK, so a second
+      // fire-and-forget start after publish is redundant.
     } else {
       // v2.6.4: camera shares wait for the foreground service
       // too (camera|microphone type) — on Go / low-RAM phones

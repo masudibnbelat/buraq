@@ -99,6 +99,17 @@ class MainActivity : FlutterActivity() {
     private var pendingCameraPermissionResult: MethodChannel.Result? = null
     private val cameraPermissionRequestCode = 9001
 
+    // v2.6.8 — BLUETOOTH_CONNECT request (API 31+): the runtime
+    // permission the headset receiver and AudioManager.getDevices
+    // need before a Bluetooth headset is visible at all (see
+    // requestBluetoothConnect below). Asked at most once per run
+    // so a denial is never nagged; the request code is consumed
+    // in onRequestPermissionsResult and needs no pending result
+    // (a grant takes effect for future getDevices calls and for
+    // the receiver on its own).
+    private val bluetoothPermissionRequestCode = 9002
+    private var bluetoothPermissionAsked = false
+
     // v2.6.4: true when a ring/ringback forced MODE_IN_COMMUNI-
     // CATION for a headset (see playSystemRingtone). Restored
     // to MODE_NORMAL in stopRingtonePlayers — but only when no
@@ -271,6 +282,45 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // v2.6.8 — ask for BLUETOOTH_CONNECT at call start
+    // (channel "burak/audio", called from Dart's
+    // _setupPeerConnection). Below API 31 the permission does not
+    // exist (legacy BLUETOOTH is install-time), and once granted
+    // — or once asked this run — this is a no-op. Without the
+    // grant, AudioManager.getDevices() omits Bluetooth devices
+    // and the BluetoothHeadset broadcast never arrives, so the
+    // headset-wins routing could never see a Bluetooth headset
+    // on API 31+ (the manifest declaration alone only makes a
+    // grant possible). Fire-and-forget: the result answers
+    // nothing to Dart — a grant takes effect for the next
+    // getDevices poll and for the receiver by itself.
+    private fun requestBluetoothConnect(result: MethodChannel.Result) {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ) == PackageManager.PERMISSION_GRANTED ||
+                bluetoothPermissionAsked
+            ) {
+                result.success(true)
+                return
+            }
+            bluetoothPermissionAsked = true
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
+                bluetoothPermissionRequestCode,
+            )
+            result.success(true)
+        } catch (_: Exception) {
+            try {
+                result.success(false)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -281,6 +331,10 @@ class MainActivity : FlutterActivity() {
         // prompts depend on it, so our override must never
         // swallow them.
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // v2.6.8: our own BLUETOOTH_CONNECT request has no pending
+        // result to settle — consume it here so it never falls
+        // through to the camera branch below.
+        if (requestCode == bluetoothPermissionRequestCode) return
         if (requestCode != cameraPermissionRequestCode) return
         val pending = pendingCameraPermissionResult
         pendingCameraPermissionResult = null
@@ -477,11 +531,14 @@ class MainActivity : FlutterActivity() {
                     "isShareServiceForeground" -> {
                         result.success(MediaProjectionService.isForeground)
                     }
-                    // v2.6.6: Android SDK level for Dart — the
-                    // foreground service is only required
-                    // BEFORE the capture on Android 14+; below
-                    // 14 Dart starts it after the track is
-                    // published instead (see ShareService).
+                    // v2.6.6: Android SDK level for Dart.
+                    // v2.6.7 (v2.6.8 audit: still the rule): the
+                    // foreground service is started BEFORE the
+                    // capture on ALL SDKs — the old 2.6.6 split
+                    // (before on 14+, after the track below 14)
+                    // is gone; Dart starts the service first and
+                    // polls isShareServiceForeground (see
+                    // ShareService).
                     "getSdkInt" -> {
                         result.success(Build.VERSION.SDK_INT)
                     }
@@ -563,6 +620,9 @@ class MainActivity : FlutterActivity() {
                     "getAudioState" -> {
                         result.success(audioStateMap())
                     }
+                    "requestBluetoothConnect" -> {
+                        requestBluetoothConnect(result)
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -582,9 +642,18 @@ class MainActivity : FlutterActivity() {
                 addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
             }
             try {
-                applicationContext.registerReceiver(
+                // v2.6.8: explicit RECEIVER_NOT_EXPORTED — Android
+                // 13 (API 33) added the flag, and target 34+ throws
+                // SecurityException for a dynamic receiver registered
+                // without one (non-system broadcasts). All three
+                // actions here are system broadcasts, so
+                // not-exported still receives them; ContextCompat
+                // backports the flag below API 33.
+                ContextCompat.registerReceiver(
+                    applicationContext,
                     headsetReceiver,
                     headsetFilter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
                 )
             } catch (_: Exception) {
             }

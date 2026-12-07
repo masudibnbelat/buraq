@@ -1652,6 +1652,13 @@ class CallService {
   /// route. Returns (wired, bluetooth), or null when the native
   /// channel is unavailable (old build) so the caller can fall
   /// back to the webrtc scan. Never throws.
+  ///
+  /// v2.6.8 — the bluetooth half of this answer is empty on
+  /// API 31+ until the BLUETOOTH_CONNECT runtime permission is
+  /// granted (see [_requestBluetoothConnect]): getDevices hides
+  /// BT devices without it. So a call that starts without the
+  /// grant can never see a Bluetooth headset here, however the
+  /// native channel is asked.
   Future<(bool, bool)?> _nativeHeadset() async {
     try {
       final result = await _audioChannel
@@ -1661,6 +1668,19 @@ class CallService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Ask the OS for BLUETOOTH_CONNECT (v2.6.8, "burak/audio").
+  /// API 31+ only — native no-ops below 31, when already
+  /// granted, or when already asked this run, so this is safe
+  /// to call on every call setup. Without the grant the BT
+  /// headset is invisible to getDevices and its broadcast never
+  /// arrives, so the headset-wins routing could never fire for
+  /// Bluetooth. Never throws; the answer is fire-and-forget.
+  Future<void> _requestBluetoothConnect() async {
+    try {
+      await _audioChannel.invokeMethod<bool>('requestBluetoothConnect');
+    } catch (_) {}
   }
 
   /// Which headset is connected right now (v1.4.21), or null.
@@ -2170,6 +2190,15 @@ class CallService {
   }
 
   Future<void> _setupPeerConnection() async {
+    // v2.6.8: ask for BLUETOOTH_CONNECT before the mic/camera
+    // prompts (API 31+ only; native no-ops below 31, when
+    // already granted, or when already asked this run). Every
+    // call path — outgoing, accept, rejoin — comes through
+    // here, so this is the one place the grant can be earned
+    // before the route is chosen below. Fire-and-forget: the
+    // dialog answers nothing to Dart; a grant takes effect for
+    // the next getDevices poll and for the headset receiver.
+    unawaited(_requestBluetoothConnect());
     await _ensureLocalMedia();
     if (_localStream == null) {
       // The call ended while the camera was starting (decline /
