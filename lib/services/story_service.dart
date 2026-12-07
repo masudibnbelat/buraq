@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
@@ -5,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/api_config.dart';
 import 'api_client.dart';
@@ -65,6 +67,22 @@ class ServerStory {
   final String visibility; // 'friends' | 'specific' (no public)
   final int viewCount;
   final bool viewedByMe;
+
+  /// Inverse of [fromJson] — for the offline feed cache (v2.7.1).
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'author_username': authorUsername,
+    'author_display_name': authorDisplayName,
+    'author_has_avatar': authorHasAvatar,
+    'kind': kind,
+    'text': text,
+    'media_url': mediaUrl,
+    'created_at': createdAt.millisecondsSinceEpoch ~/ 1000,
+    'expires_at': expiresAt.millisecondsSinceEpoch ~/ 1000,
+    'visibility': visibility,
+    'view_count': viewCount,
+    'viewed_by_me': viewedByMe,
+  };
 
   bool get isExpired => DateTime.now().isAfter(expiresAt);
 
@@ -148,6 +166,45 @@ class StoryService {
         .toList();
   }
 
+  // -- Offline feed cache (v2.7.1) ----------------------------------
+  //
+  // The feed list itself is small JSON in SharedPreferences — the
+  // media lives in the cache dir. Saved on every successful fetch;
+  // read back when the server is unreachable, so the stories tab
+  // still lists stories offline and tapping one plays from the
+  // on-disk cache. Expired entries are dropped on read, so a
+  // stale list can never show a dead story.
+
+  static const _feedCacheKey = 'stories_feed_cache_v1';
+
+  static Future<void> saveFeedCache(List<ServerStory> stories) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _feedCacheKey,
+        jsonEncode(stories.map((s) => s.toJson()).toList()),
+      );
+    } catch (_) {
+      // Cache is best-effort — a prefs failure must never break
+      // the feed itself.
+    }
+  }
+
+  static Future<List<ServerStory>> loadFeedCache() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_feedCacheKey);
+      if (raw == null || raw.isEmpty) return <ServerStory>[];
+      final list = jsonDecode(raw) as List;
+      return list
+          .map((e) => ServerStory.fromJson(e as Map<String, dynamic>))
+          .where((s) => s.id.isNotEmpty && !s.isExpired)
+          .toList();
+    } catch (_) {
+      return <ServerStory>[];
+    }
+  }
+
   /// Post a story. For photo/video pass the [mediaId] from
   /// `ApiClient.uploadMedia` (kind image|video) — the server claims
   /// that upload into the story (it does NOT use the download-once
@@ -228,12 +285,16 @@ class StoryService {
   // Story media is immutable per id (a story is never edited), so
   // no freshness window is needed — same bytes for the id, forever.
   // Photos: memory (last 8, LRU) + disk. Videos: disk only (too
-  // big for memory). Disk lives in the temp dir (`story_media/`),
-  // so the OS may evict it — a miss just re-downloads. No new
-  // dependency: only http + path_provider, both already in pubspec.
-  // The cache is static because StoryService is constructed fresh
-  // at every call site (thumb, viewer) — an instance field would
-  // never be shared between them.
+  // big for memory). Disk lives in the app-private documents dir
+  // (`story_media/`, v2.7.1 — it used to be the temp dir, which
+  // the OS may evict; the documents dir survives until the app is
+  // uninstalled, which is what offline stories need). It is
+  // internal storage, never scanned by MediaStore, so no story
+  // photo/video can ever appear in the gallery and no other app
+  // can read it. No new dependency: only http + path_provider,
+  // both already in pubspec. The cache is static because
+  // StoryService is constructed fresh at every call site (thumb,
+  // viewer) — an instance field would never be shared between them.
 
   /// Last 8 photo byte-arrays, insertion-ordered (oldest first).
   static final LinkedHashMap<String, Uint8List> _photoMem =
@@ -248,9 +309,52 @@ class StoryService {
   static String _safeId(String id) =>
       id.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
 
+  /// App-private cache dir for story media (v2.7.1): the
+  /// documents dir, NOT the temp dir and NEVER a gallery-visible
+  /// location. Internal storage is never scanned by MediaStore.
+  static Future<Directory> _cacheDir() async {
+    final doc = await getApplicationDocumentsDirectory();
+    return Directory('${doc.path}/story_media');
+  }
+
   static Future<File> _cacheFile(ServerStory story, String ext) async {
-    final dir = await getTemporaryDirectory();
-    return File('${dir.path}/story_media/${_safeId(story.id)}$ext');
+    final dir = await _cacheDir();
+    return File('${dir.path}/${_safeId(story.id)}$ext');
+  }
+
+  /// One-time move of the old temp-dir cache (v2.7.0 and earlier)
+  /// into the documents-dir cache (v2.7.1). Runs once per process,
+  /// best-effort, never throws — leftover temp files are simply
+  /// abandoned to the OS eviction if the move fails.
+  static bool _legacyCacheMigrated = false;
+
+  static Future<void> _migrateLegacyCache() async {
+    if (_legacyCacheMigrated) return;
+    _legacyCacheMigrated = true;
+    try {
+      final tmp = await getTemporaryDirectory();
+      final oldDir = Directory('${tmp.path}/story_media');
+      if (!await oldDir.exists()) return;
+      final newDir = await _cacheDir();
+      await newDir.create(recursive: true);
+      await for (final e in oldDir.list()) {
+        if (e is! File) continue;
+        final name = e.path.split('/').last;
+        if (!name.endsWith('.bin') &&
+            !name.endsWith('.mp4') &&
+            !name.endsWith('.part')) {
+          continue;
+        }
+        final dest = File('${newDir.path}/$name');
+        try {
+          if (await dest.exists()) {
+            await e.delete();
+          } else {
+            await e.rename(dest.path);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
   }
 
   /// Partial download for one story (v2.5.0): bytes already fetched
@@ -625,7 +729,7 @@ class StoryService {
     }
   }
 
-  /// Cached video file for a story (temp `story_media/<id>.mp4`).
+  /// Cached video file for a story (app-private `story_media/<id>.mp4`).
   /// The file is the cache: it is NOT deleted when the viewer
   /// closes, so reopening the story plays at once, no download.
   Future<File> storyMediaFile(
@@ -648,15 +752,169 @@ class StoryService {
     return _downloadToFile(token, story, '.mp4', onProgress: onProgress);
   }
 
+  // -- Background prefetch (v2.7.1) --------------------------------
+  //
+  // The user asked for GitHub-app-download behaviour: as soon as
+  // the app opens, every story — friends' and their own — downloads
+  // in the background into app-private storage, so tapping any
+  // story opens instantly, every time, even offline, even after
+  // the app was killed and reopened. The prefetch lives in this
+  // service, not in any widget's State, so it keeps running when
+  // the user navigates away from the stories screen.
+  //
+  // Rules: photos first, then videos (feed order inside each
+  // kind) — photos are small and the common tap target; a big
+  // video must never sit in front of them. Strictly sequential —
+  // one download at a time, so an interactive viewer download
+  // always has a free slot (the global cap is 2, see
+  // _fetchToFileWithSlot) and the prefetch can never starve a
+  // tap. A story already being prefetched shares its in-flight
+  // future with the viewer (see _downloadToFile), so tapping it
+  // mid-prefetch costs no second download. Each item is
+  // best-effort: a failure is swallowed, the viewer downloads
+  // that item on demand as today, and no prefetch error is ever
+  // shown to the user. No setting, no toggle, no Wi-Fi-only mode.
+
+  /// Prefetch run guard — the app-open trigger, the feed refresh
+  /// and the stories tab can all ask at once; one run serves them
+  /// all, and a second call while a run is live just waits for it.
+  static Future<void>? _prefetchRun;
+
+  /// Prefetch every story in the current feed. Fetches the feed
+  /// itself; offline (or server unreachable) it just returns —
+  // the media already cached stays playable, and the next feed
+  // load retries.
+  static Future<void> prefetchFeedStories(String token) async {
+    await _migrateLegacyCache();
+    List<ServerStory> stories;
+    try {
+      stories = await StoryService().fetchFeed(token);
+    } catch (_) {
+      return;
+    }
+    await prefetchStories(token, stories);
+  }
+
+  /// Prefetch the media of [stories]. Safe to call repeatedly —
+  /// cached items are skipped, and a run already in progress is
+  /// shared instead of started twice.
+  static Future<void> prefetchStories(String token, List<ServerStory> stories) {
+    final existing = _prefetchRun;
+    if (existing != null) return existing;
+    final run = _prefetchStories(token, stories);
+    _prefetchRun = run;
+    unawaited(
+      run.whenComplete(() {
+        if (identical(_prefetchRun, run)) _prefetchRun = null;
+      }),
+    );
+    return run;
+  }
+
+  static Future<void> _prefetchStories(
+    String token,
+    List<ServerStory> stories,
+  ) async {
+    final wanted = stories
+        .where((s) => !s.isExpired && s.kind != 'text' && s.id.isNotEmpty)
+        .toList();
+    final photos = wanted.where((s) => s.kind == 'photo').toList();
+    final videos = wanted.where((s) => s.kind == 'video').toList();
+    for (final s in [...photos, ...videos]) {
+      try {
+        if (await _isCached(s)) continue;
+        await _downloadToFile(token, s, s.kind == 'video' ? '.mp4' : '.bin');
+      } catch (_) {
+        // Swallowed by design — one failed item never stops the
+        // rest, and the viewer downloads it on demand.
+      }
+    }
+    // Lazily drop cached media for stories that are gone (expired
+    // or no longer in the feed) so the cache does not grow forever.
+    await _evictStaleCache(wanted.map((s) => s.id).toSet());
+  }
+
+  /// True when the finished cache file for [story] exists and
+  /// holds bytes (a 0-byte file is a failed download, not a story).
+  /// A partial download does NOT count as cached — prefetching it
+  /// resumes from the kept .part file instead of skipping it.
+  static Future<bool> _isCached(ServerStory story) async {
+    final ext = story.kind == 'video' ? '.mp4' : '.bin';
+    try {
+      final file = await _cacheFile(story, ext);
+      return await file.exists() && await file.length() > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Seed the cache with a story just posted from this phone: the
+  /// uploaded bytes already sit in a local file, so copying them
+  /// into the cache means the own story opens instantly from the
+  /// local file instead of re-downloading its own upload. No-op
+  /// for text stories and for missing files; never throws.
+  static Future<void> seedCachedMedia(ServerStory story, File localFile) async {
+    if (story.kind == 'text') return;
+    try {
+      if (!await localFile.exists()) return;
+      final ext = story.kind == 'video' ? '.mp4' : '.bin';
+      final dest = await _cacheFile(story, ext);
+      await dest.parent.create(recursive: true);
+      await localFile.copy(dest.path);
+      if (story.kind == 'photo') {
+        final bytes = await dest.readAsBytes();
+        if (bytes.isNotEmpty) _rememberPhoto(story.id, bytes);
+      }
+      print('Tabut story: seeded cache for own story ${story.id}');
+    } catch (_) {}
+  }
+
+  /// Delete cached media whose story is not in [liveIds]. In-flight
+  /// downloads are never touched. Only .bin/.mp4/.part files are
+  /// considered — anything else in the dir is left alone.
+  static Future<void> _evictStaleCache(Set<String> liveIds) async {
+    try {
+      final dir = await _cacheDir();
+      if (!await dir.exists()) return;
+      final liveSafe = liveIds.map(_safeId).toSet();
+      final inFlightIds = _inFlight.keys
+          .map((k) => k.replaceAll(RegExp(r'\.(bin|mp4)$'), ''))
+          .toSet();
+      await for (final e in dir.list()) {
+        if (e is! File) continue;
+        final name = e.path.split('/').last;
+        final m = RegExp(r'^(.+)\.(bin|mp4|part)$').firstMatch(name);
+        if (m == null) continue;
+        final id = m.group(1)!;
+        if (liveSafe.contains(id) || inFlightIds.contains(id)) continue;
+        try {
+          await e.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
   /// Drop one story's cached media (memory + disk). Called when the
-  /// story is deleted; a no-op when nothing is cached.
+  /// story is deleted; a no-op when nothing is cached. The .part
+  /// file is deliberately NOT deleted here — a viewer load failure
+  /// calls this so Retry re-downloads, and the kept prefix is what
+  /// makes the retry resume instead of restarting from byte 0.
   static Future<void> clearCachedMedia(String storyId) async {
     _photoMem.remove(storyId);
     _thumbMem.remove(storyId);
+    final safe = _safeId(storyId);
     try {
-      final dir = await getTemporaryDirectory();
+      final dir = await _cacheDir();
       for (final ext in ['.bin', '.mp4']) {
-        final f = File('${dir.path}/story_media/${_safeId(storyId)}$ext');
+        final f = File('${dir.path}/$safe$ext');
+        if (await f.exists()) await f.delete();
+      }
+    } catch (_) {}
+    // Legacy temp-dir copies (v2.7.0 and earlier) — same treatment.
+    try {
+      final tmp = await getTemporaryDirectory();
+      for (final ext in ['.bin', '.mp4']) {
+        final f = File('${tmp.path}/story_media/$safe$ext');
         if (await f.exists()) await f.delete();
       }
     } catch (_) {}

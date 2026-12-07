@@ -23,6 +23,7 @@ import '../services/media_downloader.dart';
 import '../services/app_updater.dart';
 import '../services/notification_service.dart';
 import '../services/share_service.dart';
+import '../services/story_service.dart';
 import '../theme/app_theme.dart';
 import '../utils/time_format.dart';
 import '../widgets/common.dart';
@@ -137,6 +138,16 @@ class _HomeScreenState extends State<HomeScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_maybeRejoinCall());
       unawaited(_maybeReportStaleShare());
+      // v2.7.1: background story prefetch — Home only mounts when
+      // logged in, so this runs on every app open: friends' and
+      // own stories download into app-private storage, so tapping
+      // any story opens instantly, even offline. Fire-and-forget;
+      // the run guard in StoryService dedupes repeat calls (the
+      // stories tab's feed load triggers it again on refresh).
+      final token = AuthService.instance.token;
+      if (token != null && token.isNotEmpty) {
+        unawaited(StoryService.prefetchFeedStories(token));
+      }
     });
     _pages = <Widget>[
       ChatListPage(

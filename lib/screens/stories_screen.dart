@@ -196,9 +196,26 @@ class _FeedAuthor {
 
 /// Shared feed loading (one copy for StoryRow and StoryTabScreen):
 /// groups server stories by author, feed order, newest first in
-/// each group. Throws when the server is unreachable.
+/// each group. On success the feed is persisted for offline starts
+/// and its media is prefetched in the background (v2.7.1, both
+/// fire-and-forget — neither blocks the feed itself). When the
+/// server is unreachable the last fetched feed is used instead,
+/// so the stories tab still lists stories offline and tapping one
+/// plays from the on-disk cache. Returns an empty list when the
+/// server is unreachable and nothing was ever cached.
 Future<List<_FeedAuthor>> fetchFeedAuthors(String token) async {
-  final feed = await StoryService().fetchFeed(token);
+  List<ServerStory> feed;
+  try {
+    feed = await StoryService().fetchFeed(token);
+    // v2.7.1: persist for offline starts + prefetch media in the
+    // background. Both fire-and-forget — neither blocks the feed.
+    unawaited(StoryService.saveFeedCache(feed));
+    unawaited(StoryService.prefetchStories(token, feed));
+  } catch (_) {
+    // Server unreachable: last fetched feed (v2.7.1) — the tab
+    // still lists stories and tapping one plays from cache.
+    feed = await StoryService.loadFeedCache();
+  }
   final grouped = <String, _FeedAuthor>{};
   final order = <String>[];
   for (final s in feed) {
@@ -1021,13 +1038,18 @@ class StoryComposer {
           bytes: bytes,
         );
         final audience = await _audienceFor(visibility, visibleTo);
-        await StoryService().createStory(
+        final posted = await StoryService().createStory(
           token: token,
           kind: _serverKind(kind),
           visibility: _serverVisibility(visibility),
           visibleTo: audience,
           mediaId: uploaded.$1,
         );
+        // v2.7.1: the uploaded bytes already sit in a local file —
+        // seed the cache with them so this story opens instantly
+        // from the local file instead of re-downloading its own
+        // upload.
+        await StoryService.seedCachedMedia(posted, File(storyPath));
         onChanged();
         return;
       } catch (_) {}
@@ -1203,8 +1225,11 @@ class _StoryRowState extends State<StoryRow> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            _StoryViewer(entry: s, onDelete: () => _deleteLocalStory(s)),
+        builder: (_) => _StoryViewer(
+          entries: _stories,
+          initialIndex: _stories.indexWhere((e) => e.id == s.id),
+          onDelete: _deleteLocalStory,
+        ),
       ),
     );
   }
@@ -1593,8 +1618,11 @@ class _StoryTabScreenState extends State<StoryTabScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            _StoryViewer(entry: s, onDelete: () => _deleteLocalStory(s)),
+        builder: (_) => _StoryViewer(
+          entries: _localStories,
+          initialIndex: _localStories.indexWhere((e) => e.id == s.id),
+          onDelete: _deleteLocalStory,
+        ),
       ),
     );
   }
@@ -2612,41 +2640,176 @@ class _ServerPhotoThumbState extends State<_ServerPhotoThumb> {
 enum _AddChoice { text, photo, video }
 
 class _StoryViewer extends StatefulWidget {
-  const _StoryViewer({required this.entry, required this.onDelete});
-  final StoryEntry entry;
-  final VoidCallback onDelete;
+  // v2.6.9: the local viewer used to take a single entry, so it
+  // could never navigate — it now takes the whole local list
+  // with the opened index, like _ServerStoryViewer takes an
+  // author, and tap zones + slide work the same way here.
+  const _StoryViewer({
+    required this.entries,
+    required this.initialIndex,
+    required this.onDelete,
+  });
+  final List<StoryEntry> entries;
+  final int initialIndex;
+  final void Function(StoryEntry entry) onDelete;
 
   @override
   State<_StoryViewer> createState() => _StoryViewerState();
 }
 
-class _StoryViewerState extends State<_StoryViewer> {
+class _StoryViewerState extends State<_StoryViewer>
+    with TickerProviderStateMixin {
+  late int _index;
   VideoPlayerController? _videoCtrl;
   bool _videoReady = false;
+  bool _videoInitializing = false;
+  // v2.6.9: long-press pause (see video GestureDetector) — tap
+  // navigates now, so pause moved to long-press.
+  bool _longPressPaused = false;
+  // v2.6.9: slide navigation — two phases, out then in, driven
+  // by one controller. _slidePhase: 0 idle, 1 sliding out,
+  // 2 sliding in. _sliding blocks re-entrant navigation.
+  late final AnimationController _slideCtrl;
+  int _slidePhase = 0;
+  int _slideDirection = 1;
+  bool _sliding = false;
+
+  StoryEntry get _entry => widget.entries[_index];
 
   @override
   void initState() {
     super.initState();
-    if (widget.entry.kind == StoryKind.video) {
-      _videoCtrl = VideoPlayerController.file(File(widget.entry.filePath))
-        ..initialize().then((_) {
-          if (mounted) {
-            setState(() => _videoReady = true);
-            _videoCtrl!.play();
-          }
-        });
+    _index = widget.initialIndex;
+    _slideCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    );
+    _loadCurrent();
+  }
+
+  /// Start the video for the current entry (local file — fast,
+  /// but initialise can still hang on a bad file, so it is
+  /// capped). The id check drops a stale load: a slow init for
+  /// an entry the user already swiped away from must never mark
+  /// the new entry ready.
+  Future<void> _loadCurrent() async {
+    await _disposeVideo();
+    final s = _entry;
+    if (s.kind != StoryKind.video) return;
+    final c = VideoPlayerController.file(File(s.filePath));
+    _videoCtrl = c;
+    _videoInitializing = true;
+    try {
+      await c.initialize().timeout(const Duration(seconds: 10));
+    } catch (_) {
+    } finally {
+      _videoInitializing = false;
     }
+    if (!mounted || _entry.id != s.id) return;
+    setState(() => _videoReady = true);
+    try {
+      await c.play().timeout(const Duration(seconds: 10));
+    } catch (_) {}
+  }
+
+  /// Dispose the video controller safely: if initialise() is
+  /// still running, wait for it to finish first — disposing
+  /// mid-initialise crashed the viewer black (same guard as
+  /// _ServerStoryViewerState._disposeVideo).
+  Future<void> _disposeVideo() async {
+    final c = _videoCtrl;
+    _videoCtrl = null;
+    _videoReady = false;
+    _longPressPaused = false;
+    if (c == null) return;
+    if (_videoInitializing) {
+      try {
+        await c.initialize().timeout(const Duration(seconds: 10));
+      } catch (_) {}
+    }
+    try {
+      await c.dispose();
+    } catch (_) {}
+  }
+
+  /// Tap navigation (v2.6.9): left half = previous, right half
+  /// = next. At the first item a left tap does nothing (the
+  /// chevron is hidden there too); at the last item a right tap
+  /// closes the viewer — the standard stories behaviour — so the
+  /// user is never stuck on the last item.
+  Future<void> _go(int delta) async {
+    if (_sliding) return;
+    final next = _index + delta;
+    if (next < 0) return;
+    if (next >= widget.entries.length) {
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+    _sliding = true;
+    _slideDirection = delta;
+    _slidePhase = 1;
+    await _slideCtrl.forward(from: 0);
+    if (!mounted) return;
+    // Swap mid-flight: the old video is disposed here, after it
+    // has slid off-screen, so no disposed controller is ever
+    // built during the animation.
+    setState(() => _index = next);
+    _loadCurrent();
+    _slidePhase = 2;
+    await _slideCtrl.forward(from: 0);
+    if (!mounted) return;
+    _slidePhase = 0;
+    _sliding = false;
+  }
+
+  bool get _canTapNavigate => _entry.kind != StoryKind.video || _videoReady;
+
+  void _onTapUp(TapUpDetails details) {
+    if (!_canTapNavigate) return;
+    final w = MediaQuery.of(context).size.width;
+    _go(details.localPosition.dx < w / 2 ? -1 : 1);
+  }
+
+  /// v2.6.9: tap zones + slide. Wraps the viewer body so a tap
+  /// anywhere on the left half goes to the previous story and
+  /// anywhere on the right half to the next. The AppBar and the
+  /// bottom bar sit outside the body, so their buttons keep
+  /// working. The slide is two-phase (out, then in) so the
+  /// outgoing video is disposed only once it is off-screen.
+  Widget _tapNav({required Widget child}) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapUp: _onTapUp,
+      child: AnimatedBuilder(
+        animation: _slideCtrl,
+        builder: (context, child) {
+          final v = _slideCtrl.value;
+          final dx = _slidePhase == 0
+              ? 0.0
+              : _slidePhase == 1
+              ? -_slideDirection * v
+              : _slideDirection * (1 - v);
+          return Transform.translate(
+            offset: Offset(dx * MediaQuery.of(context).size.width, 0),
+            child: child,
+          );
+        },
+        child: child,
+      ),
+    );
   }
 
   @override
   void dispose() {
-    _videoCtrl?.dispose();
+    _slideCtrl.dispose();
+    unawaited(_disposeVideo());
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final s = widget.entry;
+    final s = _entry;
+    final total = widget.entries.length;
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -2655,85 +2818,136 @@ class _StoryViewerState extends State<_StoryViewer> {
         // v2.0.4: viewer title smaller (user, 2026-12-05) — the
         // default AppBar title (22) dominated the header.
         title: Text(
-          '${s.timeLeft} · ${s.visibilityLabel}',
+          '${s.timeLeft} · ${s.visibilityLabel}'
+          '${total > 1 ? '  (${_index + 1}/$total)' : ''}',
           style: TextStyle(
             fontSize: math.min(Responsive.wPct(context, 0.04), 15.0),
           ),
         ),
         actions: [
+          // v2.6.9: chevrons, same as the server viewer — a
+          // second way to navigate besides tapping the halves.
+          if (_index > 0)
+            IconButton(
+              icon: const Icon(Icons.chevron_left_rounded),
+              tooltip: 'Newer story',
+              onPressed: () => _go(-1),
+            ),
+          if (_index < total - 1)
+            IconButton(
+              icon: const Icon(Icons.chevron_right_rounded),
+              tooltip: 'Older story',
+              onPressed: () => _go(1),
+            ),
           IconButton(
             icon: const Icon(Icons.delete_outline_rounded),
             tooltip: 'Delete story',
             onPressed: () {
-              widget.onDelete();
+              widget.onDelete(s);
               Navigator.pop(context);
             },
           ),
         ],
       ),
-      body: Center(
-        child: switch (s.kind) {
-          StoryKind.photo => InteractiveViewer(
-            child: Image.file(
-              File(s.filePath),
-              fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) => const Text(
-                'Story file is gone.',
-                style: TextStyle(color: Colors.white),
+      body: _tapNav(
+        child: Center(
+          child: switch (s.kind) {
+            StoryKind.photo => InteractiveViewer(
+              child: Image.file(
+                File(s.filePath),
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => const Text(
+                  'Story file is gone.',
+                  style: TextStyle(color: Colors.white),
+                ),
               ),
             ),
-          ),
-          StoryKind.video =>
-            _videoReady && _videoCtrl != null
-                ? GestureDetector(
-                    onTap: () {
-                      if (_videoCtrl!.value.isPlaying) {
-                        _videoCtrl!.pause();
-                      } else {
-                        _videoCtrl!.play();
-                      }
-                      setState(() {});
-                    },
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        AspectRatio(
-                          aspectRatio: _videoCtrl!.value.aspectRatio,
-                          child: VideoPlayer(_videoCtrl!),
-                        ),
-                        if (!_videoCtrl!.value.isPlaying)
-                          const Icon(
-                            Icons.play_circle_filled_rounded,
-                            size: 64,
-                            color: Colors.white70,
+            StoryKind.video =>
+              _videoReady && _videoCtrl != null
+                  ? GestureDetector(
+                      // v2.6.9: tap navigates now (outer tap layer),
+                      // so pause moved to LONG-PRESS — hold to
+                      // pause, release to resume; a long-press on
+                      // a paused / finished video replays it.
+                      onLongPressStart: (_) async {
+                        final c = _videoCtrl;
+                        if (c == null) return;
+                        if (c.value.isPlaying) {
+                          await c.pause();
+                          if (mounted) {
+                            setState(() => _longPressPaused = true);
+                          }
+                        } else {
+                          if (c.value.position >= c.value.duration) {
+                            await c.seekTo(Duration.zero);
+                          }
+                          await c.play();
+                          if (mounted) {
+                            setState(() => _longPressPaused = false);
+                          }
+                        }
+                      },
+                      onLongPressEnd: (_) async {
+                        if (!_longPressPaused) return;
+                        await _videoCtrl?.play();
+                        if (mounted) {
+                          setState(() => _longPressPaused = false);
+                        }
+                      },
+                      onLongPressCancel: () async {
+                        if (!_longPressPaused) return;
+                        await _videoCtrl?.play();
+                        if (mounted) {
+                          setState(() => _longPressPaused = false);
+                        }
+                      },
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          AspectRatio(
+                            aspectRatio: _videoCtrl!.value.aspectRatio,
+                            child: VideoPlayer(_videoCtrl!),
                           ),
-                      ],
-                    ),
-                  )
-                : const CircularProgressIndicator(color: Colors.white),
-          StoryKind.text => Container(
-            width: double.infinity,
-            height: double.infinity,
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
+                          if (_longPressPaused)
+                            const Icon(
+                              Icons.pause_circle_filled_rounded,
+                              size: 64,
+                              color: Colors.white70,
+                            )
+                          else if (!_videoCtrl!.value.isPlaying)
+                            const Icon(
+                              Icons.play_circle_filled_rounded,
+                              size: 64,
+                              color: Colors.white70,
+                            ),
+                        ],
+                      ),
+                    )
+                  : const CircularProgressIndicator(color: Colors.white),
+            StoryKind.text => Container(
+              width: double.infinity,
+              height: double.infinity,
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+              ),
+              alignment: Alignment.center,
+              padding: const EdgeInsets.all(32),
+              child: Text(
+                s.text,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 26,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
-            alignment: Alignment.center,
-            padding: const EdgeInsets.all(32),
-            child: Text(
-              s.text,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 26,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        },
+          },
+        ),
       ),
     );
   }
@@ -2759,7 +2973,8 @@ class _ServerStoryViewer extends StatefulWidget {
   State<_ServerStoryViewer> createState() => _ServerStoryViewerState();
 }
 
-class _ServerStoryViewerState extends State<_ServerStoryViewer> {
+class _ServerStoryViewerState extends State<_ServerStoryViewer>
+    with TickerProviderStateMixin {
   int _index = 0;
   Uint8List? _bytes;
   VideoPlayerController? _videoCtrl;
@@ -2768,7 +2983,25 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   // Download progress 0..1 (v2.0.6): "Loading…" with a percent
   // beats a bare spinner on slow data — the user can see it is
   // actually arriving.
-  double _progress = 0;
+  // v2.6.9: a ValueNotifier, not a setState field. The old code
+  // rebuilt the WHOLE viewer (video widget included) on every
+  // download chunk, dozens of times a second — the main lag
+  // suspect. Now only the small loading label rebuilds, via
+  // ValueListenableBuilder, and only when the shown % changes.
+  final ValueNotifier<double> _progressN = ValueNotifier<double>(0);
+  double get _progress => _progressN.value;
+  // v2.6.9: long-press pause (see video GestureDetector) — tap
+  // navigates now, so pause moved to long-press.
+  bool _longPressPaused = false;
+  // v2.6.9: slide navigation — two phases, out then in, driven
+  // by one controller. _slidePhase: 0 idle, 1 sliding out,
+  // 2 sliding in. _sliding blocks re-entrant navigation (which
+  // also closes the old rapid-tap race where two _openCurrent
+  // calls could interleave).
+  late final AnimationController _slideCtrl;
+  int _slidePhase = 0;
+  int _slideDirection = 1;
+  bool _sliding = false;
   // True while a video controller is still initialising (v2.0.6):
   // disposing mid-initialise can crash the video player, so
   // dispose waits for it (see _disposeVideo).
@@ -2794,6 +3027,10 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   @override
   void initState() {
     super.initState();
+    _slideCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    );
     _openCurrent();
   }
 
@@ -2824,6 +3061,17 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     return 'Could not load this story.';
   }
 
+  /// True when [story] is still the story on screen — a slow
+  /// download for a story the user already swiped away from must
+  /// never clobber the new story's bytes / video / error (v2.6.9:
+  /// rapid taps used to let a stale _openCurrent finish after
+  /// the index had moved on).
+  bool _isCurrent(ServerStory story) =>
+      mounted &&
+      _index >= 0 &&
+      _index < widget.author.stories.length &&
+      widget.author.stories[_index].id == story.id;
+
   /// Rescue for the stuck-after-100% viewer (see _stuckTimer):
   /// if the download future never settles although every byte
   /// arrived, the complete file is already on disk — read it
@@ -2833,14 +3081,12 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   void _armStuckWatchdog(ServerStory story) {
     _stuckTimer?.cancel();
     _stuckTimer = Timer(const Duration(seconds: 4), () async {
-      if (!mounted || !_loading) return;
+      if (!mounted || !_loading || !_isCurrent(story)) return;
       print(
         'Tabut story: watchdog fired for ${story.id} — '
         '100% shown but still loading',
       );
-      final rescued = await StoryService.cachedOrPartialPhotoBytes(
-        story,
-      );
+      final rescued = await StoryService.cachedOrPartialPhotoBytes(story);
       if (!mounted) return;
       if (rescued != null && rescued.isNotEmpty) {
         print(
@@ -2864,12 +3110,14 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   Future<void> _openCurrent() async {
     final token = _token;
     final story = _story;
+    // v2.6.9: progress reset goes through the notifier (no
+    // whole-viewer rebuild for a 0% label).
+    _progressN.value = 0;
     setState(() {
       _loading = true;
       _bytes = null;
       _videoReady = false;
       _mediaError = null;
-      _progress = 0;
     });
     await _disposeVideo();
     if (token != null) {
@@ -2890,7 +3138,14 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                   token,
                   story,
                   onProgress: (p) {
-                    if (mounted) setState(() => _progress = p);
+                    // v2.6.9: notify only the loading label, and
+                    // only when the shown % actually changes.
+                    if (mounted) {
+                      final shown = (p * 100).round();
+                      if (shown != (_progressN.value * 100).round()) {
+                        _progressN.value = p;
+                      }
+                    }
                     // v2.5.5: all bytes arrived — if the spinner
                     // is still up 4 s from now, the future after
                     // the last chunk is stuck; the watchdog reads
@@ -2904,7 +3159,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
               'Tabut story: viewer download returned '
               'id=${story.id} bytes=${b.length}',
             );
-            if (!mounted) return;
+            if (!_isCurrent(story)) return;
             setState(() => _bytes = b);
           } else {
             // Cached video file — no download when already seen.
@@ -2913,11 +3168,18 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
                   token,
                   story,
                   onProgress: (p) {
-                    if (mounted) setState(() => _progress = p);
+                    // v2.6.9: see the photo branch — label only,
+                    // only when the shown % changes.
+                    if (mounted) {
+                      final shown = (p * 100).round();
+                      if (shown != (_progressN.value * 100).round()) {
+                        _progressN.value = p;
+                      }
+                    }
                   },
                 )
                 .timeout(const Duration(seconds: 180));
-            if (!mounted) return;
+            if (!_isCurrent(story)) return;
             final c = VideoPlayerController.file(file);
             _videoCtrl = c;
             // v2.0.5: initialise() on a bad file can hang with
@@ -2932,7 +3194,7 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
             } finally {
               _videoInitializing = false;
             }
-            if (!mounted) return;
+            if (!_isCurrent(story)) return;
             setState(() => _videoReady = true);
             // Play failing must never put the spinner back: the
             // video is loaded, the user can tap to play.
@@ -2950,7 +3212,11 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
           // Was `catch (_) {}` — the failure was swallowed, so a
           // photo showed the bare error text and a video spun
           // forever. Keep the story entry; say why, offer Retry.
-          if (mounted) setState(() => _mediaError = _errorFor(e, story));
+          // v2.6.9: a stale failure must not paint its error on
+          // the story the user has already moved to.
+          if (_isCurrent(story)) {
+            setState(() => _mediaError = _errorFor(e, story));
+          }
         }
       }
       // Warm the next story's media into the cache while this one
@@ -2958,12 +3224,20 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
       // stories too, and even when this story failed to load.
       _prefetchNext();
     }
-    if (mounted) setState(() => _loading = false);
+    // v2.6.9: only the current story may clear its own spinner —
+    // a stale load finishing after a navigation must not hide
+    // the new story's loading state.
+    if (_isCurrent(story)) setState(() => _loading = false);
   }
 
-  /// Next story's media, warmed into the shared cache while this
-  /// one plays — one ahead only (mobile data: never prefetch the
-  /// whole list). A swipe to the next story then opens at once.
+  /// Next story's photo, warmed into the shared cache while this
+  /// one shows — one ahead only (mobile data: never prefetch the
+  /// whole list). A tap to the next photo story then opens at
+  /// once, from the disk cache instead of a fresh download.
+  /// v2.6.9: photos ONLY now. Videos used to prefetch too, but
+  /// downloading a whole video ahead costs mobile data and
+  /// memory on low-end phones; a video story downloads when
+  /// opened, with progress.
   void _prefetchNext() {
     final token = _token;
     if (token == null) return;
@@ -2972,17 +3246,89 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     final s = widget.author.stories[next];
     if (s.kind == 'photo') {
       StoryService().storyMediaBytes(token, s).ignore();
-    } else if (s.kind == 'video') {
-      StoryService().storyMediaFile(token, s).ignore();
     }
   }
 
-  void _go(int delta) {
+  /// Slide to the next / previous story (v2.6.9): the old code
+  /// did an instant `setState(() => _index = next)` — a hard
+  /// cut. Now the current content slides out (180 ms), the index
+  /// swaps mid-flight (the old video is disposed only once it is
+  /// off-screen, so no disposed controller is ever built), and
+  /// the new content slides in (180 ms). At the first item a
+  /// left move does nothing (the chevron is hidden there too);
+  /// at the last item a right move closes the viewer — the
+  /// standard stories behaviour — so the user is never stuck on
+  /// the last item. While a slide runs, further moves are
+  /// ignored, which also closes the old rapid-tap race where
+  /// two _openCurrent calls could interleave.
+  Future<void> _go(int delta) async {
+    if (_sliding) return;
     final next = _index + delta;
-    if (next < 0 || next >= widget.author.stories.length) return;
+    if (next < 0) return;
+    if (next >= widget.author.stories.length) {
+      if (mounted) Navigator.pop(context);
+      return;
+    }
+    _sliding = true;
+    _slideDirection = delta;
     _stuckTimer?.cancel();
+    _slidePhase = 1;
+    await _slideCtrl.forward(from: 0);
+    if (!mounted) return;
     setState(() => _index = next);
     _openCurrent();
+    _slidePhase = 2;
+    await _slideCtrl.forward(from: 0);
+    if (!mounted) return;
+    _slidePhase = 0;
+    _sliding = false;
+  }
+
+  /// Tap zones (v2.6.9): the body is one tap layer — left half
+  /// = previous story, right half = next story. Only active
+  /// while the current item's media is actually showing, so a
+  /// tap on the Retry button (error state) or on the loading
+  /// spinner can never navigate by accident.
+  bool get _canTapNavigate {
+    if (_loading || _mediaError != null) return false;
+    final s = _story;
+    if (s.kind == 'text') return true;
+    if (s.kind == 'photo') return _bytes != null;
+    return _videoReady;
+  }
+
+  void _onTapUp(TapUpDetails details) {
+    if (!_canTapNavigate) return;
+    final w = MediaQuery.of(context).size.width;
+    _go(details.localPosition.dx < w / 2 ? -1 : 1);
+  }
+
+  /// v2.6.9: tap zones + slide. Wraps the viewer body so a tap
+  /// anywhere on the left half goes to the previous story and
+  /// anywhere on the right half to the next. The AppBar and the
+  /// bottom bar sit outside the body, so the chevrons, the
+  /// viewers eye and Delete keep working.
+  Widget _tapNav({required Widget child}) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapUp: _onTapUp,
+      child: AnimatedBuilder(
+        animation: _slideCtrl,
+        builder: (context, child) {
+          final v = _slideCtrl.value;
+          final dx = _slidePhase == 0
+              ? 0.0
+              : _slidePhase == 1
+              ? -_slideDirection * v
+              : _slideDirection * (1 - v);
+          return Transform.translate(
+            offset: Offset(dx * MediaQuery.of(context).size.width, 0),
+            child: child,
+          );
+        },
+        child: child,
+      ),
+    );
   }
 
   /// Shown instead of the media when loading failed: the real
@@ -3058,11 +3404,13 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
   @override
   void dispose() {
     _stuckTimer?.cancel();
+    _slideCtrl.dispose();
+    _progressN.dispose();
     // v2.0.6: safe dispose (see _disposeVideo) — a bare dispose
     // here crashed the viewer black when a video was still
     // initialising.
     unawaited(_disposeVideo());
-    // v2.0.4: the cached video file stays on disk (temp
+    // v2.0.4: the cached video file stays on disk (app-private
     // `story_media/`) so reopening the story plays at once.
     super.dispose();
   }
@@ -3101,95 +3449,135 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
             ),
         ],
       ),
-      body: Center(
-        child: _loading
-            // v2.0.4: a first-time (uncached) load shows a labelled
-            // spinner instead of a bare one on black.
-            // v2.0.6: + the download percent, so slow data visibly
-            // makes progress instead of looking stuck.
-            ? Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const CircularProgressIndicator(color: Colors.white),
-                  const SizedBox(height: 16),
-                  Text(
-                    _progress > 0
-                        ? 'Loading… ${(_progress * 100).round()}%'
-                        : 'Loading…',
-                    style: const TextStyle(color: Colors.white70, fontSize: 14),
-                  ),
-                ],
-              )
-            : s.kind == 'text'
-            ? Container(
-                width: double.infinity,
-                height: double.infinity,
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [AppColors.ownBubble, AppColors.storyGradientTeal],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                ),
-                alignment: Alignment.center,
-                padding: const EdgeInsets.all(32),
-                child: Text(
-                  s.text,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 26,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              )
-            : s.kind == 'photo'
-            ? (_bytes == null
-                  ? _mediaErrorWidget()
-                  : InteractiveViewer(
-                      child: Image.memory(
-                        _bytes!,
-                        fit: BoxFit.contain,
-                        // v2.0.4: decode at ~2x screen width, not
-                        // full camera resolution — faster first paint,
-                        // less memory.
-                        cacheWidth: Responsive.wPct(context, 2.0).toInt(),
-                      ),
-                    ))
-            : _videoReady && _videoCtrl != null
-            ? GestureDetector(
-                onTap: () {
-                  if (_videoCtrl!.value.isPlaying) {
-                    _videoCtrl!.pause();
-                  } else {
-                    _videoCtrl!.play();
-                  }
-                  setState(() {});
-                },
-                child: Stack(
-                  alignment: Alignment.center,
+      body: _tapNav(
+        child: Center(
+          child: _loading
+              // v2.0.4: a first-time (uncached) load shows a labelled
+              // spinner instead of a bare one on black.
+              // v2.0.6: + the download percent, so slow data visibly
+              // makes progress instead of looking stuck.
+              // v2.6.9: the label listens to the progress notifier
+              // directly — the download no longer rebuilds the
+              // whole viewer on every chunk.
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    AspectRatio(
-                      aspectRatio: _videoCtrl!.value.aspectRatio,
-                      child: VideoPlayer(_videoCtrl!),
-                    ),
-                    if (!_videoCtrl!.value.isPlaying)
-                      const Icon(
-                        Icons.play_circle_filled_rounded,
-                        size: 64,
-                        color: Colors.white70,
+                    const CircularProgressIndicator(color: Colors.white),
+                    const SizedBox(height: 16),
+                    ValueListenableBuilder<double>(
+                      valueListenable: _progressN,
+                      builder: (_, p, _) => Text(
+                        p > 0 ? 'Loading… ${(p * 100).round()}%' : 'Loading…',
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 14,
+                        ),
                       ),
+                    ),
                   ],
-                ),
-              )
-            : _mediaError != null
-            ? _mediaErrorWidget()
-            : const CircularProgressIndicator(color: Colors.white),
+                )
+              : s.kind == 'text'
+              ? Container(
+                  width: double.infinity,
+                  height: double.infinity,
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        AppColors.ownBubble,
+                        AppColors.storyGradientTeal,
+                      ],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.all(32),
+                  child: Text(
+                    s.text,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 26,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                )
+              : s.kind == 'photo'
+              ? (_bytes == null
+                    ? _mediaErrorWidget()
+                    : InteractiveViewer(
+                        child: Image.memory(
+                          _bytes!,
+                          fit: BoxFit.contain,
+                          // v2.0.4: decode at ~2x screen width, not
+                          // full camera resolution — faster first paint,
+                          // less memory.
+                          cacheWidth: Responsive.wPct(context, 2.0).toInt(),
+                        ),
+                      ))
+              : _videoReady && _videoCtrl != null
+              ? GestureDetector(
+                  // v2.6.9: tap navigates now (outer tap layer), so
+                  // pause moved to LONG-PRESS — hold to pause,
+                  // release to resume; a long-press on a paused /
+                  // finished video replays it.
+                  onLongPressStart: (_) async {
+                    final c = _videoCtrl;
+                    if (c == null) return;
+                    if (c.value.isPlaying) {
+                      await c.pause();
+                      if (mounted) setState(() => _longPressPaused = true);
+                    } else {
+                      if (c.value.position >= c.value.duration) {
+                        await c.seekTo(Duration.zero);
+                      }
+                      await c.play();
+                      if (mounted) setState(() => _longPressPaused = false);
+                    }
+                  },
+                  onLongPressEnd: (_) async {
+                    if (!_longPressPaused) return;
+                    await _videoCtrl?.play();
+                    if (mounted) setState(() => _longPressPaused = false);
+                  },
+                  onLongPressCancel: () async {
+                    if (!_longPressPaused) return;
+                    await _videoCtrl?.play();
+                    if (mounted) setState(() => _longPressPaused = false);
+                  },
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      AspectRatio(
+                        aspectRatio: _videoCtrl!.value.aspectRatio,
+                        child: VideoPlayer(_videoCtrl!),
+                      ),
+                      if (_longPressPaused)
+                        const Icon(
+                          Icons.pause_circle_filled_rounded,
+                          size: 64,
+                          color: Colors.white70,
+                        )
+                      else if (!_videoCtrl!.value.isPlaying)
+                        const Icon(
+                          Icons.play_circle_filled_rounded,
+                          size: 64,
+                          color: Colors.white70,
+                        ),
+                    ],
+                  ),
+                )
+              : _mediaError != null
+              ? _mediaErrorWidget()
+              : const CircularProgressIndicator(color: Colors.white),
+        ),
       ),
       // Bottom bar: eye + view count on the left, delete on the
-      // right (own stories only). The eye opens the viewers sheet
-      // for own stories; the count is s.viewCount, the same source
-      // the feed card's view-count pill sums.
+      // right (own stories only). The count is public — everyone
+      // sees it (v2.7.0, user rule). Tapping the eye opens the
+      // viewers sheet for own stories; on other people's stories
+      // it only explains that WHO viewed is owner-only — it never
+      // asks the server for viewers (see _viewsChip).
       bottomNavigationBar: Container(
         color: Colors.black,
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
@@ -3220,9 +3608,13 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
     );
   }
 
-  /// Eye icon with the view-count number next to it. Own stories:
-  /// tapping it opens the viewers sheet; other people's stories
-  /// show the count without a tap target.
+  /// Eye icon with the view-count number next to it. The count
+  /// is public — shown on everyone's stories (v2.7.0, user rule).
+  /// Own stories: tapping it opens the viewers sheet. Other
+  /// people's stories: tapping it only explains that WHO viewed
+  /// is owner-only — it must NEVER call the viewers endpoint
+  /// (the server would answer 403 anyway; the app does not even
+  /// attempt the fetch).
   Widget _viewsChip(int count) {
     final chip = Row(
       mainAxisSize: MainAxisSize.min,
@@ -3239,9 +3631,29 @@ class _ServerStoryViewerState extends State<_ServerStoryViewer> {
         ),
       ],
     );
-    if (!widget.isMine) return chip;
+    if (widget.isMine) {
+      return InkWell(
+        onTap: _showViewers,
+        borderRadius: BorderRadius.circular(20),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: chip,
+        ),
+      );
+    }
     return InkWell(
-      onTap: _showViewers,
+      onTap: () {
+        // v2.7.0 — non-owner tap: explanation only, no network.
+        // Who viewed is visible to the story's author alone.
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Only the person who posted this story can see who viewed it.',
+            ),
+            duration: Duration(seconds: 3),
+          ),
+        );
+      },
       borderRadius: BorderRadius.circular(20),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -3328,7 +3740,11 @@ class _TextStorySheetState extends State<_TextStorySheet> {
               // Header row
               Row(
                 children: [
-                  const Icon(Icons.edit_rounded, color: Colors.white70, size: 20),
+                  const Icon(
+                    Icons.edit_rounded,
+                    color: Colors.white70,
+                    size: 20,
+                  ),
                   const SizedBox(width: 8),
                   const Text(
                     'Text story',
@@ -3343,7 +3759,10 @@ class _TextStorySheetState extends State<_TextStorySheet> {
                   // Char counter pill
                   AnimatedContainer(
                     duration: const Duration(milliseconds: 150),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
                     decoration: BoxDecoration(
                       color: _len > _max * 0.85
                           ? Colors.red.withOpacity(0.85)
@@ -3383,7 +3802,10 @@ class _TextStorySheetState extends State<_TextStorySheet> {
                   ),
                   decoration: InputDecoration(
                     hintText: 'Share something with your friends…',
-                    hintStyle: const TextStyle(color: Colors.white54, fontSize: 15),
+                    hintStyle: const TextStyle(
+                      color: Colors.white54,
+                      fontSize: 15,
+                    ),
                     border: InputBorder.none,
                     contentPadding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
                     counterText: '', // hide built-in counter — we have ours
@@ -3418,9 +3840,9 @@ class _TextStorySheetState extends State<_TextStorySheet> {
                       onPressed: _len == 0
                           ? null
                           : () => Navigator.pop(
-                                context,
-                                widget.controller.text.trim(),
-                              ),
+                              context,
+                              widget.controller.text.trim(),
+                            ),
                       icon: const Icon(Icons.send_rounded, size: 18),
                       label: const Text(
                         'Post',
